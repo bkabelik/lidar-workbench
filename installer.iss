@@ -18,6 +18,7 @@ AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
+PrivilegesRequired=lowest
 AllowNoIcons=yes
 SetupIconFile=gui\assets\app_icon.ico
 UninstallIconFile=gui\assets\app_icon.ico
