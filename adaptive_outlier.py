@@ -820,7 +820,9 @@ def classify_outliers_adaptive(
     if len(surv_idx) > k_large + 1:
         pts_surv = np.column_stack((xs[surv_idx], ys[surv_idx], zs[surv_idx]))
         tree = cKDTree(pts_surv)
-        dists, nbrs = tree.query(pts_surv, k=k_large + 1, workers=-1)
+        import multiprocessing as _mp
+        kd_workers = 1 if _mp.current_process().name != "MainProcess" else -1
+        dists, nbrs = tree.query(pts_surv, k=k_large + 1, workers=kd_workers)
         # Drop self (index 0)
         d_large = dists[:, 1:]
         n_large = nbrs[:, 1:]
@@ -891,9 +893,12 @@ def classify_outliers_adaptive(
         angle_deg = np.degrees(np.arccos(dot))
         unstable_normal = angle_deg > params.max_normal_angle_deg
 
-        # Protect multi-return forest canopy, vertical walls/fences/nets, linear features,
-        # and wall-ground corners (which are dense, mean_d_small <= min_sparse_floor).
-        surv_canopy = canopy_protected[surv_idx]
+        # Protect multi-return forest canopy (only above terrain, never subterranean multipath),
+        # vertical walls/fences/nets, linear features, and wall-ground corners.
+        z_ref_all = np.full(n, z_med_global, dtype=np.float64)
+        if len(alive_idx) > 20:
+            z_ref_all[alive_idx] = z_surf
+        surv_canopy = canopy_protected[surv_idx] & (zs[surv_idx] >= (z_ref_all[surv_idx] - 1.0))
         is_vertical_or_linear = (is_planar & (np.abs(norm_l[:, 2]) < 0.55)) | is_linear
         sparse_for_pca = (weighted_d > (med_wd + 2.5 * mad_wd)) & (mean_d_small > min_sparse_floor * 0.85)
         pca_reject = (~is_linear) & (~is_planar) & unstable_normal & (~surv_canopy) & sparse_for_pca & (res_s > params.max_plane_residual_m)
@@ -916,7 +921,7 @@ def classify_outliers_adaptive(
         # over/under noise blobs (< 60 pts) that were previously attached to larger sky/pit clouds.
         surv_post = np.flatnonzero(~(class_7 | class_18))
         if len(surv_post) > 100:
-            cc_voxel = max(1.1, min(1.8, params.voxel_size_m * 1.25))
+            cc_voxel = max(0.80, min(1.3, params.voxel_size_m * 0.95))
             cc_tiny, cc_small = _voxel_3d_connected_components_outliers(
                 xs[surv_post], ys[surv_post], zs[surv_post],
                 voxel_size=cc_voxel, min_component_pts=60,
@@ -927,11 +932,7 @@ def classify_outliers_adaptive(
             cc_reject = cc_tiny | (cc_small & (~lin_full[surv_post]))
             if np.any(cc_reject):
                 cc_pts = surv_post[cc_reject]
-                # Compare against z_surf if available, else global median
-                z_ref = np.full(n, z_med_global, dtype=np.float64)
-                if len(alive_idx) > 20:
-                    z_ref[alive_idx] = z_surf
-                is_low_cc = zs[cc_pts] < (z_ref[cc_pts] - 0.5)
+                is_low_cc = zs[cc_pts] < (z_ref_all[cc_pts] - 0.5)
                 class_7[cc_pts[is_low_cc]] = True
                 class_18[cc_pts[~is_low_cc]] = True
 
