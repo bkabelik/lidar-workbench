@@ -19,6 +19,7 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 AllowNoIcons=yes
 SetupIconFile=gui\assets\app_icon.ico
 UninstallIconFile=gui\assets\app_icon.ico
