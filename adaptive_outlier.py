@@ -747,28 +747,17 @@ def classify_outliers_adaptive(
     if _cancelled():
         return OutlierResult(class_7, class_18, cls_out, report, params, {"cancelled": True})
 
-    # ── Step 2: 3D Voxel Isolation + Connected-Component Pre-Filter (O(N)) ─
-    _prog("Step 2/5: 3D voxel isolation & connected components…", 28.0)
+    # ── Step 2: 3D Voxel Isolation Pre-Filter (O(N)) ───────────────────
+    _prog("Step 2/5: 3D voxel isolation pre-filter…", 28.0)
     nbr_counts = _voxel_3d_neighbor_counts(xs, ys, zs, params.voxel_size_m)
     isolated_mask = nbr_counts < max(1, int(params.min_voxel_neighbors))
     # Only flag radiometric suspects if truly isolated (1 point in 3x3x3 voxel)
     # so sparse bathymetry / shadowed ground beside houses is never shredded.
     isolated_mask |= (radiometric_suspect & (nbr_counts <= 1))
 
-    # 3D Voxel Connected Components catches disconnected over/under blobs (1–50 pts)
-    # at any height (-30m, -3m, +6m, +80m) without touching connected forest or ground.
-    cc_voxel = max(1.1, min(1.8, params.voxel_size_m * 1.25))
-    cc_tiny_mask, cc_small_mask = _voxel_3d_connected_components_outliers(
-        xs, ys, zs, voxel_size=cc_voxel, min_component_pts=50
-    )
-    isolated_mask |= cc_small_mask
-
     z_med_global = float(np.median(zs))
     class_7 |= (isolated_mask & (zs < z_med_global))
-    # Tiny disconnected blobs (<12 pts) above z_med are always noise; larger ones (12..49 pts)
-    # are deferred to Step 4 so linear powerline corner spans (is_linear) are preserved.
-    class_18 |= (cc_tiny_mask & (zs >= z_med_global))
-    step2_iso_high = isolated_mask & (~cc_tiny_mask) & (zs >= z_med_global)
+    step2_iso_high = isolated_mask & (zs >= z_med_global)
 
     if _cancelled():
         return OutlierResult(class_7, class_18, cls_out, report, params, {"cancelled": True})
@@ -801,9 +790,9 @@ def classify_outliers_adaptive(
         # Deferred to Step 4 so linear powerlines (is_linear) are protected.
         still_alive = alive_idx[~low_hits]
         if len(still_alive) > 20:
-            hard_max_h = max(75.0, params.z_upper_mad_multiplier * 12.0)
+            hard_max_h = max(55.0, params.z_upper_mad_multiplier * 7.5)
             res_still = zs[still_alive] - z_surf[~low_hits]
-            # Unconditionally flag extreme sky flyers > 75m above terrain (even linear scan-line streaks)
+            # Unconditionally flag extreme sky flyers > ~56m above terrain (even linear scan-line streaks)
             extreme_sky = res_still > hard_max_h
             class_18[still_alive[extreme_sky]] = True
 
@@ -813,8 +802,8 @@ def classify_outliers_adaptive(
                 zs[still_alive],
                 z_surf[~low_hits],
                 cell_size=max(params.grid_cell_size_m * 3.0, 4.0),
-                min_gap_m=max(6.0, params.z_upper_mad_multiplier * 1.25),
-                min_height_m=max(10.0, params.z_upper_mad_multiplier * 1.6),
+                min_gap_m=max(5.0, params.z_upper_mad_multiplier * 0.85),
+                min_height_m=max(8.0, params.z_upper_mad_multiplier * 1.2),
                 hard_max_height_m=hard_max_h,
             )
             step3_detached_high[still_alive[det_mask & (~extreme_sky)]] = True
@@ -917,11 +906,34 @@ def classify_outliers_adaptive(
 
         rej_pts = surv_idx[final_reject]
         if len(rej_pts) > 0:
-            # Only assign Class 7 if clearly below local neighbor median Z; otherwise Class 18
             local_med_z = np.median(zs[surv_idx[n_large[final_reject]]], axis=1)
             below_local = zs[rej_pts] < (local_med_z - 0.5)
             class_7[rej_pts[below_local]] = True
             class_18[rej_pts[~below_local]] = True
+
+        # Post-Step-4 3D Voxel Connected Components cleanup:
+        # Running on survivors AFTER Step 3 & Step 4 removes all leftover disconnected
+        # over/under noise blobs (< 60 pts) that were previously attached to larger sky/pit clouds.
+        surv_post = np.flatnonzero(~(class_7 | class_18))
+        if len(surv_post) > 100:
+            cc_voxel = max(1.1, min(1.8, params.voxel_size_m * 1.25))
+            cc_tiny, cc_small = _voxel_3d_connected_components_outliers(
+                xs[surv_post], ys[surv_post], zs[surv_post],
+                voxel_size=cc_voxel, min_component_pts=60,
+            )
+            # Map Step 4 is_linear onto surv_post so real >=12-pt powerline spans stay protected
+            lin_full = np.zeros(n, dtype=bool)
+            lin_full[surv_idx] = is_linear
+            cc_reject = cc_tiny | (cc_small & (~lin_full[surv_post]))
+            if np.any(cc_reject):
+                cc_pts = surv_post[cc_reject]
+                # Compare against z_surf if available, else global median
+                z_ref = np.full(n, z_med_global, dtype=np.float64)
+                if len(alive_idx) > 20:
+                    z_ref[alive_idx] = z_surf
+                is_low_cc = zs[cc_pts] < (z_ref[cc_pts] - 0.5)
+                class_7[cc_pts[is_low_cc]] = True
+                class_18[cc_pts[~is_low_cc]] = True
 
     # ── Step 5: Conditional Bathymetry Sub-Pass ────────────────────────
     run_bathy = (params.bathy_mode == "on") or (params.bathy_mode == "auto" and report.has_bathymetry)
