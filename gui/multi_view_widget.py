@@ -189,6 +189,12 @@ class MultiViewWidget(QWidget):
         toolbar.addWidget(self._cls_btn_dtm)
         toolbar.addWidget(self._cls_btn_profile)
 
+        toolbar.addSpacing(8)
+        self._chk_dtm_line = QCheckBox("DTM Line")
+        self._chk_dtm_line.setChecked(True)
+        self._chk_dtm_line.setToolTip("Show/hide the orange DTM reference surface line in the profile view")
+        toolbar.addWidget(self._chk_dtm_line)
+
         toolbar.addSpacing(12)
 
         # Flightline toggle checkboxes (populated on load)
@@ -205,6 +211,7 @@ class MultiViewWidget(QWidget):
         self._view_dtm.profile_line_defined.connect(self.profile_line_defined)
 
         self._view_profile = ViewProfile()
+        self._chk_dtm_line.toggled.connect(self._view_profile.set_show_dtm_line)
         self._view_profile.brush_size_changed.connect(self._on_profile_brush_size_changed)
         self._view_profile.rect_size_changed.connect(self._on_profile_rect_size_changed)
         self._view_profile.profile_width_changed.connect(self._on_profile_width_changed)
