@@ -114,6 +114,7 @@ class ViewProfile(QWidget):
         self._zs: Optional[np.ndarray] = None  # original Z coords
         self._dtm_distances: Optional[np.ndarray] = None
         self._dtm_elevations: Optional[np.ndarray] = None
+        self._show_dtm_line: bool = True
         self._class_visibility: Optional[np.ndarray] = None
 
         # View transform
@@ -231,6 +232,14 @@ class ViewProfile(QWidget):
         """
         self._dtm_distances = dtm_distances
         self._dtm_elevations = dtm_elevations
+        self._invalidate_base()
+
+    def set_show_dtm_line(self, visible: bool) -> None:
+        """Toggle visibility of the orange DTM reference line in the profile view."""
+        visible = bool(visible)
+        if self._show_dtm_line == visible:
+            return
+        self._show_dtm_line = visible
         self._invalidate_base()
 
     def set_profile_width(self, width: float) -> None:
@@ -447,19 +456,16 @@ class ViewProfile(QWidget):
         qimg = QImage(img.data, w, h, w * 4, QImage.Format_RGBA8888)
         pixmap = QPixmap.fromImage(qimg)
 
-        # Draw axes and DTM curve on top using QPainter
-        painter = QPainter(pixmap)
-        try:
-            painter.setRenderHint(QPainter.Antialiasing)
-
-            # Coordinate Axes
-            painter.setPen(QPen(QColor("#444444"), 1))
-            origin = self._world_to_widget(0, 0)
-            painter.drawLine(0, int(origin.y()), w, int(origin.y()))
-            painter.drawLine(int(origin.x()), 0, int(origin.x()), h)
-
-            # DTM reference line
-            if self._dtm_distances is not None and self._dtm_elevations is not None and len(self._dtm_distances) > 1:
+        # Draw optional DTM reference curve on top using QPainter
+        if (
+            self._show_dtm_line
+            and self._dtm_distances is not None
+            and self._dtm_elevations is not None
+            and len(self._dtm_distances) > 1
+        ):
+            painter = QPainter(pixmap)
+            try:
+                painter.setRenderHint(QPainter.Antialiasing)
                 pen = QPen(QColor("#D2691E"), 2)
                 painter.setPen(pen)
                 path = QPainterPath()
@@ -469,8 +475,8 @@ class ViewProfile(QWidget):
                     pt = self._world_to_widget(self._dtm_distances[i], self._dtm_elevations[i])
                     path.lineTo(pt)
                 painter.drawPath(path)
-        finally:
-            painter.end()
+            finally:
+                painter.end()
 
         self._base_pixmap = pixmap
         self._base_dirty = False
