@@ -30,6 +30,8 @@ def index_operator(data_dict, index, duplicate=False):
             "normal",
             "superpoint",
             "strength",
+            "hag",
+            "returns",
             "segment",
             "instance",
         ]
@@ -1554,3 +1556,123 @@ class ImgAugmentation(object):
         correspondence[mask] -= np.array(self.crop_start)
         point["correspondence"] = correspondence.reshape(correspondence_shape)
         return point
+
+
+@TRANSFORMS.register_module()
+class RandomTerrainSlope(object):
+    """
+    Synthetic terrain slope augmentation for ALS point clouds.
+    Adds a smooth linear elevation ramp z += ax*x + ay*y to coord[:, 2]
+    while leaving `hag` unchanged, teaching the model that ground can sit
+    at any elevation/slope (e.g. flat DALES -> alpine Austria).
+    Optionally injects small HAG noise/bias to simulate heuristic-DTM errors.
+    """
+
+    def __init__(
+        self,
+        max_slope_deg=35.0,
+        hag_noise_std=0.15,
+        hag_bias_range=0.20,
+        p=0.7,
+        p_hag_noise=0.5,
+        z_clip=120.0,
+    ):
+        self.max_slope_rad = np.deg2rad(max_slope_deg)
+        self.hag_noise_std = hag_noise_std
+        self.hag_bias_range = hag_bias_range
+        self.p = p
+        self.p_hag_noise = p_hag_noise
+        self.z_clip = z_clip
+
+    def __call__(self, data_dict):
+        if "coord" in data_dict and np.random.rand() < self.p:
+            coord = data_dict["coord"]
+            slope_rad = np.random.uniform(0.0, self.max_slope_rad)
+            azimuth = np.random.uniform(0.0, 2.0 * np.pi)
+            tan_s = np.tan(slope_rad)
+            ax = tan_s * np.cos(azimuth)
+            ay = tan_s * np.sin(azimuth)
+            z_new = coord[:, 2] + ax * coord[:, 0] + ay * coord[:, 1]
+            z_new = z_new - z_new.min()
+            if self.z_clip is not None:
+                z_new = np.clip(z_new, 0.0, self.z_clip)
+            coord[:, 2] = z_new.astype(np.float32)
+            data_dict["coord"] = coord
+
+        if "hag" in data_dict and np.random.rand() < self.p_hag_noise:
+            hag = data_dict["hag"].astype(np.float32, copy=True)
+            bias = np.random.uniform(-self.hag_bias_range, self.hag_bias_range)
+            noise = np.random.normal(0.0, self.hag_noise_std, size=hag.shape).astype(np.float32)
+            data_dict["hag"] = np.clip(hag + bias + noise, 0.0, 100.0)
+
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class RandomIntensityAug(object):
+    """
+    Cross-scanner intensity augmentation (gamma curve + gain/offset + jitter + dropout).
+    Makes the model invariant to different LiDAR sensor intensity scales/curves
+    without requiring per-tile normalization at inference.
+    """
+
+    def __init__(
+        self,
+        gamma_range=(0.5, 2.0),
+        scale_range=(0.6, 1.4),
+        shift_range=(-0.15, 0.15),
+        noise_std=0.02,
+        p_aug=0.85,
+        p_drop=0.15,
+    ):
+        self.gamma_range = gamma_range
+        self.scale_range = scale_range
+        self.shift_range = shift_range
+        self.noise_std = noise_std
+        self.p_aug = p_aug
+        self.p_drop = p_drop
+
+    def __call__(self, data_dict):
+        if "strength" not in data_dict:
+            return data_dict
+        s = data_dict["strength"].astype(np.float32, copy=True)
+        if np.random.rand() < self.p_drop:
+            data_dict["strength"] = np.zeros_like(s)
+            return data_dict
+        if np.random.rand() < self.p_aug:
+            log_min, log_max = np.log(self.gamma_range[0]), np.log(self.gamma_range[1])
+            gamma = float(np.exp(np.random.uniform(log_min, log_max)))
+            scale = float(np.random.uniform(self.scale_range[0], self.scale_range[1]))
+            shift = float(np.random.uniform(self.shift_range[0], self.shift_range[1]))
+            s = np.power(np.clip(s, 0.0, 1.0), gamma)
+            s = s * scale + shift
+            if self.noise_std > 0:
+                s = s + np.random.normal(0.0, self.noise_std, size=s.shape).astype(np.float32)
+            data_dict["strength"] = np.clip(s, 0.0, 1.0)
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class RandomReturnAug(object):
+    """
+    Randomly drops LiDAR return features [return_ratio, is_multi_return] to 0
+    during training so the model learns to exploit echoes when present
+    (ECLAIR, Vaihingen, real ALS LAS) while remaining robust on return-less
+    datasets (DALES).
+    """
+
+    def __init__(self, p_drop=0.4, noise_std=0.02):
+        self.p_drop = p_drop
+        self.noise_std = noise_std
+
+    def __call__(self, data_dict):
+        if "returns" not in data_dict:
+            return data_dict
+        r = data_dict["returns"].astype(np.float32, copy=True)
+        if np.random.rand() < self.p_drop:
+            data_dict["returns"] = np.zeros_like(r)
+            return data_dict
+        if self.noise_std > 0 and np.any(r > 0):
+            r = r + np.random.normal(0.0, self.noise_std, size=r.shape).astype(np.float32)
+            data_dict["returns"] = np.clip(r, 0.0, 1.0)
+        return data_dict

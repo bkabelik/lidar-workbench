@@ -195,18 +195,20 @@ class VisualizerOffscreenAdapter:
         except Exception as exc:
             logger.debug("Visualizer setup_camera warning: %s", exc)
 
-    def render_to_image(self):
-        import open3d as o3d
+    def render_to_numpy(self):
+        """Render directly to a contiguous (H, W, 3) uint8 numpy array in a single OpenGL pass."""
         import numpy as np
         try:
             self._vis.poll_events()
-            self._vis.update_renderer()
             img = self._vis.capture_screen_float_buffer(do_render=True)
-            arr = (np.asarray(img) * 255).astype(np.uint8)
-            return o3d.geometry.Image(arr)
+            return np.ascontiguousarray((np.asarray(img) * 255.0).astype(np.uint8))
         except Exception as exc:
-            logger.warning("Visualizer render_to_image failed: %s", exc)
-            return o3d.geometry.Image(np.zeros((self._height, self._width, 3), dtype=np.uint8))
+            logger.warning("Visualizer render_to_numpy failed: %s", exc)
+            return np.zeros((self._height, self._width, 3), dtype=np.uint8)
+
+    def render_to_image(self):
+        import open3d as o3d
+        return o3d.geometry.Image(self.render_to_numpy())
 
     def close(self):
         try:

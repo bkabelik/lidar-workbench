@@ -65,6 +65,8 @@ class _ImportWorker(QThread):
         scanner_override: str = '',
         crs_epsg: Optional[int] = None,
         crs_wkt: Optional[str] = None,
+        vertical_crs_epsg: Optional[int] = None,
+        keep_existing_tiles: bool = False,
         parent: Optional[QThread] = None,
     ) -> None:
         super().__init__(parent)
@@ -78,22 +80,38 @@ class _ImportWorker(QThread):
         self._scanner_override = scanner_override
         self._crs_epsg = crs_epsg
         self._crs_wkt = crs_wkt
+        self._vertical_crs_epsg = vertical_crs_epsg
+        self._keep_existing_tiles = keep_existing_tiles
 
     def run(self) -> None:
         """Execute the import (runs in the worker thread)."""
         try:
-            tile_ids = self._tm.import_las_directory(
-                self._dir,
-                tile_size_m=self._tile_size,
-                overlap_m=self._overlap,
-                target_points_per_tile=self._target_points,
-                min_points_per_tile=self._min_points,
-                sensor_type=self._sensor_type,
-                scanner_override=self._scanner_override,
-                crs_epsg=self._crs_epsg,
-                crs_wkt=self._crs_wkt,
-                progress_callback=lambda msg, pct: self.progress.emit(msg, pct),
-            )
+            if self._keep_existing_tiles:
+                tile_ids = self._tm.import_existing_tiles(
+                    self._dir,
+                    overlap_m=self._overlap,
+                    min_points_per_tile=self._min_points,
+                    sensor_type=self._sensor_type,
+                    scanner_override=self._scanner_override,
+                    crs_epsg=self._crs_epsg,
+                    crs_wkt=self._crs_wkt,
+                    vertical_crs_epsg=self._vertical_crs_epsg,
+                    progress_callback=lambda msg, pct: self.progress.emit(msg, pct),
+                )
+            else:
+                tile_ids = self._tm.import_las_directory(
+                    self._dir,
+                    tile_size_m=self._tile_size,
+                    overlap_m=self._overlap,
+                    target_points_per_tile=self._target_points,
+                    min_points_per_tile=self._min_points,
+                    sensor_type=self._sensor_type,
+                    scanner_override=self._scanner_override,
+                    crs_epsg=self._crs_epsg,
+                    crs_wkt=self._crs_wkt,
+                    vertical_crs_epsg=self._vertical_crs_epsg,
+                    progress_callback=lambda msg, pct: self.progress.emit(msg, pct),
+                )
             self.finished_import.emit(tile_ids)
         except Exception as exc:
             logger.exception("Import failed")
@@ -216,6 +234,17 @@ class _TilingParamsPage(QWizardPage):
 
         layout = QVBoxLayout(self)
 
+        # Import mode: retile vs keep existing tiles as-is
+        mode_group = QGroupBox("Tiling Mode")
+        mode_lay = QVBoxLayout(mode_group)
+        self._retile_radio = QRadioButton("Retile input LAS/LAZ into a uniform survey grid")
+        self._retile_radio.setChecked(True)
+        self._keep_tiles_radio = QRadioButton("Keep existing files as tiles (no retiling — already tiled dataset)")
+        self._retile_radio.toggled.connect(self._on_mode_toggled)
+        mode_lay.addWidget(self._retile_radio)
+        mode_lay.addWidget(self._keep_tiles_radio)
+        layout.addWidget(mode_group)
+
         # Auto / manual toggle
         self._auto_check = QCheckBox("Auto-detect tile size (recommended)")
         self._auto_check.setChecked(True)
@@ -237,7 +266,11 @@ class _TilingParamsPage(QWizardPage):
         self._overlap_spin.setRange(0.0, 500.0)
         self._overlap_spin.setValue(10.0)
         self._overlap_spin.setSuffix(" m")
-        size_form.addRow("Overlap:", self._overlap_spin)
+        self._overlap_spin.setToolTip(
+            "In retile mode: overlap between generated grid tiles.\n"
+            "In keep-existing-tiles mode: optional border buffer copied from neighboring tiles (0 m = keep exact files)."
+        )
+        size_form.addRow("Overlap / Neighbor Buffer:", self._overlap_spin)
 
         layout.addWidget(size_group)
 
@@ -287,9 +320,21 @@ class _TilingParamsPage(QWizardPage):
 
         layout.addStretch()
 
+    def _on_mode_toggled(self, retile_checked: bool) -> None:
+        self._auto_check.setEnabled(retile_checked)
+        self._tile_size_spin.setEnabled(retile_checked and not self._auto_check.isChecked())
+        self._target_points_spin.setEnabled(retile_checked and self._auto_check.isChecked())
+        if not retile_checked and self._overlap_spin.value() == 10.0:
+            self._overlap_spin.setValue(5.0)
+
     def _on_auto_toggled(self, checked: bool) -> None:
-        self._tile_size_spin.setEnabled(not checked)
-        self._target_points_spin.setEnabled(checked)
+        retile = self._retile_radio.isChecked()
+        self._tile_size_spin.setEnabled(retile and not checked)
+        self._target_points_spin.setEnabled(retile and checked)
+
+    @property
+    def keep_existing_tiles(self) -> bool:
+        return self._keep_tiles_radio.isChecked()
 
     @property
     def tile_size_m(self) -> Optional[float]:
@@ -461,6 +506,34 @@ class _CrsParamsPage(QWizardPage):
         self._epsg_combo.currentIndexChanged.connect(lambda _: self.completeChanged.emit())
         self._epsg_combo.editTextChanged.connect(lambda _: self.completeChanged.emit())
 
+        # Vertical CRS (Height System) selection
+        vcrs_group = QGroupBox("Vertical CRS / Height System")
+        vcrs_lay = QHBoxLayout(vcrs_group)
+        self._vcrs_combo = QComboBox()
+        self._vcrs_combo.setEditable(True)
+        self._vcrs_combo.setMinimumWidth(320)
+        try:
+            from .crs import VERTICAL_CRS_PRESETS
+            _vcrs_presets = VERTICAL_CRS_PRESETS
+        except Exception:
+            _vcrs_presets = [
+                (0, "Ellipsoidal (WGS84 / ETRS89 — no geoid)"),
+                (5773, "EGM96 height (Global)"),
+                (3855, "EGM2008 height (Global)"),
+                (7837, "DHHN2016 height (Germany — GCG2016)"),
+                (5778, "GHA height (Austria — BEV Höhengrid + Geoid)"),
+                (9274, "EVRF2000 Austria height (Austria — BEV Geoid)"),
+            ]
+        for vcode, vdesc in _vcrs_presets:
+            label = vdesc if vcode == 0 else f"EPSG:{vcode} — {vdesc}"
+            self._vcrs_combo.addItem(label, vcode)
+        vcrs_lay.addWidget(self._vcrs_combo)
+        vcrs_search_btn = QPushButton("Search…")
+        vcrs_search_btn.clicked.connect(self._on_search_vcrs)
+        vcrs_lay.addWidget(vcrs_search_btn)
+        vcrs_lay.addStretch()
+        layout.addWidget(vcrs_group)
+
         # Info
         self._crs_info_label = QLabel(
             "The Coordinate Reference System (CRS) defines how the "
@@ -521,6 +594,19 @@ class _CrsParamsPage(QWizardPage):
         if epsg and wkt:
             self._detected_epsg = epsg
             self._detected_wkt = wkt
+            try:
+                from .crs import extract_crs_components
+                h_ep, v_ep = extract_crs_components(wkt)
+                if h_ep:
+                    self._detected_epsg = h_ep
+                if v_ep:
+                    vidx = self._vcrs_combo.findData(v_ep)
+                    if vidx < 0:
+                        self._vcrs_combo.addItem(f"EPSG:{v_ep} (detected)", v_ep)
+                        vidx = self._vcrs_combo.count() - 1
+                    self._vcrs_combo.setCurrentIndex(vidx)
+            except Exception:
+                pass
             info = get_crs_info(wkt)
             self._detect_result.setText(
                 f"✅ Found: <b>EPSG:{epsg}</b> — {info.get('name', 'Unknown')} "
@@ -614,6 +700,67 @@ class _CrsParamsPage(QWizardPage):
 
         dlg.exec()
 
+    def _on_search_vcrs(self) -> None:
+        """Open a search dialog for Vertical CRS EPSG codes."""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QLineEdit, QListWidget, QListWidgetItem
+        from PySide6.QtCore import Qt
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Search Vertical CRS / Height System")
+        dlg.setMinimumWidth(440)
+        layout = QVBoxLayout(dlg)
+
+        search_edit = QLineEdit()
+        search_edit.setPlaceholderText("Type to search (e.g. 'EGM2008', 'DHHN', 'EVRF', 'GHA', 'NAVD')…")
+        layout.addWidget(search_edit)
+
+        results_list = QListWidget()
+        layout.addWidget(results_list)
+
+        def do_search(text: str) -> None:
+            try:
+                from .crs import get_vertical_epsg_suggestions
+                results = get_vertical_epsg_suggestions(text, limit=30)
+            except Exception:
+                results = []
+            results_list.clear()
+            for r in results:
+                item = QListWidgetItem(f"EPSG:{r['epsg']} — {r['name']}")
+                item.setData(Qt.UserRole, r['epsg'])
+                results_list.addItem(item)
+
+        search_edit.textChanged.connect(do_search)
+        do_search("")
+
+        def on_pick(item: QListWidgetItem) -> None:
+            vepsg = item.data(Qt.UserRole)
+            if vepsg:
+                idx = self._vcrs_combo.findData(vepsg)
+                if idx < 0:
+                    self._vcrs_combo.addItem(item.text(), vepsg)
+                    idx = self._vcrs_combo.count() - 1
+                self._vcrs_combo.setCurrentIndex(idx)
+            dlg.accept()
+
+        results_list.itemDoubleClicked.connect(on_pick)
+        dlg.exec()
+
+    @property
+    def vertical_crs_epsg(self) -> Optional[int]:
+        code = self._vcrs_combo.currentData()
+        if code is not None and int(code) > 0:
+            return int(code)
+        text = self._vcrs_combo.currentText().strip()
+        if text.upper().startswith("EPSG:"):
+            text = text.split(":", 1)[1].split()[0]
+        try:
+            val = int(text)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+        return None
+
     def _epsg_from_combo(self) -> Optional[int]:
         """Get the EPSG code from the combo, handling typed-in values."""
         code = self._epsg_combo.currentData()
@@ -648,6 +795,15 @@ class _CrsParamsPage(QWizardPage):
         epsg = self.crs_epsg
         if epsg is None:
             return None
+        vepsg = self.vertical_crs_epsg
+        if vepsg:
+            try:
+                from .crs import make_compound_wkt
+                wkt = make_compound_wkt(epsg, vepsg)
+                if wkt:
+                    return wkt
+            except Exception:
+                pass
         if self._auto_crs.isChecked() and self._detected_wkt:
             return self._detected_wkt
         try:
@@ -725,12 +881,14 @@ class _ProgressPage(QWizardPage):
 
         tile_size = params_page.tile_size_m
         overlap = params_page.overlap_m
+        keep_existing = params_page.keep_existing_tiles
         target_points = params_page.target_points_per_tile
         min_points = params_page.min_points_per_tile
         sensor_type = sensor_page.sensor_type
         scanner_override = sensor_page.scanner_override
         crs_epsg = crs_page.crs_epsg if crs_page else None
         crs_wkt = crs_page.crs_wkt if crs_page else None
+        vertical_crs_epsg = crs_page.vertical_crs_epsg if crs_page else None
 
         self._worker = _ImportWorker(
             tile_manager, directory, tile_size, overlap,
@@ -740,6 +898,8 @@ class _ProgressPage(QWizardPage):
             scanner_override=scanner_override,
             crs_epsg=crs_epsg,
             crs_wkt=crs_wkt,
+            vertical_crs_epsg=vertical_crs_epsg,
+            keep_existing_tiles=keep_existing,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_import.connect(self._on_finished)

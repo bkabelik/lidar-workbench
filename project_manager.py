@@ -86,6 +86,13 @@ class ProjectManager:
         return self._project_root / "dtm"
 
     @property
+    def exports_dir(self) -> Optional[Path]:
+        """Path to the ``exports/`` subdirectory."""
+        if self._project_root is None:
+            return None
+        return self._project_root / "exports"
+
+    @property
     def is_open(self) -> bool:
         """``True`` when a project is loaded and ready."""
         return self._project_root is not None
@@ -151,9 +158,9 @@ class ProjectManager:
             "description": "",
             "tile_size_m": 200.0,
             "tile_overlap_m": 10.0,
-            "pointcept_path": "./PointceptALS",
+            "pointcept_path": "./Pointcept",
             "model_path": "./models/model_best.pth",
-            "config_path": "./configs/dales/ptv3_dales.py",
+            "config_path": "./configs/dales/ptv3_als_7ch_7cls.py",
             "coordinate_system": "",
         }
         self._save_metadata()

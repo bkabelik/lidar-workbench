@@ -161,39 +161,29 @@ def build_ground_model(points, return_num, total_returns, grid_size=0.5):
     gy = np.clip(((refined_pts[:, 1] - min_y) / grid_size).astype(int), 0, ny - 1)
     
     r_bins = gx * ny + gy
-    r_sort = np.argsort(r_bins)
-    r_sorted_bins, r_first = np.unique(r_bins[r_sort], return_index=True)
-    r_last = np.append(r_first[1:], len(r_sort))
+    if len(refined_pts) > 0:
+        # Vectorized per-cell 30th percentile via lexsort (replaces up to 160k Python np.percentile calls)
+        r_order = np.lexsort((refined_pts[:, 2], r_bins))
+        r_sorted_bins, r_first = np.unique(r_bins[r_order], return_index=True)
+        r_last = np.append(r_first[1:], len(r_order))
+        p30_idx = r_first + ((r_last - r_first - 1) * 0.30).astype(np.int64)
+        grid[r_sorted_bins // ny, r_sorted_bins % ny] = refined_pts[r_order[p30_idx], 2].astype(np.float32)
 
-    for i, b_idx in enumerate(r_sorted_bins):
-        # 30th percentile for stability on roads
-        v = refined_pts[r_sort[r_first[i]:r_last[i]], 2]
-        grid[b_idx // ny, b_idx % ny] = np.percentile(v, 30.0)
-
-    # Removed global_floor to allow DTM to follow deep terrain dips
-    
-    def morph_op(input_grid, op_func, passes=8):
-        curr = input_grid.copy()
-        for _ in range(passes):
-            snapshot = curr.copy()
-            for dx, dy in [(0,1), (0,-1), (1,0), (-1,0), (1,1), (1,-1), (-1,1), (-1,-1)]:
-                s = np.full_like(snapshot, np.nan)
-                txs, txe = max(0, dx), nx + min(0, dx)
-                sxs, sxe = max(0, -dx), nx + min(0, -dx)
-                tys, tye = max(0, dy), ny + min(0, dy)
-                sys, sye = max(0, -dy), ny + min(0, -dy)
-                if txe > txs and tye > tys:
-                    s[txs:txe, tys:tye] = snapshot[sxs:sxe, sys:sye]
-                curr = op_func(curr, s)
-        return curr
-
-    # Final Morphological Polish
-    eroded = morph_op(grid, np.fmin, passes=8)
-    dilated = morph_op(eroded, np.fmax, passes=8)
+    # Final Morphological Polish: 8 passes of 3x3 8-connected erosion/dilation == single 17x17 filter
+    from scipy.ndimage import minimum_filter, maximum_filter
+    nan_mask = np.isnan(grid)
+    eroded = minimum_filter(np.where(nan_mask, np.inf, grid), size=17, mode="nearest")
+    eroded = np.where(np.isinf(eroded), np.nan, eroded)
+    nan_mask2 = np.isnan(eroded)
+    dilated = maximum_filter(np.where(nan_mask2, -np.inf, eroded), size=17, mode="nearest")
+    dilated = np.where(np.isinf(dilated), np.nan, dilated).astype(np.float32)
     grid = simple_fill(dilated, passes=50)
-    
-    # Removed safety floor clipping
-    
+    fill_val = float(np.nanmedian(grid)) if np.any(~np.isnan(grid)) else 0.0
+    if np.isnan(fill_val):
+        fill_val = 0.0
+    if np.any(np.isnan(grid)):
+        grid = np.where(np.isnan(grid), fill_val, grid).astype(np.float32)
+
     return grid, (min_x, min_y), grid_size
 
 def get_ground_elevation(points, ground_model):
@@ -219,24 +209,25 @@ def get_ground_elevation(points, ground_model):
     x0 = np.clip(x0, 0, nx - 1); x1 = np.clip(x1, 0, nx - 1)
     y0 = np.clip(y0, 0, ny - 1); y1 = np.clip(y1, 0, ny - 1)
     
-    # Calculate fractional weights [0, 1]
-    wx = fx - x0
-    wy = fy - y0
-    
+    # Calculate fractional weights clipped strictly to [0, 1] (prevents edge extrapolation)
+    wx = np.clip(fx - x0, 0.0, 1.0)
+    wy = np.clip(fy - y0, 0.0, 1.0)
+
     # Fetch heights at corners
     z00 = grid[x0, y0]
     z10 = grid[x1, y0]
     z01 = grid[x0, y1]
     z11 = grid[x1, y1]
-    
-    # Robust NaN handling: use the median of the whole grid for missing data
-    # This prevents 'sea level' spikes on GPS-height datasets
-    fill_val = np.nanmedian(grid)
-    if np.isnan(fill_val): fill_val = 0 # Final fallback
-    z00[np.isnan(z00)] = fill_val
-    z10[np.isnan(z10)] = fill_val
-    z01[np.isnan(z01)] = fill_val
-    z11[np.isnan(z11)] = fill_val
+
+    # Only compute nanmedian fallback if any sampled corner is actually NaN
+    if np.isnan(z00).any() or np.isnan(z10).any() or np.isnan(z01).any() or np.isnan(z11).any():
+        fill_val = np.nanmedian(grid)
+        if np.isnan(fill_val):
+            fill_val = 0.0
+        z00 = np.where(np.isnan(z00), fill_val, z00)
+        z10 = np.where(np.isnan(z10), fill_val, z10)
+        z01 = np.where(np.isnan(z01), fill_val, z01)
+        z11 = np.where(np.isnan(z11), fill_val, z11)
 
     # Bilinear Interpolation Formula
     z_interp = (z00 * (1 - wx) * (1 - wy) +

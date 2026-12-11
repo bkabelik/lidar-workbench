@@ -138,60 +138,153 @@ class PointceptWorker(QThread):
         intensity_scale = self._compute_intensity_scale(tiles_dir)
 
         from threading import Lock
-        completed_lock = Lock()
+        from queue import Queue, Empty
+        import json as _json
+        import time as _time2
 
-        def classify_one(tile_id: str) -> None:
-            if self._cancelled:
-                return
-            import time as _time2
-            t0 = _time2.perf_counter()
+        completed_lock = Lock()
+        tile_queue: Queue = Queue()
+        for tid in self._tile_ids:
+            tile_queue.put(tid)
+
+        # Resolve config path once
+        config_p = Path(self._config_path_rel)
+        if config_p.is_file():
+            config_full = config_p.resolve()
+        elif (self._pointcept_path / config_p).is_file():
+            config_full = (self._pointcept_path / config_p).resolve()
+        elif (self._pointcept_path / "configs" / config_p).is_file():
+            config_full = (self._pointcept_path / "configs" / config_p).resolve()
+        else:
+            config_full = (self._pointcept_path / self._config_path_rel).resolve()
+        if not config_full.is_file():
+            raise FileNotFoundError(f"Config file not found: {config_full}")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(self._pointcept_path) + os.pathsep + env.get("PYTHONPATH", "")
+
+        def worker_loop() -> None:
+            """Keep ONE persistent prediction.py subprocess alive per worker (no per-tile model reload)."""
+            cmd = [
+                self._python_exe,
+                "-u",
+                str(self._pointcept_path / "prediction.py"),
+                "--worker_stdin",
+                "--model_path", str(self._model_path),
+                "--config_file", str(config_full),
+                "--noise_filter", "no",
+                "--smoothing", self._smoothing,
+                "--voxel_size", str(self._voxel_size),
+                "--intensity_scale", str(intensity_scale),
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                cwd=str(self._pointcept_path),
+                env=env,
+            )
             try:
-                self._classify_tile(tile_id, tiles_dir, intensity_scale)
-                duration = _time2.perf_counter() - t0
-                with self._db.connect() as conn:
-                    self._db.update_status(conn, tile_id, TileStatus.CLASSIFIED)
-                    # Record processing time
-                    tile_info = self._db.get_tile(tile_id)
-                    pt_count = tile_info.get("point_count") if tile_info else None
-                    self._db.record_processing_time(
-                        conn, tile_id, "pointcept",
-                        duration_seconds=duration,
-                        point_count=pt_count,
-                        params={
-                            "model": str(self._model_path),
+                # Wait for model load (__READY__)
+                ready = False
+                for line in proc.stdout:
+                    if "__READY__" in line:
+                        ready = True
+                        break
+                if not ready:
+                    err_txt = proc.stderr.read()[-800:] if proc.stderr else "Worker failed to start"
+                    raise RuntimeError(f"Pointcept persistent worker failed to start:\n{err_txt}")
+
+                while not self._cancelled:
+                    try:
+                        tile_id = tile_queue.get_nowait()
+                    except Empty:
+                        break
+                    t0 = _time2.perf_counter()
+                    try:
+                        tile_info = self._db.get_tile(tile_id)
+                        if tile_info is None:
+                            raise ValueError(f"Tile {tile_id} not found in database")
+                        las_path = tiles_dir / tile_info["filename"]
+                        if not las_path.is_file():
+                            raise FileNotFoundError(f"LAS file not found: {las_path}")
+
+                        job = {
+                            "las_path": str(las_path.resolve()),
+                            "out_path": str(las_path.resolve()),
+                            "intensity_scale": intensity_scale,
                             "voxel_size": self._voxel_size,
                             "smoothing": self._smoothing,
-                            "intensity_scale": intensity_scale,
-                        },
-                        batch_id=batch_id,
-                    )
-                self.tile_done.emit(tile_id)
-                with completed_lock:
-                    completed.append(tile_id)
-                    n_done = len(completed)
-                self.progress.emit(
-                    tile_id,
-                    f"Done: {tile_id} ({n_done}/{total})",
-                    n_done / total * 100.0,
-                )
-            except Exception as exc:
-                logger.exception("Classification failed for %s", tile_id)
-                self.tile_error.emit(tile_id, str(exc))
-                with self._db.connect() as conn:
-                    self._db.update_status(conn, tile_id, TileStatus.ERROR)
+                        }
+                        proc.stdin.write(_json.dumps(job) + "\n")
+                        proc.stdin.flush()
+
+                        res_obj = None
+                        for line in proc.stdout:
+                            s = line.strip()
+                            if s.startswith("__RESULT__:"):
+                                res_obj = _json.loads(s[len("__RESULT__:"):])
+                                break
+                        if not res_obj or not res_obj.get("ok"):
+                            err_msg = (res_obj or {}).get("error") or (proc.stderr.read()[-600:] if proc.stderr else "Unknown error")
+                            raise RuntimeError(err_msg)
+
+                        self._tm.clear_cache()
+                        duration = _time2.perf_counter() - t0
+                        with self._db.connect() as conn:
+                            self._db.update_status(conn, tile_id, TileStatus.CLASSIFIED)
+                            pt_count = tile_info.get("point_count")
+                            self._db.record_processing_time(
+                                conn, tile_id, "pointcept",
+                                duration_seconds=duration,
+                                point_count=pt_count,
+                                params={
+                                    "model": str(self._model_path),
+                                    "voxel_size": self._voxel_size,
+                                    "smoothing": self._smoothing,
+                                    "intensity_scale": intensity_scale,
+                                },
+                                batch_id=batch_id,
+                            )
+                        self.tile_done.emit(tile_id)
+                        with completed_lock:
+                            completed.append(tile_id)
+                            n_done = len(completed)
+                        self.progress.emit(
+                            tile_id,
+                            f"Done: {tile_id} ({n_done}/{total})",
+                            n_done / total * 100.0,
+                        )
+                    except Exception as exc:
+                        logger.exception("Classification failed for %s", tile_id)
+                        self.tile_error.emit(tile_id, str(exc))
+                        with self._db.connect() as conn:
+                            self._db.update_status(conn, tile_id, TileStatus.ERROR)
+            finally:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write(_json.dumps({"cmd": "quit"}) + "\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
 
         from concurrent.futures import ThreadPoolExecutor, as_completed
         workers = min(self._workers, total)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(classify_one, tid): tid for tid in self._tile_ids}
-            for fut in as_completed(futures):
-                if self._cancelled:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    break
+            futs = [pool.submit(worker_loop) for _ in range(workers)]
+            for fut in as_completed(futs):
                 try:
                     fut.result()
-                except Exception:
-                    pass  # already handled in classify_one
+                except Exception as exc:
+                    logger.exception("Pointcept persistent worker crashed: %s", exc)
 
         self.all_done.emit(completed)
 
@@ -199,15 +292,16 @@ class PointceptWorker(QThread):
 
     def _compute_intensity_scale(self, tiles_dir: Path) -> float:
         """
-        Compute the 97th percentile intensity across all selected tiles.
-
-        This is used as ``--intensity_scale`` for Pointcept prediction
-        to normalise intensities to [0, 1] range.
+        Compute the exact 97th percentile intensity across all selected tiles using
+        a streaming 65536-bin uint16 histogram (512 KB RAM instead of GBs).
         """
         logger.info("Computing 97th-percentile intensity across %d tile(s)…",
                      len(self._tile_ids))
-        all_intensities: List[np.ndarray] = []
+        hist = np.zeros(65536, dtype=np.int64)
+        total_pts = 0
+        n_tiles_ok = 0
 
+        import laspy
         for tile_id in self._tile_ids:
             tile_info = self._db.get_tile(tile_id)
             if tile_info is None:
@@ -216,21 +310,27 @@ class PointceptWorker(QThread):
             if not las_path.is_file():
                 continue
             try:
-                import laspy
-                las = laspy.read(las_path)
-                all_intensities.append(np.array(las.intensity, dtype=np.float64))
+                with laspy.open(las_path) as reader:
+                    for chunk in reader.chunk_iterator(1_000_000):
+                        inten = np.asarray(chunk.intensity, dtype=np.uint16)
+                        if len(inten):
+                            hist += np.bincount(inten, minlength=65536)
+                            total_pts += len(inten)
+                n_tiles_ok += 1
             except Exception as exc:
                 logger.warning("Could not read intensities from %s: %s", las_path, exc)
 
-        if not all_intensities:
+        if total_pts == 0:
             logger.warning("No intensity data found — using default 65535.0")
             return 65535.0
 
-        combined = np.concatenate(all_intensities)
-        p97 = float(np.percentile(combined, 97.0))
+        cdf = np.cumsum(hist)
+        target = int(np.ceil(0.97 * total_pts))
+        p97 = float(np.searchsorted(cdf, target))
+        nz = np.flatnonzero(hist)
         logger.info(
-            "Intensity scale (97th pctl): %.1f  (min=%.0f, max=%.0f, n=%d tiles)",
-            p97, combined.min(), combined.max(), len(all_intensities),
+            "Intensity scale (97th pctl): %.1f  (min=%d, max=%d, n=%d tiles, %d pts)",
+            p97, int(nz[0]), int(nz[-1]), n_tiles_ok, total_pts,
         )
         return max(p97, 1.0)  # never zero
 

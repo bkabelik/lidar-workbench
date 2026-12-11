@@ -682,6 +682,26 @@ class PointQCWindow(QMainWindow):
         self._legend_scale_btn.setMenu(scale_menu)
         tb.addWidget(self._legend_scale_btn)
 
+        tb.addSeparator()
+
+        # 2D / Split / 3D View Switcher
+        self._btn_mode_2d = QAction("2D Map", self)
+        self._btn_mode_2d.setCheckable(True)
+        self._btn_mode_2d.setChecked(True)
+        self._btn_mode_2d.triggered.connect(lambda: self._set_qc_view_mode("2d"))
+
+        self._btn_mode_split = QAction("Split 2D+3D", self)
+        self._btn_mode_split.setCheckable(True)
+        self._btn_mode_split.triggered.connect(lambda: self._set_qc_view_mode("split"))
+
+        self._btn_mode_3d = QAction("3D View", self)
+        self._btn_mode_3d.setCheckable(True)
+        self._btn_mode_3d.triggered.connect(lambda: self._set_qc_view_mode("3d"))
+
+        tb.addAction(self._btn_mode_2d)
+        tb.addAction(self._btn_mode_split)
+        tb.addAction(self._btn_mode_3d)
+
     def _setup_central_canvas(self) -> None:
         self._view_box = QCViewBox()
         self._view_box.setAspectLocked(True)
@@ -710,7 +730,157 @@ class PointQCWindow(QMainWindow):
         self._view_box.mouse_moved.connect(self._on_canvas_mouse_moved)
         self._view_box.sigRangeChanged.connect(self._on_view_range_changed)
 
-        self.setCentralWidget(self._plot_widget)
+        # Build central splitter: 2D Map (left) + optional 3D QC View (right)
+        self._qc_splitter = QSplitter(Qt.Horizontal, self)
+        self._qc_splitter.addWidget(self._plot_widget)
+
+        self._qc_3d_container = QWidget()
+        v3_lay = QVBoxLayout(self._qc_3d_container)
+        v3_lay.setContentsMargins(0, 0, 0, 0)
+        v3_lay.setSpacing(2)
+
+        bar3d = QHBoxLayout()
+        bar3d.setContentsMargins(6, 4, 6, 2)
+        bar3d.addWidget(QLabel("<b>3D QC Inspector</b>"))
+        btn_load_pts = QPushButton("Load Tiles")
+        btn_load_pts.setToolTip("Load visible/selected tiles into the 3D QC view")
+        btn_load_pts.clicked.connect(self._load_3d_qc_scene)
+        bar3d.addWidget(btn_load_pts)
+
+        btn_load_prod = QPushButton("Load Products (LOD/Lines)")
+        btn_load_prod.setToolTip("Overlay generated Contours, Breaklines, Powerlines, and LOD1/LOD2 Buildings in 3D")
+        btn_load_prod.clicked.connect(self._load_3d_qc_products)
+        bar3d.addWidget(btn_load_prod)
+
+        btn_clear_3d = QPushButton("Clear Overlays")
+        btn_clear_3d.clicked.connect(self._clear_3d_qc_overlays)
+        bar3d.addWidget(btn_clear_3d)
+        bar3d.addStretch()
+        v3_lay.addLayout(bar3d)
+
+        self._qc_view_3d = None  # Lazily created when 3D/Split mode is first opened
+        self._qc_3d_placeholder = QLabel("Click 'Load Tiles' or switch to 3D/Split to inspect point clouds & products.")
+        self._qc_3d_placeholder.setAlignment(Qt.AlignCenter)
+        v3_lay.addWidget(self._qc_3d_placeholder, 1)
+
+        self._qc_3d_container.setVisible(False)
+        self._qc_splitter.addWidget(self._qc_3d_container)
+        self._qc_splitter.setStretchFactor(0, 1)
+        self._qc_splitter.setStretchFactor(1, 1)
+
+        self.setCentralWidget(self._qc_splitter)
+
+    def _ensure_qc_view_3d(self):
+        if self._qc_view_3d is None:
+            from .view_3d import View3D
+            self._qc_view_3d = View3D(self._qc_3d_container)
+            lay = self._qc_3d_container.layout()
+            if self._qc_3d_placeholder is not None:
+                self._qc_3d_placeholder.hide()
+            lay.addWidget(self._qc_view_3d, 1)
+        return self._qc_view_3d
+
+    def _set_qc_view_mode(self, mode: str) -> None:
+        self._btn_mode_2d.setChecked(mode == "2d")
+        self._btn_mode_split.setChecked(mode == "split")
+        self._btn_mode_3d.setChecked(mode == "3d")
+        if mode == "2d":
+            self._plot_widget.setVisible(True)
+            self._qc_3d_container.setVisible(False)
+        elif mode == "split":
+            self._plot_widget.setVisible(True)
+            self._qc_3d_container.setVisible(True)
+            self._ensure_qc_view_3d()
+            if not self._qc_view_3d.has_geometry:
+                self._load_3d_qc_scene()
+                self._load_3d_qc_products()
+        elif mode == "3d":
+            self._plot_widget.setVisible(False)
+            self._qc_3d_container.setVisible(True)
+            self._ensure_qc_view_3d()
+            if not self._qc_view_3d.has_geometry:
+                self._load_3d_qc_scene()
+                self._load_3d_qc_products()
+
+    def _load_3d_qc_scene(self) -> None:
+        """Load up to 6 tiles (visible in current 2D viewport, or first project tiles) into 3D QC view."""
+        v3 = self._ensure_qc_view_3d()
+        if not self._tm or not self._db:
+            return
+        tiles = [
+            t for t in self._db.get_all_tiles()
+            if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
+        ]
+        if not tiles:
+            return
+        # Prioritize tiles intersecting current 2D view range
+        vr = self._view_box.viewRange()
+        vx0, vx1 = vr[0]
+        vy0, vy1 = vr[1]
+        in_view = []
+        for t in tiles:
+            b = _get_tile_bbox(t)
+            if b and b[2] >= vx0 and b[0] <= vx1 and b[3] >= vy0 and b[1] <= vy1:
+                in_view.append(t["id"])
+        target_ids = (in_view or [t["id"] for t in tiles])[:6]
+
+        xs_l, ys_l, zs_l, cls_l = [], [], [], []
+        for tid in target_ids:
+            d = self._tm.load_tile_points_full(tid)
+            if d and len(d.get("x", [])) > 0:
+                xs_l.append(d["x"])
+                ys_l.append(d["y"])
+                zs_l.append(d["z"])
+                cls_l.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
+        if xs_l:
+            v3.load_point_cloud(
+                np.concatenate(xs_l), np.concatenate(ys_l), np.concatenate(zs_l),
+                classifications=np.concatenate(cls_l),
+            )
+
+    def _load_3d_qc_products(self) -> None:
+        """Auto-load generated 3D products (breaklines, contours, powerlines, LOD2/LOD1 buildings) into 3D QC view."""
+        import json as _json
+        v3 = self._ensure_qc_view_3d()
+        if not self._pm or not self._pm.is_open:
+            return
+        prod_dir = self._pm.exports_dir / "products"
+        if not prod_dir.is_dir():
+            return
+
+        def _load_geojson_lines(fname: str, layer_name: str, color):
+            fp = prod_dir / fname
+            if not fp.is_file():
+                return
+            try:
+                fc = _json.loads(fp.read_text(encoding="utf-8"))
+                pls = []
+                for feat in fc.get("features", []):
+                    geom = feat.get("geometry") or {}
+                    if geom.get("type") == "LineString":
+                        pls.append(geom.get("coordinates", []))
+                    elif geom.get("type") == "MultiLineString":
+                        pls.extend(geom.get("coordinates", []))
+                if pls:
+                    v3.add_overlay_polylines(layer_name, pls, color=color)
+            except Exception as exc:
+                logger.warning("Could not overlay %s in 3D QC: %s", fname, exc)
+
+        _load_geojson_lines("contours.geojson", "contours", (0.75, 0.55, 0.25))
+        _load_geojson_lines("breaklines.geojson", "breaklines", (1.0, 0.2, 0.9))
+        _load_geojson_lines("powerlines.geojson", "powerlines", (1.0, 0.9, 0.1))
+
+        # Prefer LOD2 over LOD1 if both exist
+        lod2_obj = prod_dir / "buildings_lod2.obj"
+        lod1_obj = prod_dir / "buildings_lod1.obj"
+        if lod2_obj.is_file():
+            v3.add_overlay_mesh_obj("buildings_lod2", lod2_obj, color=(0.88, 0.35, 0.25))
+        elif lod1_obj.is_file():
+            v3.add_overlay_mesh_obj("buildings_lod1", lod1_obj, color=(0.85, 0.45, 0.25))
+
+    def _clear_3d_qc_overlays(self) -> None:
+        if self._qc_view_3d is not None:
+            self._qc_view_3d.clear_product_overlays()
 
     def _setup_left_dock(self) -> None:
         dock = QDockWidget("Point QC & Layers", self)

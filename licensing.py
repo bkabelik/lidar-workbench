@@ -481,6 +481,7 @@ class LicenseManager:
         self,
         project_name: str,
         tile_id: str,
+        was_edited: bool = False,
         server_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Release collaborative editing lock on a tile."""
@@ -493,6 +494,7 @@ class LicenseManager:
             "tile_id": tile_id,
             "user_email": self.user_email,
             "node_name": platform.node(),
+            "was_edited": bool(was_edited),
         }
         try:
             req = urllib.request.Request(

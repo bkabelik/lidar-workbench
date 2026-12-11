@@ -55,21 +55,33 @@ MAX_VIEW_3D_POINTS = 500_000  # Safe point limit for Filament OffscreenRenderer
 # ── _PreviewView (shared with preview_dialog — keep in sync) ───────
 
 class _PreviewView(QWidget):
-    """QWidget that paints a stored QPixmap, with mouse orbit/pan callbacks."""
+    """QWidget that paints a stored QPixmap, with Google Earth style mouse/keyboard navigation."""
 
     def __init__(self, parent=None, orbit_callback=None, pan_callback=None,
-                 click_callback=None, dblclick_callback=None):
+                 click_callback=None, dblclick_callback=None,
+                 zoom_callback=None, key_callback=None):
         super().__init__(parent)
         self._pixmap = None
         self._orbit_cb = orbit_callback
         self._pan_cb = pan_callback
         self._click_cb = click_callback
         self._dblclick_cb = dblclick_callback
+        self._zoom_cb = zoom_callback
+        self._key_cb = key_callback
         self._mouse_last = None
         self._mouse_button = None
+        self._mouse_modifiers = Qt.NoModifier
         self._click_start = None  # for distinguishing click vs drag
+        self._pick_mode = False
         self.setMinimumSize(160, 120)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setCursor(Qt.OpenHandCursor)
+
+    def set_pick_mode(self, active: bool) -> None:
+        self._pick_mode = active
+        if self._mouse_button is None:
+            self.setCursor(Qt.CrossCursor if active else Qt.OpenHandCursor)
 
     def set_pixmap(self, pm: QPixmap):
         self._pixmap = pm
@@ -92,9 +104,19 @@ class _PreviewView(QWidget):
                 p.end()
 
     def mousePressEvent(self, event):
+        self.setFocus()
         self._mouse_last = (event.position().x(), event.position().y())
         self._mouse_button = event.button()
+        self._mouse_modifiers = event.modifiers()
         self._click_start = self._mouse_last
+        if event.button() == Qt.LeftButton and not (event.modifiers() & Qt.ShiftModifier):
+            self.setCursor(Qt.ClosedHandCursor)
+        elif event.button() == Qt.MiddleButton or (
+            event.button() == Qt.LeftButton and (event.modifiers() & Qt.ShiftModifier)
+        ):
+            self.setCursor(Qt.SizeAllCursor)
+        elif event.button() == Qt.RightButton:
+            self.setCursor(Qt.SizeVerCursor)
 
     def mouseMoveEvent(self, event):
         if self._mouse_last is None:
@@ -103,32 +125,70 @@ class _PreviewView(QWidget):
         dx = x - self._mouse_last[0]
         dy = y - self._mouse_last[1]
         self._mouse_last = (x, y)
+        mods = event.modifiers()
 
-        if self._mouse_button == Qt.LeftButton and self._orbit_cb:
-            self._orbit_cb("orbit", dx, dy)
-        elif self._mouse_button == Qt.MiddleButton and self._pan_cb:
-            self._pan_cb("pan", dx, dy)
+        # Google Earth style controls:
+        # - Left-Drag: Pan horizontally on ground plane (Ctrl+Left-Drag: screen-space pan)
+        # - Shift+Left-Drag or Middle-Drag: Orbit / Tilt
+        # - Right-Drag (vertical): Smooth continuous zoom
+        if self._mouse_button == Qt.LeftButton:
+            if mods & Qt.ShiftModifier:
+                if self._orbit_cb:
+                    self._orbit_cb("orbit", dx, dy)
+            elif mods & Qt.ControlModifier:
+                if self._pan_cb:
+                    self._pan_cb("pan_screen", dx, dy)
+            else:
+                if self._pan_cb:
+                    self._pan_cb("pan", dx, dy)
+        elif self._mouse_button == Qt.MiddleButton:
+            if self._orbit_cb:
+                self._orbit_cb("orbit", dx, dy)
+        elif self._mouse_button == Qt.RightButton:
+            if self._zoom_cb:
+                # Drag down = zoom in, drag up = zoom out (Google Earth Pro)
+                self._zoom_cb(dy * 0.015, None, None)
+            elif self._orbit_cb:
+                self._orbit_cb("zoom", dy * 0.05, 0.0)
 
     def mouseReleaseEvent(self, event):
         if event.button() == self._mouse_button:
             # Distinguish click (small movement) from drag
-            if self._click_start is not None and self._click_cb is not None:
+            if (
+                event.button() == Qt.LeftButton
+                and self._click_start is not None
+                and self._click_cb is not None
+            ):
                 ex, ey = event.position().x(), event.position().y()
                 dist = ((ex - self._click_start[0])**2 + (ey - self._click_start[1])**2)**0.5
                 if dist < 4:  # < 4 pixels = click, not drag
                     self._click_cb(ex, ey)
             self._mouse_last = None
             self._mouse_button = None
+            self._mouse_modifiers = Qt.NoModifier
             self._click_start = None
+            self.setCursor(Qt.CrossCursor if self._pick_mode else Qt.OpenHandCursor)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self._dblclick_cb is not None:
-            self._dblclick_cb(event.position().x(), event.position().y())
+            self._dblclick_cb(event.position().x(), event.position().y(), "in")
+        elif event.button() == Qt.RightButton and self._dblclick_cb is not None:
+            self._dblclick_cb(event.position().x(), event.position().y(), "out")
 
     def wheelEvent(self, event):
-        if self._orbit_cb is None:
+        steps = event.angleDelta().y() / 120.0
+        if steps == 0:
             return
-        self._orbit_cb("zoom", event.angleDelta().y() / 120.0, 0.0)
+        if self._zoom_cb is not None:
+            self._zoom_cb(steps, event.position().x(), event.position().y())
+        elif self._orbit_cb is not None:
+            self._orbit_cb("zoom", steps, 0.0)
+
+    def keyPressEvent(self, event):
+        if self._key_cb is not None and self._key_cb(event.key()):
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 # ── Flightline palette (20 distinct colours) ───────────────────────
@@ -208,6 +268,20 @@ class View3D(QWidget):
 
         # Class visibility: None = all visible (bool array indexed by class code)
         self._class_visibility: Optional[np.ndarray] = None
+        self._subsample_step: int = 1
+        self._persistent_pcd = None
+        self._persistent_pts_count: int = 0
+        self._class_lut = np.array(
+            [ASPRS_CLASS_COLORS.get(i, FALLBACK_CLASS_COLOR) for i in range(256)],
+            dtype=np.float64,
+        )
+
+        # Coalesce high-frequency mouseMove/wheel events to <= 60 Hz (huge Windows speedup)
+        from PySide6.QtCore import QTimer
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(16)
+        self._render_timer.timeout.connect(self._render)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -217,6 +291,17 @@ class View3D(QWidget):
             pan_callback=self._on_pan,
             click_callback=self._on_click,
             dblclick_callback=self._on_dblclick,
+            zoom_callback=self._on_zoom,
+            key_callback=self._on_key,
+        )
+        self._view.setToolTip(
+            "3D Navigation (Google Earth style):\n"
+            "• Left-Drag: Pan across terrain (Ctrl+Left-Drag: vertical pan)\n"
+            "• Middle-Drag or Shift+Left-Drag: Tilt / Orbit\n"
+            "• Scroll Wheel: Zoom toward cursor\n"
+            "• Right-Drag Up/Down: Smooth zoom\n"
+            "• Double-Click Left/Right: Zoom in/out\n"
+            "• Keys: N = North up, R = Reset view, Arrows = Pan"
         )
         layout.addWidget(self._view, 1)
 
@@ -246,6 +331,7 @@ class View3D(QWidget):
             return
 
         # Subsample for GPU budget (capped at MAX_VIEW_3D_POINTS for Filament buffer safety)
+        step = 1
         if n > MAX_VIEW_3D_POINTS:
             step = int(math.ceil(n / MAX_VIEW_3D_POINTS))
             xs = xs[::step]
@@ -259,6 +345,7 @@ class View3D(QWidget):
                 return_numbers = return_numbers[::step]
             if point_source_ids is not None:
                 point_source_ids = point_source_ids[::step]
+        self._subsample_step = step
 
         self._point_data = {
             "x": xs, "y": ys, "z": zs,
@@ -289,10 +376,31 @@ class View3D(QWidget):
         if self._point_data is None or "x" not in self._point_data:
             return
         n = len(self._point_data["x"])
-        if len(classifications) >= n:
+        step = getattr(self, "_subsample_step", 1)
+        if step > 1 and len(classifications) > n:
+            sub = classifications[::step][:n]
+            self._point_data["classification"] = sub.copy()
+        elif len(classifications) >= n:
             self._point_data["classification"] = classifications[:n].copy()
         elif len(classifications) == len(self._point_data.get("classification", [])):
             self._point_data["classification"] = classifications.copy()
+
+        # Fast path: in-place color update on persistent Open3D PointCloud when all points visible
+        if (
+            self._persistent_pcd is not None
+            and self._persistent_pts_count == n
+            and not self._hidden_flightlines
+            and (self._class_visibility is None or bool(self._class_visibility.all()))
+            and hasattr(self._renderer, "_vis")
+        ):
+            try:
+                colors = self._compute_colours(self._point_data)
+                self._persistent_pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0, 1))
+                self._renderer._vis.update_geometry(self._persistent_pcd)
+                self._schedule_render()
+                return
+            except Exception:
+                pass
         self._rebuild_scene()
 
     def load_point_cloud_colored(self, xs, ys, zs, colors):
@@ -467,6 +575,7 @@ class View3D(QWidget):
     def point_info_active(self, value: bool) -> None:
         """Enable/disable Point Info tool. When disabled, clears the pick marker."""
         self._point_info_active = value
+        self._view.set_pick_mode(bool(value))
         if not value:
             # Clear pick marker when tool is deactivated
             self._picked_pt = None
@@ -527,12 +636,104 @@ class View3D(QWidget):
         """Safely clear geometries from the Open3D scene without destroying engine state."""
         if self._scene is None:
             return
-        for name in ("_points", "_highlight", "_picked_marker", "_focus_marker"):
+        names = ["_points", "_highlight", "_picked_marker", "_focus_marker"]
+        names.extend(list(getattr(self, "_product_geoms", [])))
+        for name in names:
             try:
                 if self._scene.has_geometry(name):
                     self._scene.remove_geometry(name)
             except Exception:
                 pass
+        if hasattr(self, "_product_geoms"):
+            self._product_geoms.clear()
+
+    def clear_product_overlays(self) -> None:
+        """Remove all 3D product overlays (breaklines, contours, powerlines, LOD meshes)."""
+        if self._scene is None:
+            return
+        for name in list(getattr(self, "_product_geoms", [])):
+            try:
+                if self._scene.has_geometry(name):
+                    self._scene.remove_geometry(name)
+            except Exception:
+                pass
+        self._product_geoms = []
+        self._render()
+
+    def add_overlay_polylines(self, name: str, polylines: list, color=(1.0, 0.85, 0.1)) -> bool:
+        """Overlay 3D world-coordinate polylines (contours, breaklines, powerlines) onto the 3D view."""
+        if self._scene is None or not HAS_OPEN3D or not polylines:
+            return False
+        gname = f"_prod_{name}"
+        if not hasattr(self, "_product_geoms"):
+            self._product_geoms = []
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+        except Exception:
+            pass
+
+        pts_all = []
+        lines_all = []
+        idx = 0
+        offset = self._world_offset if self._world_offset is not None else np.zeros(3, dtype=np.float64)
+        for pl in polylines:
+            arr = np.asarray(pl, dtype=np.float64)
+            if arr.ndim != 2 or len(arr) < 2 or arr.shape[1] < 3:
+                continue
+            local = arr[:, :3] - offset
+            pts_all.append(local)
+            for k in range(len(local) - 1):
+                lines_all.append([idx + k, idx + k + 1])
+            idx += len(local)
+        if not pts_all or not lines_all:
+            return False
+
+        ls = o3d.geometry.LineSet()
+        ls.points = o3d.utility.Vector3dVector(np.vstack(pts_all))
+        ls.lines = o3d.utility.Vector2iVector(np.asarray(lines_all, dtype=np.int32))
+        ls.colors = o3d.utility.Vector3dVector(np.tile(np.asarray(color, dtype=np.float64), (len(lines_all), 1)))
+        mat = o3d_render.MaterialRecord()
+        mat.shader = "unlitLine"
+        mat.line_width = 2.0
+        self._scene.add_geometry(gname, ls, mat)
+        if gname not in self._product_geoms:
+            self._product_geoms.append(gname)
+        self._render()
+        return True
+
+    def add_overlay_mesh_obj(self, name: str, obj_path, color=(0.88, 0.35, 0.25)) -> bool:
+        """Overlay a 3D OBJ mesh (e.g. LOD1/LOD2 buildings) onto the 3D view."""
+        if self._scene is None or not HAS_OPEN3D:
+            return False
+        from pathlib import Path
+        p = Path(obj_path)
+        if not p.is_file():
+            return False
+        gname = f"_prod_{name}"
+        if not hasattr(self, "_product_geoms"):
+            self._product_geoms = []
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+            mesh = o3d.io.read_triangle_mesh(str(p))
+            if not mesh.has_vertices() or not mesh.has_triangles():
+                return False
+            if self._world_offset is not None:
+                mesh.translate(-self._world_offset)
+            mesh.compute_vertex_normals()
+            mesh.paint_uniform_color(list(color))
+            mat = o3d_render.MaterialRecord()
+            mat.shader = "defaultLit"
+            mat.base_color = [float(color[0]), float(color[1]), float(color[2]), 0.85]
+            self._scene.add_geometry(gname, mesh, mat)
+            if gname not in self._product_geoms:
+                self._product_geoms.append(gname)
+            self._render()
+            return True
+        except Exception as exc:
+            logger.warning("Could not load 3D overlay mesh %s: %s", p, exc)
+            return False
 
     def _init_renderer(self):
         if self._renderer is not None:
@@ -610,6 +811,8 @@ class View3D(QWidget):
             mat.shader = "defaultUnlit"
             mat.point_size = 2.5
 
+            self._persistent_pcd = pcd
+            self._persistent_pts_count = len(xs)
             self._scene.add_geometry("_points", pcd, mat)
 
             # Re-add pick marker if one exists
@@ -635,9 +838,7 @@ class View3D(QWidget):
         if mode == "class":
             cls = d["classification"]
             if cls is not None:
-                for code in np.unique(cls):
-                    c = ASPRS_CLASS_COLORS.get(int(code), FALLBACK_CLASS_COLOR)
-                    colors[cls == code] = c
+                colors = self._class_lut[np.clip(cls.astype(np.int32), 0, 255)]
             else:
                 colors[:] = 0.5
         elif mode == "height":
@@ -679,66 +880,198 @@ class View3D(QWidget):
 
         return colors
 
+    def _schedule_render(self):
+        """Coalesce rapid interactive renders to at most 60 Hz."""
+        if not self._render_timer.isActive():
+            self._render_timer.start()
+
     def _render(self):
         if self._renderer is None:
             return
         self._renderer.setup_camera(self._cam_fov, self._cam_center,
                                      self._cam_eye, self._cam_up)
         try:
-            img = self._renderer.render_to_image()
-            arr = np.asarray(img).copy()
+            if hasattr(self._renderer, "render_to_numpy"):
+                arr = self._renderer.render_to_numpy()
+            else:
+                img = self._renderer.render_to_image()
+                arr = np.ascontiguousarray(np.asarray(img))
             h, w = arr.shape[:2]
             ch = arr.shape[2] if arr.ndim == 3 else 1
             fmt = {4: QImage.Format_RGBA8888, 3: QImage.Format_RGB888}.get(
                 ch, QImage.Format_Grayscale8)
             qimg = QImage(arr.data, w, h, w * ch, fmt)
-            self._view.set_pixmap(QPixmap.fromImage(qimg.copy()))
+            self._view.set_pixmap(QPixmap.fromImage(qimg))
         except Exception as exc:
             logger.warning("Render failed: %s", exc)
 
+    def _camera_basis(self):
+        """Return (forward, screen_right, screen_up, dist) in local scene coordinates."""
+        offset = self._cam_center - self._cam_eye
+        dist = float(np.linalg.norm(offset))
+        if dist < 1e-6:
+            return (
+                np.array([0.0, 1.0, 0.0]),
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+                1.0,
+            )
+        forward = offset / dist
+        world_up = self._cam_up / (np.linalg.norm(self._cam_up) + 1e-12)
+        right = np.cross(forward, world_up)
+        r_norm = float(np.linalg.norm(right))
+        if r_norm < 1e-6:
+            # Looking straight down/up: pick arbitrary horizontal right
+            right = np.array([1.0, 0.0, 0.0])
+        else:
+            right = right / r_norm
+        screen_up = np.cross(right, forward)
+        screen_up /= np.linalg.norm(screen_up) + 1e-12
+        return forward, right, screen_up, dist
+
+    def _ray_to_ground_plane(self, sx: float, sy: float) -> Optional[np.ndarray]:
+        """Intersect mouse screen position (sx, sy) with the horizontal plane z = _cam_center[2]."""
+        vp_w = max(self._view.width(), 1)
+        vp_h = max(self._view.height(), 1)
+        forward, right, screen_up, dist = self._camera_basis()
+        ndc_x = (sx / vp_w - 0.5) * 2.0
+        ndc_y = (0.5 - sy / vp_h) * 2.0
+        half_h = math.tan(math.radians(self._cam_fov / 2.0))
+        half_w = half_h * vp_w / vp_h
+        ray_dir = forward + ndc_x * half_w * right + ndc_y * half_h * screen_up
+        ray_dir /= np.linalg.norm(ray_dir) + 1e-12
+        if abs(ray_dir[2]) < 1e-4:
+            return None
+        t = (self._cam_center[2] - self._cam_eye[2]) / ray_dir[2]
+        if t <= 0.0 or t > dist * 12.0:
+            return None
+        return self._cam_eye + t * ray_dir
+
     def _on_orbit(self, action, dx, dy):
+        """Google Earth style orbit/tilt around _cam_center (Middle-Drag or Shift+Left-Drag)."""
         if self._renderer is None:
             return
         if action == "orbit":
             direction = self._cam_eye - self._cam_center
-            up = self._cam_up / np.linalg.norm(self._cam_up)
+            dist = float(np.linalg.norm(direction))
+            if dist < 1e-6:
+                return
+            up = self._cam_up / (np.linalg.norm(self._cam_up) + 1e-12)
+            # Horizontal drag rotates azimuth around Z
             angle_h = -dx * 0.005
             cos_h, sin_h = math.cos(angle_h), math.sin(angle_h)
-            direction = (cos_h * direction + sin_h * np.cross(up, direction)
-                         + (1 - cos_h) * np.dot(direction, up) * up)
+            direction = (
+                cos_h * direction
+                + sin_h * np.cross(up, direction)
+                + (1.0 - cos_h) * np.dot(direction, up) * up
+            )
+            # Vertical drag tilts pitch (drag up -> tilt toward horizon, drag down -> toward top-down)
             right = np.cross(direction, up)
-            right /= np.linalg.norm(right) + 1e-12
-            angle_v = -dy * 0.005
-            cos_v, sin_v = math.cos(angle_v), math.sin(angle_v)
-            new_dir = cos_v * direction + sin_v * np.cross(right, direction)
-            if np.dot(new_dir / (np.linalg.norm(new_dir) + 1e-12), up) < 0.99:
-                direction = new_dir
+            r_norm = float(np.linalg.norm(right))
+            if r_norm > 1e-6:
+                right /= r_norm
+                angle_v = dy * 0.005
+                cos_v, sin_v = math.cos(angle_v), math.sin(angle_v)
+                new_dir = cos_v * direction + sin_v * np.cross(right, direction)
+                # Clamp pitch cleanly so camera never flips over nadir or underground pole
+                up_dot = float(np.dot(new_dir / (np.linalg.norm(new_dir) + 1e-12), up))
+                if -0.35 < up_dot < 0.999:
+                    direction = new_dir
             self._cam_eye = self._cam_center + direction
         elif action == "zoom":
-            direction = self._cam_eye - self._cam_center
-            dist = float(np.linalg.norm(direction))
-            new_dist = dist * (1.0 - dx * 0.1)
-            if new_dist > 0.01:
-                self._cam_eye = self._cam_center + direction / dist * new_dist
-        self._render()
+            self._on_zoom(dx, None, None)
+            return
+        self._schedule_render()
 
-    def _on_pan(self, action, dx, dy):
-        """Pan the camera center and eye by dx/dy in screen space."""
-        if self._renderer is None or action != "pan":
+    def _on_zoom(self, steps: float, sx: Optional[float], sy: Optional[float]):
+        """Smooth exponential zoom; zooms toward the cursor ground-plane hit when (sx, sy) is given."""
+        if self._renderer is None:
             return
         direction = self._cam_eye - self._cam_center
         dist = float(np.linalg.norm(direction))
-        direction /= dist
-        up = self._cam_up / np.linalg.norm(self._cam_up)
-        right = np.cross(direction, up)
-        right /= np.linalg.norm(right) + 1e-12
+        if dist < 1e-6:
+            return
+        scale = math.pow(0.85, steps)
+        new_dist = dist * scale
+        if new_dist < 0.5:
+            scale = 0.5 / dist
+        elif new_dist > 500_000.0:
+            scale = 500_000.0 / dist
 
-        pan_speed = dist * 0.002
-        shift = -dx * right * pan_speed + dy * up * pan_speed
+        hit = self._ray_to_ground_plane(sx, sy) if (sx is not None and sy is not None) else None
+        if hit is not None:
+            # Keep the terrain point under the cursor stationary while zooming
+            self._cam_eye = hit + (self._cam_eye - hit) * scale
+            self._cam_center = hit + (self._cam_center - hit) * scale
+        else:
+            self._cam_eye = self._cam_center + direction * scale
+        self._schedule_render()
+
+    def _on_pan(self, action, dx, dy):
+        """Google Earth style pan: horizontal ground-plane grab-and-drag (or screen-space with Ctrl)."""
+        if self._renderer is None or action not in ("pan", "pan_screen"):
+            return
+        vp_h = max(self._view.height(), 1)
+        forward, right, screen_up, dist = self._camera_basis()
+        # Exact meters-per-pixel at _cam_center
+        meters_per_px = dist * 2.0 * math.tan(math.radians(self._cam_fov / 2.0)) / vp_h
+
+        if action == "pan_screen":
+            shift = (-dx * meters_per_px) * right + (dy * meters_per_px) * screen_up
+        else:
+            # Horizontal XY ground-plane pan
+            fwd_xy = np.array([forward[0], forward[1], 0.0], dtype=np.float64)
+            f_norm = float(np.linalg.norm(fwd_xy))
+            if f_norm > 1e-4:
+                fwd_xy /= f_norm
+            else:
+                fwd_xy = np.array([screen_up[0], screen_up[1], 0.0], dtype=np.float64)
+                f_norm = float(np.linalg.norm(fwd_xy))
+                if f_norm > 1e-4:
+                    fwd_xy /= f_norm
+                else:
+                    fwd_xy = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            # Compensate foreshortening gently when tilted, clamped for grazing angles
+            pitch_factor = 1.0 / max(abs(float(forward[2])), 0.25)
+            shift = (-dx * meters_per_px) * right + (dy * meters_per_px * pitch_factor) * fwd_xy
 
         self._cam_center = self._cam_center + shift
         self._cam_eye = self._cam_eye + shift
-        self._render()
+        self._schedule_render()
+
+    def _on_key(self, key: int) -> bool:
+        """Google Earth style keyboard shortcuts: N = North up, R = Reset view, Arrows = Pan."""
+        if self._renderer is None:
+            return False
+        if key == Qt.Key_N:
+            # Align heading to North (+Y) while preserving tilt and distance
+            offset = self._cam_eye - self._cam_center
+            dist = float(np.linalg.norm(offset))
+            if dist > 1e-6:
+                horiz = math.hypot(float(offset[0]), float(offset[1]))
+                self._cam_eye = self._cam_center + np.array([0.0, -horiz, float(offset[2])])
+                self._schedule_render()
+            return True
+        if key == Qt.Key_R:
+            if self._point_data is not None and len(self._point_data["x"]) > 0:
+                d = self._point_data
+                self._fit_camera(d["x"], d["y"], d["z"])
+                self._schedule_render()
+            return True
+        pan_step = 40.0
+        if key == Qt.Key_Left:
+            self._on_pan("pan", pan_step, 0.0)
+            return True
+        if key == Qt.Key_Right:
+            self._on_pan("pan", -pan_step, 0.0)
+            return True
+        if key == Qt.Key_Up:
+            self._on_pan("pan", 0.0, pan_step)
+            return True
+        if key == Qt.Key_Down:
+            self._on_pan("pan", 0.0, -pan_step)
+            return True
+        return False
 
     def _on_click(self, sx, sy):
         """Handle a click in the 3D view — project all points to screen
@@ -795,10 +1128,14 @@ class View3D(QWidget):
             wz += self._world_offset[2]
         self.point_picked.emit(nearest, wx, wy, wz, cls, intens)
 
-    def _on_dblclick(self, sx, sy):
-        """Double-click: re-center the orbit on the nearest point."""
+    def _on_dblclick(self, sx, sy, direction="in"):
+        """Google Earth style double-click: Left = center & zoom in, Right = zoom out."""
         if self._point_data is None or self._renderer is None:
             return
+        if direction == "out":
+            self._on_zoom(-3.5, sx, sy)
+            return
+
         d = self._point_data
         n = len(d["x"])
         if n == 0:
@@ -819,13 +1156,21 @@ class View3D(QWidget):
         pixel_dist[~in_front] = np.inf
 
         nearest = int(np.argmin(pixel_dist))
-        if pixel_dist[nearest] > 30:
-            return  # generous tolerance for double-click
+        if pixel_dist[nearest] <= 30:
+            new_center = np.array([
+                float(d["x"][nearest]), float(d["y"][nearest]), float(d["z"][nearest])
+            ])
+        else:
+            hit = self._ray_to_ground_plane(sx, sy)
+            if hit is None:
+                return
+            new_center = hit
 
-        new_center = np.array([float(d["x"][nearest]), float(d["y"][nearest]), float(d["z"][nearest])])
         offset = self._cam_eye - self._cam_center
+        dist = float(np.linalg.norm(offset))
+        new_dist = max(dist * 0.55, 1.0)
         self._cam_center = new_center
-        self._cam_eye = new_center + offset
+        self._cam_eye = new_center + (offset / max(dist, 1e-6)) * new_dist
         self._render()
 
     def _project_to_screen(self, pts, vp_w, vp_h):

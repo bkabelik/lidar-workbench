@@ -1,0 +1,395 @@
+"""
+LiDAR Workbench — Products & Feature Extraction Dialog.
+
+Provides a unified interface (right before PointQC) to generate derived survey products:
+  - Contour Lines (GeoJSON + DXF)
+  - Breaklines (3D GeoJSON + DXF)
+  - Volume Calculation (Cut / Fill / Net -> JSON + CSV)
+  - Powerlines & Poles (3D Catenary GeoJSON + DXF + CSV)
+  - Buildings & LODs (2D Footprints GeoJSON + LOD1 & LOD2 3D OBJ + CityJSON)
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import products as prod_mod
+
+logger = logging.getLogger("lidar_workbench.gui.products_dialog")
+
+
+class _ProductsWorker(QThread):
+    progress = Signal(str, float)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        tile_manager,
+        tile_ids: List[str],
+        out_dir: Path,
+        tasks: Dict[str, dict],
+        crs_epsg: Optional[int] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._tm = tile_manager
+        self._tile_ids = tile_ids
+        self._out_dir = out_dir
+        self._tasks = tasks
+        self._crs_epsg = crs_epsg
+
+    def run(self):
+        try:
+            self.progress.emit(f"Loading points from {len(self._tile_ids)} tile(s)…", 5.0)
+            xs_list, ys_list, zs_list, cls_list = [], [], [], []
+            for idx, tid in enumerate(self._tile_ids):
+                d = self._tm.load_tile_points_full(tid)
+                if not d or len(d.get("x", [])) == 0:
+                    continue
+                xs_list.append(d["x"])
+                ys_list.append(d["y"])
+                zs_list.append(d["z"])
+                cls_list.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
+                self.progress.emit(
+                    f"Loaded tile {idx + 1}/{len(self._tile_ids)} ({tid})…",
+                    5.0 + 20.0 * ((idx + 1) / max(1, len(self._tile_ids))),
+                )
+
+            if not xs_list:
+                self.failed.emit("No points found in the selected tiles.")
+                return
+
+            xs = np.concatenate(xs_list)
+            ys = np.concatenate(ys_list)
+            zs = np.concatenate(zs_list)
+            cls = np.concatenate(cls_list)
+
+            results: Dict[str, Any] = {}
+            enabled = [(k, v) for k, v in self._tasks.items() if v.get("enabled")]
+            if not enabled:
+                self.failed.emit("Please enable at least one product to generate.")
+                return
+
+            n_tasks = len(enabled)
+            for t_idx, (name, params) in enumerate(enabled):
+                base_pct = 25.0 + (t_idx / n_tasks) * 70.0
+                span_pct = 70.0 / n_tasks
+
+                def _cb(msg, pct, bp=base_pct, sp=span_pct):
+                    self.progress.emit(msg, bp + (pct / 100.0) * sp)
+
+                if name == "contours":
+                    results["contours"] = prod_mod.extract_contours(
+                        xs, ys, zs, self._out_dir, classifications=cls,
+                        resolution=params["resolution"],
+                        interval=params["interval"],
+                        major_every=params["major_every"],
+                        min_length=params["min_length"],
+                        smooth_sigma=params["smooth_sigma"],
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "breaklines":
+                    results["breaklines"] = prod_mod.extract_breaklines(
+                        xs, ys, zs, self._out_dir, classifications=cls,
+                        resolution=params["resolution"],
+                        curvature_percentile=params["curvature_percentile"],
+                        min_length=params["min_length"],
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "volume":
+                    results["volume"] = prod_mod.calculate_volume(
+                        xs, ys, zs, self._out_dir, classifications=cls,
+                        resolution=params["resolution"],
+                        ref_z=params.get("ref_z"),
+                        progress_callback=_cb,
+                    )
+                elif name == "powerlines":
+                    results["powerlines"] = prod_mod.extract_powerlines(
+                        xs, ys, zs, cls, self._out_dir,
+                        wire_cluster_eps=params["wire_eps"],
+                        pole_cluster_eps=params["pole_eps"],
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "buildings":
+                    results["buildings"] = prod_mod.extract_buildings_and_lods(
+                        xs, ys, zs, cls, self._out_dir,
+                        cluster_eps=params["cluster_eps"],
+                        min_area_m2=params["min_area"],
+                        build_lod1=params["lod1"],
+                        build_lod2=params["lod2"],
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+
+            self.progress.emit("All selected products generated.", 100.0)
+            self.finished_ok.emit(results)
+        except Exception as exc:
+            logger.exception("Product generation failed")
+            self.failed.emit(str(exc))
+
+
+class ProductsDialog(QDialog):
+    """Unified dialog for Contours, Breaklines, Volume Calculation, Powerlines, and Buildings/LODs."""
+
+    products_generated = Signal(dict)  # emits results dict
+
+    def __init__(
+        self,
+        tile_manager,
+        tile_ids: List[str],
+        output_dir: Path,
+        crs_epsg: Optional[int] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._tm = tile_manager
+        self._tile_ids = list(tile_ids)
+        self._out_dir = Path(output_dir)
+        self._crs_epsg = crs_epsg
+        self._worker: Optional[_ProductsWorker] = None
+
+        self.setWindowTitle("Products & Feature Extraction")
+        self.setMinimumSize(640, 560)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+
+        hdr = QLabel(
+            f"<b>Target Tiles:</b> {len(self._tile_ids)} tile(s) &nbsp;|&nbsp; "
+            f"<b>Output:</b> <code>{self._out_dir}</code>"
+        )
+        hdr.setWordWrap(True)
+        layout.addWidget(hdr)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._build_contours_tab(), "Contours")
+        tabs.addTab(self._build_breaklines_tab(), "Breaklines")
+        tabs.addTab(self._build_volume_tab(), "Volume")
+        tabs.addTab(self._build_powerlines_tab(), "Powerlines")
+        tabs.addTab(self._build_buildings_tab(), "Buildings & LODs")
+        layout.addWidget(tabs)
+
+        # Progress & Log
+        self._status_lbl = QLabel("Configure one or more products above and click Generate.")
+        layout.addWidget(self._status_lbl)
+
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 100)
+        layout.addWidget(self._progress)
+
+        self._log = QTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setMaximumHeight(120)
+        layout.addWidget(self._log)
+
+        btn_row = QHBoxLayout()
+        self._run_btn = QPushButton("▶ Generate Selected Products")
+        self._run_btn.setStyleSheet("QPushButton { font-weight: bold; padding: 6px 14px; }")
+        self._run_btn.clicked.connect(self._on_run)
+        btn_row.addStretch()
+        btn_row.addWidget(self._run_btn)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _build_contours_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_contours = QCheckBox("Generate Contour Lines (3D GeoJSON + DXF)")
+        self._chk_contours.setChecked(True)
+        form.addRow(self._chk_contours)
+
+        self._cnt_res = QDoubleSpinBox(); self._cnt_res.setRange(0.2, 10.0); self._cnt_res.setValue(1.0); self._cnt_res.setSuffix(" m")
+        form.addRow("DTM Grid Resolution:", self._cnt_res)
+
+        self._cnt_int = QDoubleSpinBox(); self._cnt_int.setRange(0.1, 50.0); self._cnt_int.setValue(1.0); self._cnt_int.setSuffix(" m")
+        form.addRow("Contour Interval:", self._cnt_int)
+
+        self._cnt_maj = QSpinBox(); self._cnt_maj.setRange(1, 20); self._cnt_maj.setValue(5)
+        form.addRow("Major Contour Every N:", self._cnt_maj)
+
+        self._cnt_minlen = QDoubleSpinBox(); self._cnt_minlen.setRange(0.5, 100.0); self._cnt_minlen.setValue(5.0); self._cnt_minlen.setSuffix(" m")
+        form.addRow("Min Line Length:", self._cnt_minlen)
+
+        self._cnt_smooth = QDoubleSpinBox(); self._cnt_smooth.setRange(0.0, 5.0); self._cnt_smooth.setValue(0.8); self._cnt_smooth.setSingleStep(0.2)
+        form.addRow("Smoothing Sigma:", self._cnt_smooth)
+        return w
+
+    def _build_breaklines_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_breaklines = QCheckBox("Generate Automated Breaklines (3D GeoJSON + DXF)")
+        self._chk_breaklines.setChecked(False)
+        form.addRow(self._chk_breaklines)
+
+        self._brk_res = QDoubleSpinBox(); self._brk_res.setRange(0.2, 5.0); self._brk_res.setValue(0.5); self._brk_res.setSuffix(" m")
+        form.addRow("DTM Grid Resolution:", self._brk_res)
+
+        self._brk_pct = QDoubleSpinBox(); self._brk_pct.setRange(75.0, 99.5); self._brk_pct.setValue(93.0); self._brk_pct.setSuffix(" %")
+        form.addRow("Curvature Ridge Percentile:", self._brk_pct)
+
+        self._brk_minlen = QDoubleSpinBox(); self._brk_minlen.setRange(1.0, 50.0); self._brk_minlen.setValue(4.0); self._brk_minlen.setSuffix(" m")
+        form.addRow("Min Breakline Length:", self._brk_minlen)
+        return w
+
+    def _build_volume_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_volume = QCheckBox("Calculate Cut / Fill Volume (JSON + CSV Report)")
+        self._chk_volume.setChecked(False)
+        form.addRow(self._chk_volume)
+
+        self._vol_res = QDoubleSpinBox(); self._vol_res.setRange(0.1, 5.0); self._vol_res.setValue(0.5); self._vol_res.setSuffix(" m")
+        form.addRow("Grid Resolution:", self._vol_res)
+
+        self._vol_auto_plane = QCheckBox("Auto-fit base plane from boundary (stockpile mode)")
+        self._vol_auto_plane.setChecked(True)
+        form.addRow(self._vol_auto_plane)
+
+        self._vol_ref_z = QDoubleSpinBox(); self._vol_ref_z.setRange(-1000.0, 10000.0); self._vol_ref_z.setValue(0.0); self._vol_ref_z.setDecimals(3); self._vol_ref_z.setSuffix(" m")
+        self._vol_ref_z.setEnabled(False)
+        self._vol_auto_plane.toggled.connect(lambda c: self._vol_ref_z.setEnabled(not c))
+        form.addRow("Constant Reference Z:", self._vol_ref_z)
+        return w
+
+    def _build_powerlines_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_powerlines = QCheckBox("Extract Powerlines (Class 14 Catenaries) & Poles (Class 15)")
+        self._chk_powerlines.setChecked(False)
+        form.addRow(self._chk_powerlines)
+
+        self._pw_wire_eps = QDoubleSpinBox(); self._pw_wire_eps.setRange(0.5, 15.0); self._pw_wire_eps.setValue(2.5); self._pw_wire_eps.setSuffix(" m")
+        form.addRow("Wire Cluster Radius:", self._pw_wire_eps)
+
+        self._pw_pole_eps = QDoubleSpinBox(); self._pw_pole_eps.setRange(0.5, 15.0); self._pw_pole_eps.setValue(3.0); self._pw_pole_eps.setSuffix(" m")
+        form.addRow("Pole Cluster Radius:", self._pw_pole_eps)
+        return w
+
+    def _build_buildings_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_buildings = QCheckBox("Extract Building Footprints (Class 6) & 3D LOD Models")
+        self._chk_buildings.setChecked(False)
+        form.addRow(self._chk_buildings)
+
+        self._bld_eps = QDoubleSpinBox(); self._bld_eps.setRange(0.5, 10.0); self._bld_eps.setValue(1.5); self._bld_eps.setSuffix(" m")
+        form.addRow("Building Cluster Radius:", self._bld_eps)
+
+        self._bld_area = QDoubleSpinBox(); self._bld_area.setRange(2.0, 500.0); self._bld_area.setValue(12.0); self._bld_area.setSuffix(" m²")
+        form.addRow("Min Footprint Area:", self._bld_area)
+
+        self._bld_lod1 = QCheckBox("Generate LOD1 Extruded 3D Mesh (OBJ + CityJSON)")
+        self._bld_lod1.setChecked(True)
+        form.addRow(self._bld_lod1)
+
+        self._bld_lod2 = QCheckBox("Generate LOD2 Roof-Plane 3D Mesh (OBJ + CityJSON)")
+        self._bld_lod2.setChecked(True)
+        form.addRow(self._bld_lod2)
+        return w
+
+    def _on_run(self):
+        tasks = {
+            "contours": {
+                "enabled": self._chk_contours.isChecked(),
+                "resolution": self._cnt_res.value(),
+                "interval": self._cnt_int.value(),
+                "major_every": self._cnt_maj.value(),
+                "min_length": self._cnt_minlen.value(),
+                "smooth_sigma": self._cnt_smooth.value(),
+            },
+            "breaklines": {
+                "enabled": self._chk_breaklines.isChecked(),
+                "resolution": self._brk_res.value(),
+                "curvature_percentile": self._brk_pct.value(),
+                "min_length": self._brk_minlen.value(),
+            },
+            "volume": {
+                "enabled": self._chk_volume.isChecked(),
+                "resolution": self._vol_res.value(),
+                "ref_z": None if self._vol_auto_plane.isChecked() else self._vol_ref_z.value(),
+            },
+            "powerlines": {
+                "enabled": self._chk_powerlines.isChecked(),
+                "wire_eps": self._pw_wire_eps.value(),
+                "pole_eps": self._pw_pole_eps.value(),
+            },
+            "buildings": {
+                "enabled": self._chk_buildings.isChecked(),
+                "cluster_eps": self._bld_eps.value(),
+                "min_area": self._bld_area.value(),
+                "lod1": self._bld_lod1.isChecked(),
+                "lod2": self._bld_lod2.isChecked(),
+            },
+        }
+        if not any(v["enabled"] for v in tasks.values()):
+            QMessageBox.information(self, "No Products Selected", "Check at least one product tab to generate.")
+            return
+
+        self._run_btn.setEnabled(False)
+        self._log.clear()
+        self._worker = _ProductsWorker(self._tm, self._tile_ids, self._out_dir, tasks, crs_epsg=self._crs_epsg, parent=self)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_finished)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_progress(self, msg: str, pct: float):
+        self._status_lbl.setText(msg)
+        self._progress.setValue(int(pct))
+
+    def _on_finished(self, results: dict):
+        self._run_btn.setEnabled(True)
+        lines = ["<b>Generation Complete:</b>"]
+        for k, v in results.items():
+            if k == "contours":
+                lines.append(f"• Contours: {v.get('count', 0)} lines ({v.get('levels', 0)} levels)")
+            elif k == "breaklines":
+                lines.append(f"• Breaklines: {v.get('count', 0)} 3D lines")
+            elif k == "volume":
+                lines.append(
+                    f"• Volume: Cut={v.get('cut_volume_m3', 0):.2f} m³, "
+                    f"Fill={v.get('fill_volume_m3', 0):.2f} m³, Net={v.get('net_volume_m3', 0):.2f} m³"
+                )
+            elif k == "powerlines":
+                lines.append(f"• Powerlines: {v.get('spans', 0)} spans, {v.get('poles', 0)} poles")
+            elif k == "buildings":
+                lines.append(f"• Buildings: {v.get('count', 0)} footprints + LOD1/LOD2 models")
+        lines.append(f"<br>Saved to: <code>{self._out_dir}</code>")
+        self._log.setHtml("<br>".join(lines))
+        self.products_generated.emit(results)
+
+    def _on_failed(self, msg: str):
+        self._run_btn.setEnabled(True)
+        self._status_lbl.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Product Extraction Failed", msg)

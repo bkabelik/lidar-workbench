@@ -35,6 +35,7 @@ root_modules = [
     "node_worker",
     "qgis_parser",
     "adaptive_outlier",
+    "products",
     "updater",
 ]
 
@@ -65,6 +66,10 @@ hidden_imports = [
     "shapely",
     "pyqtgraph",
     "shapefile",
+    "contourpy",
+    "scipy.interpolate._rbfinterp",
+    "scipy.optimize",
+    "scipy.ndimage",
     "Pointcept",
     "Pointcept.prediction",
     "Pointcept.noisefilter",
@@ -83,6 +88,7 @@ hidden_imports += collect_submodules("rasterio")
 hidden_imports += collect_submodules("pyproj")
 hidden_imports += collect_submodules("shapely")
 hidden_imports += collect_submodules("laspy")
+hidden_imports += collect_submodules("contourpy")
 
 import torch_scatter
 import torch_cluster

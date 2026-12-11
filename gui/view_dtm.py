@@ -221,11 +221,27 @@ class ViewDTM(QWidget):
     def toggle_dtm(self) -> None:
         """Toggle between DTM raster and point scatter view."""
         self._show_dtm = not self._show_dtm
+        if not self._show_dtm and getattr(self, "_scatter_dirty", False):
+            self._scatter_dirty = False
+            self._render_scatter()
         self.update()
 
     def set_class_visibility(self, visibility: Optional[np.ndarray]) -> None:
         """Set which ASPRS classes are visible (bool array indexed by class code)."""
-        self._class_visibility = visibility
+        if visibility is None and self._class_visibility is None:
+            return
+        if (
+            visibility is not None
+            and self._class_visibility is not None
+            and np.array_equal(visibility, self._class_visibility)
+        ):
+            return
+        self._class_visibility = visibility.copy() if visibility is not None else None
+        if self._show_dtm and self._dtm_pixmap is not None:
+            # Defer scatter re-render until user switches back to scatter mode
+            self._scatter_dirty = True
+            return
+        self._scatter_dirty = False
         self._render_scatter()
         self.update()
 

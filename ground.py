@@ -464,58 +464,33 @@ def _axelsson_metrics_vec(P: np.ndarray, A: np.ndarray, B: np.ndarray, C: np.nda
 
 
 def _detect_spikes_ptd(vertices_xyz: np.ndarray, k: int = 12, threshold: float = 0.75, spacing: float = 0.25) -> np.ndarray:
-    """Local neighborhood RANSAC plane fitting spike detector."""
-    from scipy.spatial import KDTree
+    """Vectorized local neighborhood plane-fit spike detector (replaces O(N*25) Python RANSAC loop)."""
+    from scipy.spatial import cKDTree
     n_v = len(vertices_xyz)
     if n_v < k + 1 or k <= 0:
         return np.zeros(n_v, dtype=bool)
 
-    tree = KDTree(vertices_xyz[:, :2])
-    dists, indices = tree.query(vertices_xyz[:, :2], k=min(k * 2 + 1, n_v))
-    spacing_limit_sq = (3.0 * spacing) ** 2
+    tree = cKDTree(vertices_xyz[:, :2])
+    k_q = min(k + 1, n_v)
+    _, indices = tree.query(vertices_xyz[:, :2], k=k_q, workers=-1)
+    # Exclude self (column 0)
+    nbr_idx = indices[:, 1:]
+    if nbr_idx.shape[1] < 3:
+        return np.zeros(n_v, dtype=bool)
 
     is_spike = np.zeros(n_v, dtype=bool)
-    rng = np.random.default_rng(42)
-
-    for i in range(n_v):
-        nbr_mask = dists[i] ** 2 > spacing_limit_sq
-        nbr_idx = indices[i][nbr_mask]
-        nbr_idx = nbr_idx[~is_spike[nbr_idx]]
-        if len(nbr_idx) > k:
-            nbr_idx = nbr_idx[:k]
-        if len(nbr_idx) < 3:
-            continue
-
-        nb_pos = vertices_xyz[nbr_idx]
-        best_inliers = -1
-        best_plane = None
-        sufficient = int(len(nbr_idx) * 0.75)
-        consensus_thresh = threshold * 0.75
-
-        for _ in range(25):
-            idx3 = rng.choice(len(nb_pos), size=3, replace=False)
-            p1, p2, p3 = nb_pos[idx3]
-            v1 = p2 - p1
-            v2 = p3 - p1
-            cp = np.cross(v1, v2)
-            n_len = np.linalg.norm(cp)
-            if n_len < 1e-9:
-                continue
-            normal = cp / n_len
-            d_val = -float(np.dot(normal, p1))
-            residuals = np.abs(np.dot(nb_pos, normal) + d_val)
-            inliers = int(np.sum(residuals < consensus_thresh))
-            if inliers > best_inliers:
-                best_inliers = inliers
-                best_plane = (normal, d_val)
-                if inliers >= sufficient:
-                    break
-
-        if best_plane is not None:
-            norm, d_val = best_plane
-            q_dist = abs(float(np.dot(vertices_xyz[i], norm)) + d_val)
-            if q_dist > threshold:
-                is_spike[i] = True
+    batch = 50_000
+    for s0 in range(0, n_v, batch):
+        s1 = min(n_v, s0 + batch)
+        nb = vertices_xyz[nbr_idx[s0:s1]]  # (B, k, 3)
+        # Robust center via median along each axis to resist 1-2 outlier neighbors
+        med = np.median(nb, axis=1)  # (B, 3)
+        centered = nb - med[:, None, :]
+        cov = np.einsum("bki,bkj->bij", centered, centered) / float(nb.shape[1])
+        _, evecs = np.linalg.eigh(cov)
+        normals = evecs[:, :, 0]  # (B, 3) smallest-eigenvalue normal
+        q_dist = np.abs(np.sum((vertices_xyz[s0:s1] - med) * normals, axis=1))
+        is_spike[s0:s1] = q_dist > threshold
 
     return is_spike
 

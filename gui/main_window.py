@@ -159,7 +159,7 @@ class MainWindow(QMainWindow):
         # Background Project Cloud Sync timer (every 45s)
         self._project_sync_timer = QTimer(self)
         self._project_sync_timer.timeout.connect(lambda: self._sync_project_cloud(silent=True))
-        self._project_sync_timer.start(45000)
+        self._project_sync_timer.start(15000)
 
         QTimer.singleShot(1500, self._send_node_heartbeat)
 
@@ -370,6 +370,11 @@ class MainWindow(QMainWindow):
         crs_action.triggered.connect(self._on_crs)
         tools_menu.addAction(crs_action)
 
+        products_action = QAction("&Products & Feature Extraction…", self)
+        products_action.setObjectName("products_extraction")
+        products_action.triggered.connect(self._on_products)
+        tools_menu.addAction(products_action)
+
         point_qc_action = QAction("&Point QC / Map Viewer…", self)
         point_qc_action.setObjectName("point_qc_viewer")
         point_qc_action.triggered.connect(self._on_point_qc)
@@ -473,8 +478,12 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
 
         crs_btn = toolbar.addAction("CRS")
-        crs_btn.setToolTip("CRS / Projection (assign, transform, match points)")
+        crs_btn.setToolTip("CRS / Projection (assign, transform, height systems)")
         crs_btn.triggered.connect(self._on_crs)
+
+        products_btn = toolbar.addAction("Products")
+        products_btn.setToolTip("Products & Feature Extraction (Contours, Breaklines, Volume, Powerlines, Buildings & LODs)")
+        products_btn.triggered.connect(self._on_products)
 
         point_qc_btn = toolbar.addAction("PointQC")
         point_qc_btn.setToolTip("Point QC & Map Viewer (raster/vector viewer, strip differences, density, spacing)")
@@ -1747,6 +1756,26 @@ class MainWindow(QMainWindow):
         dlg.match_transform_applied.connect(self._on_match_transform_applied)
         dlg.exec()
 
+    def _on_products(self) -> None:
+        """Open the Products & Feature Extraction dialog (Contours, Breaklines, Volume, Powerlines, Buildings/LODs)."""
+        if not self._pm.is_open or self._tm is None or self._db is None:
+            QMessageBox.information(self, "No Project Open", "Open a project before generating products.")
+            return
+        tile_ids = self._tile_list_widget.get_selected_tile_ids()
+        if not tile_ids:
+            tile_ids = [
+                t["id"] for t in self._db.get_all_tiles()
+                if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
+            ]
+        if not tile_ids:
+            QMessageBox.information(self, "No Tiles", "Import tiles first before generating products.")
+            return
+        out_dir = self._pm.exports_dir / "products"
+        crs_epsg = self._pm.metadata.get("crs_epsg")
+        from .products_dialog import ProductsDialog
+        dlg = ProductsDialog(self._tm, tile_ids, out_dir, crs_epsg=crs_epsg, parent=self)
+        dlg.exec()
+
     def _on_processing_analysis(self) -> None:
         """Open the processing time analysis dialog."""
         dlg = ProcessingAnalysisDialog(self._db, parent=self)
@@ -1832,32 +1861,78 @@ class MainWindow(QMainWindow):
             if self._editor.tile_id and self._editor.tile_id in tile_ids:
                 self._populate_las_header(self._editor.tile_id)
 
-    def _on_crs_transform(self, source_epsg: str, target_epsg: str) -> None:
-        """Handle CRS transformation request from the dialog."""
-        from ..crs import transform_coordinates, HAS_PYPROJ
+    def _on_crs_transform(self, source_crs: str, target_crs: str, options: Optional[dict] = None) -> None:
+        """Handle Horizontal, Vertical (Height System), or Compound 3D CRS transformation (with optional retiling)."""
+        import shutil
+        import tempfile
+        from ..config import get_temp_dir
+        from ..crs import (
+            transform_coordinates,
+            make_compound_wkt,
+            HAS_PYPROJ,
+        )
         if not HAS_PYPROJ:
             QMessageBox.warning(self, "pyproj Required",
                                 "Coordinate transformation requires pyproj.\n"
                                 "Install with: pip install pyproj")
             return
 
+        opts = options or {}
+        do_retile = bool(opts.get("retile", False))
+        retile_size = float(opts.get("tile_size_m", 200.0))
+        retile_overlap = float(opts.get("overlap_m", 10.0))
+
         tile_ids = self._tile_list_widget.get_selected_tile_ids()
+        if not tile_ids:
+            tile_ids = [
+                t["id"] for t in self._db.get_all_tiles()
+                if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
+            ] if self._db else []
         if not tile_ids:
             QMessageBox.information(self, "No Tiles Selected",
                                     "Select tiles in the tile list to transform.")
             return
 
+        def _parse_spec(spec: str):
+            spec = spec.strip()
+            if "+EPSG:" in spec.upper():
+                parts = spec.upper().split("+EPSG:")
+                h = int(parts[0].replace("EPSG:", ""))
+                v = int(parts[1])
+                return h, v
+            h = int(spec.upper().replace("EPSG:", ""))
+            return h, 0
+
+        try:
+            src_h, src_v = _parse_spec(source_crs)
+            tgt_h, tgt_v = _parse_spec(target_crs)
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid CRS", f"Could not parse CRS specification: {exc}")
+            return
+
+        # Never retile on pure vertical/geoid conversion
+        if src_h == tgt_h:
+            do_retile = False
+
+        src_label = f"EPSG:{src_h} + Vertical EPSG:{src_v}" if src_v else f"EPSG:{src_h} (Ellipsoidal)"
+        tgt_label = f"EPSG:{tgt_h} + Vertical EPSG:{tgt_v}" if tgt_v else f"EPSG:{tgt_h} (Ellipsoidal)"
+        retile_note = (
+            f"\n\nAfter reprojection, tiles will be retiled into a clean axis-aligned "
+            f"{retile_size:.0f} m grid ({retile_overlap:.1f} m overlap)."
+            if do_retile else ""
+        )
+
         reply = QMessageBox.question(
-            self, "Confirm CRS Transform",
-            f"Transform {len(tile_ids)} tile(s) from EPSG:{source_epsg} to "
-            f"EPSG:{target_epsg}?\n\nThis will modify the X, Y, Z coordinates "
-            "of all points. A backup is recommended.",
+            self, "Confirm CRS / Height System Transform",
+            f"Transform {len(tile_ids)} tile(s) from:\n  {src_label}\nto:\n  {tgt_label}{retile_note}\n\n"
+            "This will modify the X, Y, Z coordinates of all points. A backup is recommended.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
 
+        tgt_wkt = make_compound_wkt(tgt_h, tgt_v if tgt_v > 0 else None)
         self.set_status(f"Transforming {len(tile_ids)} tile(s)…", timeout=0)
         try:
             for tid in tile_ids:
@@ -1866,24 +1941,66 @@ class MainWindow(QMainWindow):
                     continue
                 new_x, new_y, new_z = transform_coordinates(
                     data["x"], data["y"], data["z"],
-                    int(source_epsg), int(target_epsg),
+                    src_h, tgt_h,
+                    source_vertical_epsg=src_v,
+                    target_vertical_epsg=tgt_v,
                 )
                 data["x"], data["y"] = new_x, new_y
                 if new_z is not None:
                     data["z"] = new_z
-                # Write back
                 if self._write_tile_data_to_las(tid, data):
-                    self._editor.open_tile(tid)
-                    self._multi_load_for_edit(data)
-                    self._tile_list_widget.update_tile_status(tid, TileStatus.EDITED)
-                    if self._db:
-                        self._db.set_tile_crs(tid, int(target_epsg), None)
+                    if not do_retile:
+                        self._editor.open_tile(tid)
+                        self._multi_load_for_edit(data)
+                        self._tile_list_widget.update_tile_status(tid, TileStatus.EDITED)
+                        if self._db:
+                            self._db.set_tile_crs(tid, int(tgt_h), tgt_wkt)
+                            self._tm.sync_tile_bbox_from_las(tid)
+
+            if do_retile and self._pm.is_open and self._pm.tiles_dir and self._db:
+                self.set_status(f"Retiling reprojected data into {retile_size:.0f} m grid…", timeout=0)
+                QApplication.processEvents()
+                stage_dir = Path(tempfile.mkdtemp(prefix="lw_retile_", dir=str(get_temp_dir())))
+                try:
+                    # Move reprojected tiles to local SSD staging dir & remove old tile DB records
+                    with self._db.connect() as conn:
+                        for tid in tile_ids:
+                            tinfo = self._db.get_tile(tid)
+                            if tinfo:
+                                lp = self._pm.tiles_dir / tinfo["filename"]
+                                if lp.is_file():
+                                    shutil.move(str(lp), str(stage_dir / lp.name))
+                            conn.execute("DELETE FROM tiles WHERE id = ?", (tid,))
+                        conn.commit()
+                    self._tm.clear_cache()
+                    new_ids = self._tm.import_las_directory(
+                        stage_dir,
+                        tile_size_m=retile_size,
+                        overlap_m=retile_overlap,
+                        crs_epsg=int(tgt_h),
+                        crs_wkt=tgt_wkt,
+                        vertical_crs_epsg=int(tgt_v) if tgt_v > 0 else None,
+                    )
+                    self._refresh_tile_list()
+                    self.set_status(
+                        f"Reprojected & retiled into {len(new_ids)} clean {retile_size:.0f} m tile(s): {tgt_label}",
+                        timeout=10000,
+                    )
+                finally:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+            else:
+                self.set_status(
+                    f"CRS transformed {len(tile_ids)} tile(s): {src_label} → {tgt_label}",
+                    timeout=8000,
+                )
+
+            if self._pm.is_open:
+                self._pm.metadata["crs_epsg"] = int(tgt_h)
+                self._pm.metadata["vertical_crs_epsg"] = int(tgt_v)
+                if tgt_wkt:
+                    self._pm.metadata["crs_wkt"] = tgt_wkt
             self._mark_project_dirty()
             self._regenerate_dtm()
-            self.set_status(
-                f"CRS transformed {len(tile_ids)} tile(s): EPSG:{source_epsg} → EPSG:{target_epsg}",
-                timeout=8000,
-            )
         except Exception as exc:
             QMessageBox.critical(self, "Transform Failed", str(exc))
             self.set_status("CRS transform failed", timeout=5000)
@@ -2336,15 +2453,18 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _send_node_heartbeat(self) -> None:
-        try:
-            lic = get_license_manager()
-            if lic.is_logged_in:
-                lic.send_node_heartbeat()
-        except Exception as e:
-            logger.debug("Failed sending heartbeat: %s", e)
+        import threading
+        def _bg():
+            try:
+                lic = get_license_manager()
+                if lic.is_logged_in:
+                    lic.send_node_heartbeat()
+            except Exception as e:
+                logger.debug("Failed sending heartbeat: %s", e)
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _sync_project_cloud(self, silent: bool = False) -> None:
-        """Synchronize tile states, processing pipeline steps, and QC reviews with company cloud."""
+        """Synchronize tile states, processing pipeline steps, and QC reviews with company cloud in a background thread."""
         if not self._pm.is_open:
             if not silent:
                 QMessageBox.warning(self, "No Project", "Please open a project first before syncing.")
@@ -2360,6 +2480,11 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        # Prevent overlapping background syncs
+        if getattr(self, "_sync_in_flight", False):
+            return
+        self._sync_in_flight = True
+
         proj_name = getattr(self._pm, "name", None)
         if not proj_name and hasattr(self._pm, "metadata") and self._pm.metadata:
             proj_name = self._pm.metadata.get("name")
@@ -2368,95 +2493,107 @@ class MainWindow(QMainWindow):
         if not proj_name:
             proj_name = "LiDAR_Project"
 
-        # Gather all tiles from local database (excluding auxiliary noise tiles)
-        tiles_data = []
-        try:
-            # Query recorded processing steps from processing_times
-            tile_steps = defaultdict(set)
+        db_ref = self._db
+        if db_ref is None:
+            self._sync_in_flight = False
+            return
+
+        import threading
+
+        def _bg_sync() -> None:
             try:
-                with self._db.connect() as conn:
-                    pt_rows = conn.execute("SELECT tile_id, step FROM processing_times").fetchall()
-                    for pt_tid, pt_step in pt_rows:
-                        tile_steps[pt_tid].add(pt_step)
-            except Exception:
-                pass
+                tiles_data = []
+                tile_steps = defaultdict(set)
+                try:
+                    with db_ref.connect() as conn:
+                        pt_rows = conn.execute("SELECT tile_id, step FROM processing_times").fetchall()
+                        for pt_tid, pt_step in pt_rows:
+                            tile_steps[pt_tid].add(pt_step)
+                except Exception:
+                    pass
 
-            tiles = self._db.get_all_tiles()
-            for t in tiles:
-                tid = t["id"]
-                status = t.get("status", "IMPORTED")
-                if tid.endswith("_noise") or status == "NOISE" or "_noise" in tid:
-                    continue
-                point_count = t.get("point_count", 0)
-                qc_status = t.get("qc_status")
-                qc_comment = t.get("qc_comment")
-                fn = str(t.get("filename", ""))
+                tiles = db_ref.get_all_tiles()
+                for t in tiles:
+                    tid = t["id"]
+                    status = t.get("status", "IMPORTED")
+                    if tid.endswith("_noise") or status == "NOISE" or "_noise" in tid:
+                        continue
+                    point_count = t.get("point_count", 0)
+                    qc_status = t.get("qc_status")
+                    qc_comment = t.get("qc_comment")
+                    fn = str(t.get("filename", ""))
 
-                # Accurately deduce processing steps applied
-                actual = tile_steps.get(tid, set())
-                steps = ["import"]
-                if "filter" in actual or status in ("FILTERED", "GROUND", "CLASSIFIED", "BATHY", "EDITED"):
-                    steps.append("filter")
-                if "ground" in actual or status == "GROUND":
-                    steps.append("ground")
-                if "pointcept" in actual or status == "CLASSIFIED":
-                    steps.append("pointcept")
-                if "bathy" in actual or status == "BATHY" or "bathy/" in fn:
-                    steps.append("bathy")
-                if "edited" in actual or status == "EDITED":
-                    steps.append("edited")
+                    actual = tile_steps.get(tid, set())
+                    steps = ["import"]
+                    if "filter" in actual or status in ("FILTERED", "GROUND", "CLASSIFIED", "BATHY", "EDITED"):
+                        steps.append("filter")
+                    if "ground" in actual or status == "GROUND":
+                        steps.append("ground")
+                    if "pointcept" in actual or status == "CLASSIFIED":
+                        steps.append("pointcept")
+                    if "bathy" in actual or status == "BATHY" or "bathy/" in fn:
+                        steps.append("bathy")
+                    if "edited" in actual or status == "EDITED":
+                        steps.append("edited")
 
-                tiles_data.append({
-                    "tile_id": tid,
-                    "status": status,
-                    "point_count": point_count or 0,
-                    "qc_status": qc_status,
-                    "qc_comment": qc_comment,
-                    "processing_steps": steps,
-                })
-        except Exception as exc:
-            logger.warning("Failed gathering tiles for sync: %s", exc)
-            return
+                    tiles_data.append({
+                        "tile_id": tid,
+                        "status": status,
+                        "point_count": point_count or 0,
+                        "qc_status": qc_status,
+                        "qc_comment": qc_comment,
+                        "processing_steps": steps,
+                    })
 
-        try:
-            res = lic.sync_project(
-                project_name=proj_name,
-                tiles_data=tiles_data,
-                activity_action="SYNC",
-                activity_details=f"Synchronized {len(tiles_data)} tiles from workstation [{platform.node()}].",
-            )
-        except Exception as e:
-            if not silent:
-                QMessageBox.warning(self, "Sync Failed", f"Network connection error: {e}")
-            return
-        if not res.get("success"):
-            if not silent:
-                QMessageBox.warning(self, "Sync Failed", res.get("error", "Could not sync with cloud."))
-            return
+                res = lic.sync_project(
+                    project_name=proj_name,
+                    tiles_data=tiles_data,
+                    activity_action="SYNC",
+                    activity_details=f"Synchronized {len(tiles_data)} tiles from workstation [{platform.node()}].",
+                )
+                if not res.get("success"):
+                    err_msg = res.get("error", "Could not sync with cloud.")
+                    if not silent:
+                        QTimer.singleShot(0, lambda m=err_msg: QMessageBox.warning(self, "Sync Failed", m))
+                    return
 
-        # Apply any remote colleague QC updates
-        remote_qc = res.get("remote_qc", {})
-        updated_remote = 0
-        if remote_qc:
-            try:
-                with self._db.connect() as conn:
-                    for tid, qdata in remote_qc.items():
-                        remote_status = qdata.get("qc_status")
-                        remote_comment = qdata.get("qc_comment")
-                        local_tile = self._db.get_tile(tid)
-                        if local_tile and local_tile.get("qc_status") != remote_status:
-                            self._db.set_qc_status(conn, tid, remote_status, remote_comment)
-                            self._tile_list_widget.update_tile_qc_status(tid, remote_status, remote_comment)
-                            updated_remote += 1
-            except Exception as e:
-                logger.debug("Failed applying remote QC updates: %s", e)
+                # Apply remote colleague QC updates in DB (background), then update Qt widget on main thread
+                remote_qc = res.get("remote_qc", {})
+                ui_qc_updates = []
+                if remote_qc:
+                    try:
+                        with db_ref.connect() as conn:
+                            for tid, qdata in remote_qc.items():
+                                remote_status = qdata.get("qc_status")
+                                remote_comment = qdata.get("qc_comment")
+                                local_tile = db_ref.get_tile(tid)
+                                if local_tile and local_tile.get("qc_status") != remote_status:
+                                    db_ref.set_qc_status(conn, tid, remote_status, remote_comment)
+                                    ui_qc_updates.append((tid, remote_status, remote_comment))
+                    except Exception as e:
+                        logger.debug("Failed applying remote QC updates: %s", e)
 
-        msg = f"Project synchronized with cloud ({len(tiles_data)} tiles)"
-        if updated_remote > 0:
-            msg += f" — updated {updated_remote} remote review(s)"
-        self.set_status(msg, timeout=5000)
-        if not silent:
-            QMessageBox.information(self, "Cloud Sync Complete", msg)
+                n_tiles_synced = len(tiles_data)
+
+                def _finish_on_ui() -> None:
+                    for tid, rs, rc in ui_qc_updates:
+                        self._tile_list_widget.update_tile_qc_status(tid, rs, rc)
+                    msg = f"Project synchronized with cloud ({n_tiles_synced} tiles)"
+                    if ui_qc_updates:
+                        msg += f" — updated {len(ui_qc_updates)} remote review(s)"
+                    self.set_status(msg, timeout=5000)
+                    if not silent:
+                        QMessageBox.information(self, "Cloud Sync Complete", msg)
+
+                QTimer.singleShot(0, _finish_on_ui)
+            except Exception as exc:
+                logger.debug("Background cloud sync error: %s", exc)
+                if not silent:
+                    QTimer.singleShot(0, lambda e=str(exc): QMessageBox.warning(self, "Sync Failed", f"Network connection error: {e}"))
+            finally:
+                self._sync_in_flight = False
+
+        threading.Thread(target=_bg_sync, daemon=True).start()
 
     def _on_license(self) -> None:
         from .license_dialog import LicenseDialog
@@ -2948,47 +3085,54 @@ importing.  Shows point count, extent, CRS, and attribute summary.</p>
     def _on_tile_open(self, tile_id: str) -> None:
         """Open a tile in the multi-view for inspection and editing."""
         prev_tile = getattr(self, "_editor", None).tile_id if hasattr(self, "_editor") else None
-        if hasattr(self, "_editor") and self._editor.tile_id and self._editor.tile_id != tile_id and self._editor.is_dirty:
+        prev_was_edited = bool(
+            hasattr(self, "_editor") and self._editor.tile_id and self._editor.tile_id != tile_id and self._editor.is_dirty
+        )
+        if prev_was_edited:
             self.set_status(f"Saving changes to tile {self._editor.tile_id}…", timeout=0)
             self._editor.save_tile()
 
-        # Release lock on previous tile
-        if prev_tile and prev_tile != tile_id and self._pm.is_open:
-            try:
-                lic = get_license_manager()
-                if lic.is_logged_in:
-                    lic.unlock_tile(self._pm.name or "LiDAR_Project", prev_tile)
-            except Exception:
-                pass
-
-        # Collaborative Lock check for multi-user editing
+        # Release lock on previous tile & acquire lock on new tile in background (never block UI thread)
         if self._pm.is_open:
-            try:
-                lic = get_license_manager()
-                if lic.is_logged_in:
-                    lock_res = lic.lock_tile(self._pm.name or "LiDAR_Project", tile_id)
+            import threading
+            proj_name_bg = self._pm.name or "LiDAR_Project"
+            def _bg_lock_ops():
+                try:
+                    lic = get_license_manager()
+                    if not lic.is_logged_in:
+                        return
+                    if prev_tile and prev_tile != tile_id:
+                        try:
+                            lic.unlock_tile(proj_name_bg, prev_tile, was_edited=prev_was_edited)
+                        except Exception:
+                            pass
+                    lock_res = lic.lock_tile(proj_name_bg, tile_id)
                     if lock_res.get("locked") and not lock_res.get("acquired"):
                         locked_by = lock_res.get("locked_by", "another team member")
-                        QMessageBox.warning(
-                            self,
-                            "Tile Locked by Colleague",
-                            f"⚠️ Notice: Tile '{tile_id}' is currently being edited by {locked_by}.\n\n"
-                            "You can inspect points and profile, but please coordinate with your colleague before saving edits.",
+                        QTimer.singleShot(
+                            0,
+                            lambda lb=locked_by, tid=tile_id: QMessageBox.warning(
+                                self,
+                                "Tile Locked by Colleague",
+                                f"⚠️ Notice: Tile '{tid}' is currently being edited by {lb}.\n\n"
+                                "You can inspect points and profile, but please coordinate with your colleague before saving edits.",
+                            ),
                         )
-            except Exception as exc:
-                logger.debug("Tile lock check failed: %s", exc)
+                except Exception as exc:
+                    logger.debug("Tile lock check failed: %s", exc)
+            threading.Thread(target=_bg_lock_ops, daemon=True).start()
 
         self.set_status(f"Opening {tile_id}…", timeout=0)
         logger.info("Open requested for tile: %s", tile_id)
 
-        # Load full point data
+        # Load full point data once and pass directly into editor (avoids double LAS decompression)
         data = self._tm.load_tile_points_full(tile_id)
         if data is None:
             QMessageBox.warning(self, "Load Error", f"Failed to load tile {tile_id}.")
             return
 
-        # Open in editor
-        if not self._editor.open_tile(tile_id):
+        # Open in editor reusing already-loaded point arrays
+        if not self._editor.open_tile(tile_id, point_data=data):
             QMessageBox.warning(self, "Edit Error", f"Failed to open tile {tile_id} for editing.")
             return
 
@@ -3133,15 +3277,25 @@ importing.  Shows point count, extent, CRS, and attribute summary.</p>
         self._multi_view._view_profile.point_info_active = active
 
     def _on_profile_width_changed(self, new_width: float) -> None:
-        """Called when the user scrolls to change the profile corridor width."""
+        """Called when the user scrolls to change the profile corridor width (debounced extraction)."""
         if self._editor.tile_id is None or self._profile_start is None:
             return
         self._profile_width = new_width
-        # Update DTM corridor display
+        # Update lightweight DTM corridor visual immediately
         self._multi_view._view_dtm.set_profile_corridor(
             self._profile_start, self._profile_end, new_width,
         )
-        # Re-extract profile with new width
+        # Debounce heavy profile extraction so rapid Ctrl+Scroll never freezes the UI
+        if not hasattr(self, "_profile_width_timer"):
+            self._profile_width_timer = QTimer(self)
+            self._profile_width_timer.setSingleShot(True)
+            self._profile_width_timer.setInterval(120)
+            self._profile_width_timer.timeout.connect(self._apply_debounced_profile_width)
+        self._profile_width_timer.start()
+
+    def _apply_debounced_profile_width(self) -> None:
+        if self._editor.tile_id is None or self._profile_start is None:
+            return
         profile = self._editor.extract_profile(
             self._profile_start, self._profile_end, self._profile_width
         )

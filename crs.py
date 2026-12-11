@@ -18,14 +18,34 @@ import numpy as np
 try:
     import pyproj
     from pyproj import CRS, Transformer
+    from pyproj.crs import CompoundCRS
     from pyproj.enums import WktVersion
+    try:
+        pyproj.network.set_network_enabled(True)
+    except Exception:
+        pass
     HAS_PYPROJ = True
 except ImportError:
     HAS_PYPROJ = False
     pyproj = None
     CRS = None
+    CompoundCRS = None
     Transformer = None
     WktVersion = None
+
+# Curated Vertical CRS (Height System) presets: (epsg_code, description)
+# epsg_code == 0 means Ellipsoidal height (on the horizontal datum's ellipsoid).
+VERTICAL_CRS_PRESETS: List[Tuple[int, str]] = [
+    (0, "Ellipsoidal (WGS84 / ETRS89 — no geoid)"),
+    (5773, "EGM96 height (Global)"),
+    (3855, "EGM2008 height (Global)"),
+    (7837, "DHHN2016 height (Germany — GCG2016)"),
+    (5778, "GHA height (Austria — BEV Höhengrid + Geoid)"),
+    (9274, "EVRF2000 Austria height (Austria — BEV Geoid)"),
+    (5621, "EVRF2007 height (Europe)"),
+    (5703, "NAVD88 height (North America)"),
+    (6647, "CGVD2013 height (Canada)"),
+]
 
 try:
     import laspy
@@ -281,47 +301,154 @@ def get_epsg_suggestions(search: str, limit: int = 20) -> list[dict]:
 # ── Coordinate transformation ──────────────────────────────────────
 
 
+def build_compound_crs(
+    horizontal_crs: str | int | "CRS",
+    vertical_epsg: Optional[int] = None,
+) -> "CRS":
+    """
+    Build a 3D CRS from a horizontal CRS and an optional vertical EPSG code.
+
+    - If ``vertical_epsg`` is ``None`` or ``<= 0``: promotes the horizontal CRS
+      to 3D (ellipsoidal height) via ``.to_3d()`` so PROJ applies geoid shifts
+      when transforming to/from orthometric/normal vertical datums.
+    - If ``vertical_epsg > 0``: constructs a ``CompoundCRS`` combining the 2D
+      horizontal component with ``CRS.from_epsg(vertical_epsg)``.
+    """
+    if not HAS_PYPROJ:
+        raise RuntimeError("pyproj is required for CRS operations")
+
+    if isinstance(horizontal_crs, CRS):
+        h_crs = horizontal_crs
+    elif isinstance(horizontal_crs, int):
+        h_crs = CRS.from_epsg(horizontal_crs)
+    elif isinstance(horizontal_crs, str) and horizontal_crs.upper().startswith("EPSG:"):
+        h_crs = CRS.from_user_input(horizontal_crs)
+    else:
+        h_crs = CRS.from_wkt(horizontal_crs)
+
+    # Extract 2D horizontal base if input is already compound or 3D
+    if h_crs.is_compound and h_crs.sub_crs_list:
+        h_base = h_crs.sub_crs_list[0]
+    else:
+        h_base = h_crs
+
+    if vertical_epsg and int(vertical_epsg) > 0:
+        v_crs = CRS.from_epsg(int(vertical_epsg))
+        h_2d = h_base.to_2d() if hasattr(h_base, "to_2d") else h_base
+        return CompoundCRS(name=f"{h_2d.name} + {v_crs.name}", components=[h_2d, v_crs])
+
+    # Ellipsoidal height: promote to 3D so PROJ performs vertical geoid shifts
+    if h_crs.is_compound:
+        return h_base.to_3d()
+    return h_crs.to_3d() if hasattr(h_crs, "to_3d") else h_crs
+
+
+def make_compound_wkt(
+    horizontal_crs: str | int,
+    vertical_epsg: Optional[int] = None,
+    version: str = "WKT2_2019",
+) -> Optional[str]:
+    """Return a WKT2 string for a horizontal + optional vertical CRS."""
+    if not HAS_PYPROJ:
+        return None
+    try:
+        if vertical_epsg and int(vertical_epsg) > 0:
+            crs_obj = build_compound_crs(horizontal_crs, int(vertical_epsg))
+        else:
+            crs_obj = (
+                CRS.from_epsg(horizontal_crs)
+                if isinstance(horizontal_crs, int)
+                else CRS.from_user_input(horizontal_crs)
+            )
+        wkt_version = getattr(WktVersion, version, WktVersion.WKT2_2019)
+        return crs_obj.to_wkt(wkt_version)
+    except Exception:
+        return None
+
+
+def extract_crs_components(wkt_or_crs: str | int) -> Tuple[Optional[int], Optional[int]]:
+    """Return ``(horizontal_epsg, vertical_epsg)`` from a CRS or WKT string."""
+    if not HAS_PYPROJ or not wkt_or_crs:
+        return None, None
+    try:
+        crs = CRS.from_epsg(wkt_or_crs) if isinstance(wkt_or_crs, int) else CRS.from_user_input(wkt_or_crs)
+        if crs.is_compound and len(crs.sub_crs_list) >= 2:
+            return crs.sub_crs_list[0].to_epsg(), crs.sub_crs_list[1].to_epsg()
+        return crs.to_epsg(), None
+    except Exception:
+        return None, None
+
+
+def get_vertical_epsg_suggestions(search: str, limit: int = 25) -> list[dict]:
+    """Search pyproj's EPSG database for vertical CRS codes matching *search*."""
+    results: list[dict] = []
+    search_lower = search.lower().strip()
+    seen: set[int] = set()
+
+    for code, desc in VERTICAL_CRS_PRESETS:
+        if code > 0 and (not search_lower or search_lower in desc.lower() or search_lower in str(code)):
+            results.append({"epsg": code, "name": desc, "type": "Vertical"})
+            seen.add(code)
+
+    if HAS_PYPROJ and search_lower and len(results) < limit:
+        try:
+            from pyproj.database import query_crs_info
+            from pyproj.enums import PJType
+            for info in query_crs_info(pj_types=[PJType.VERTICAL_CRS], allow_deprecated=False):
+                if len(results) >= limit:
+                    break
+                code = int(info.code)
+                if code in seen:
+                    continue
+                if search_lower in info.name.lower() or search_lower in str(code):
+                    results.append({"epsg": code, "name": info.name, "type": "Vertical"})
+                    seen.add(code)
+        except Exception:
+            pass
+    return results
+
+
 def transform_coordinates(
     xs: np.ndarray,
     ys: np.ndarray,
     zs: Optional[np.ndarray],
     source_crs: str | int,
     target_crs: str | int,
+    source_vertical_epsg: Optional[int] = None,
+    target_vertical_epsg: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """
-    Transform point coordinates between two CRS.
-
-    Uses pyproj's Transformer which automatically selects the best
-    available transformation pipeline.  For Austria this includes
-    NTV2 grid-based transforms (e.g. MGI ↔ ETRS89/WGS84 via the
-    ``AT_GIS_GRID`` or similar PROJ grid), yielding centimetre-level
-    accuracy when the grid files are installed with PROJ.
-
-    For the best results install the PROJ data package:
-        ``conda install proj-data``  or  ``pip install pyproj``
-    and ensure the grid files are in ``PROJ_DATA`` or ``PROJ_LIB``.
-
-    Args:
-        xs, ys, zs: Source coordinates in *source_crs*.
-        source_crs: Source CRS (WKT string or EPSG code).
-        target_crs: Target CRS (WKT string or EPSG code).
-
-    Returns:
-        ``(transformed_xs, transformed_ys, transformed_zs)``.
+    Transform point coordinates (X, Y, and optionally Z) between two CRS,
+    including full 3D / vertical height-system transformations via PROJ grids.
     """
     if not HAS_PYPROJ:
         raise RuntimeError("pyproj is required for coordinate transformation")
 
-    def _resolve_crs(crs_arg):
-        if isinstance(crs_arg, int):
-            return CRS.from_epsg(crs_arg)
-        # Handle "EPSG:XXXXX" authority strings
-        if isinstance(crs_arg, str) and crs_arg.upper().startswith("EPSG:"):
-            return CRS.from_epsg(int(crs_arg.split(":")[1]))
-        return CRS.from_wkt(crs_arg)
+    def _resolve_crs(crs_arg, v_epsg):
+        if isinstance(crs_arg, CRS):
+            base = crs_arg
+        elif isinstance(crs_arg, int):
+            base = CRS.from_epsg(crs_arg)
+        elif isinstance(crs_arg, str) and crs_arg.upper().startswith("EPSG:"):
+            base = CRS.from_user_input(crs_arg)
+        else:
+            base = CRS.from_wkt(crs_arg)
+        if v_epsg is not None:
+            return build_compound_crs(base, v_epsg)
+        return base
 
-    src = _resolve_crs(source_crs)
-    dst = _resolve_crs(target_crs)
+    src = _resolve_crs(source_crs, source_vertical_epsg)
+    dst = _resolve_crs(target_crs, target_vertical_epsg)
+
+    # If either side is compound/3D and Z is supplied, promote the other side to 3D
+    # so PROJ applies the geoid / vertical datum transformation instead of leaving Z unchanged.
+    if zs is not None and len(zs) > 0:
+        src_is_3d = src.is_compound or len(src.axis_info) >= 3
+        dst_is_3d = dst.is_compound or len(dst.axis_info) >= 3
+        if src_is_3d and not dst_is_3d and hasattr(dst, "to_3d"):
+            dst = dst.to_3d()
+        elif dst_is_3d and not src_is_3d and hasattr(src, "to_3d"):
+            src = src.to_3d()
 
     transformer = Transformer.from_crs(src, dst, always_xy=True)
     if zs is not None and len(zs) > 0:

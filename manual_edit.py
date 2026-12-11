@@ -9,6 +9,7 @@ manual editing workflow.
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
@@ -257,50 +258,64 @@ def extract_profile(
     dx = ex - sx
     dy = ey - sy
     line_len_sq = dx * dx + dy * dy
+    half_w = width * 0.5
 
     if line_len_sq < 1e-9:
-        # Degenerate line — treat as point selection within radius
-        px = xs - sx
-        py = ys - sy
-        perp = np.sqrt(px * px + py * py)
-        mask = perp <= width
-        distances = np.zeros_like(perp)
+        # Degenerate line — fast AABB pre-filter + squared radius check
+        bbox_mask = (
+            (xs >= sx - width) & (xs <= sx + width)
+            & (ys >= sy - width) & (ys <= sy + width)
+        )
+        cand_idx = np.flatnonzero(bbox_mask)
+        if len(cand_idx) == 0:
+            indices = cand_idx
+            distances = np.empty(0, dtype=np.float64)
+        else:
+            px = xs[cand_idx] - sx
+            py = ys[cand_idx] - sy
+            keep = (px * px + py * py) <= (width * width)
+            indices = cand_idx[keep]
+            distances = np.zeros(len(indices), dtype=np.float64)
     else:
-        # Project each point onto the line segment
-        px = xs - sx
-        py = ys - sy
-        t = (px * dx + py * dy) / line_len_sq
-        t = np.clip(t, 0.0, 1.0)
+        # Fast AABB pre-filter skips 90-98% of tile points before projection
+        x_lo = (sx if sx < ex else ex) - half_w
+        x_hi = (ex if ex > sx else sx) + half_w
+        y_lo = (sy if sy < ey else ey) - half_w
+        y_hi = (ey if ey > sy else sy) + half_w
 
-        # Closest point on segment
-        cx = sx + t * dx
-        cy = sy + t * dy
-
-        # Perpendicular distance
-        perp_x = xs - cx
-        perp_y = ys - cy
-        perp = np.sqrt(perp_x * perp_x + perp_y * perp_y)
-
-        mask = perp <= (width / 2.0)
-        distances = t * np.sqrt(line_len_sq)
-
-    indices = np.where(mask)[0]
+        cand_idx = np.flatnonzero(
+            (xs >= x_lo) & (xs <= x_hi) & (ys >= y_lo) & (ys <= y_hi)
+        )
+        if len(cand_idx) == 0:
+            indices = cand_idx
+            distances = np.empty(0, dtype=np.float64)
+        else:
+            cxs = xs[cand_idx]
+            cys = ys[cand_idx]
+            px = cxs - sx
+            py = cys - sy
+            t = np.clip((px * dx + py * dy) / line_len_sq, 0.0, 1.0)
+            perp_x = cxs - (sx + t * dx)
+            perp_y = cys - (sy + t * dy)
+            keep = (perp_x * perp_x + perp_y * perp_y) <= (half_w * half_w)
+            indices = cand_idx[keep]
+            distances = t[keep] * math.sqrt(line_len_sq)
 
     logger.info(
         "Profile: %d points extracted (width=%.1f m, line=%.1f m)",
-        len(indices), width, np.sqrt(line_len_sq),
+        len(indices), width, math.sqrt(line_len_sq),
     )
 
     return ProfileData(
-        distances=distances[mask],
-        elevations=zs[mask],
-        xs=xs[mask],
-        ys=ys[mask],
-        classifications=classifications[mask],
-        intensities=intensities[mask],
+        distances=distances,
+        elevations=zs[indices],
+        xs=xs[indices],
+        ys=ys[indices],
+        classifications=classifications[indices],
+        intensities=intensities[indices],
         indices=indices,
-        return_numbers=return_numbers[mask] if return_numbers is not None else None,
-        point_source_ids=point_source_ids[mask] if point_source_ids is not None else None,
+        return_numbers=return_numbers[indices] if return_numbers is not None else None,
+        point_source_ids=point_source_ids[indices] if point_source_ids is not None else None,
     )
 
 

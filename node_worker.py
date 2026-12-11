@@ -373,6 +373,7 @@ class CompanyNodeWorker(QThread):
             env = os.environ.copy()
             env["PYTHONPATH"] = str(pointcept_path) + os.pathsep + env.get("PYTHONPATH", "")
 
+            intensity_scale = float(job_params.get("intensity_scale", 61430.0))
             cmd = [
                 python_exe,
                 str(pred_script),
@@ -382,6 +383,7 @@ class CompanyNodeWorker(QThread):
                 "--noise_filter", "no",
                 "--smoothing", str(smoothing),
                 "--voxel_size", str(voxel_size),
+                "--intensity_scale", str(intensity_scale),
             ]
 
             logger.info("Executing Pointcept on tile %s...", las_path.name)

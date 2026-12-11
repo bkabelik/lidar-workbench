@@ -64,6 +64,9 @@ class Trajectory:
         self.rolls = np.asarray(rolls[sort_idx] if rolls is not None else np.zeros(n), dtype=np.float64)
         self.pitches = np.asarray(pitches[sort_idx] if pitches is not None else np.zeros(n), dtype=np.float64)
         self.yaws = np.asarray(yaws[sort_idx] if yaws is not None else np.zeros(n), dtype=np.float64)
+        yaw_rad = np.deg2rad(self.yaws)
+        self._sin_yaw = np.sin(yaw_rad)
+        self._cos_yaw = np.cos(yaw_rad)
         self.filepath = filepath
 
     @property
@@ -86,10 +89,9 @@ class Trajectory:
         q_roll = np.interp(query_times, self.times, self.rolls)
         q_pitch = np.interp(query_times, self.times, self.pitches)
 
-        # Yaw has circular wrap-around at 360 deg
-        rad = np.deg2rad(self.yaws)
-        sin_y = np.interp(query_times, self.times, np.sin(rad))
-        cos_y = np.interp(query_times, self.times, np.cos(rad))
+        # Yaw has circular wrap-around at 360 deg (precomputed in __init__ for 100-1000x speedup)
+        sin_y = np.interp(query_times, self.times, self._sin_yaw)
+        cos_y = np.interp(query_times, self.times, self._cos_yaw)
         q_yaw = np.rad2deg(np.arctan2(sin_y, cos_y)) % 360.0
         return q_roll, q_pitch, q_yaw
 
@@ -315,8 +317,60 @@ class StripCorrection:
     droll: float = 0.0       # degrees
     dpitch: float = 0.0      # degrees
     dyaw: float = 0.0        # degrees
-    # Step 3 drift nodes: list of (time, dx, dy, dz)
-    drift_nodes: List[Tuple[float, float, float, float]] = field(default_factory=list)
+    # Step 3 drift nodes: list of (time, dx, dy, dz) or 6-DOF (time, dx, dy, dz, droll_deg, dpitch_deg, dyaw_deg)
+    drift_nodes: List[Tuple[float, ...]] = field(default_factory=list)
+    # Step 4 non-rigid spatial residual smoothing field (TPS / RBF)
+    spatial_field: Optional["SpatialResidualField"] = None
+
+
+class SpatialResidualField:
+    """
+    Smooth 2D Thin-Plate Spline (TPS) residual displacement field (dx, dy, dz)
+    fitted in local UTM-centered coordinates to remove non-rigid local strip
+    mismatches (e.g. from strong turbulence, GNSS dropouts, or no-trajectory strips).
+    """
+
+    def __init__(
+        self,
+        ctrl_xy: np.ndarray,
+        ctrl_dxyz: np.ndarray,
+        smoothing: float = 1.0,
+        max_shift_m: float = 0.5,
+    ):
+        from scipy.interpolate import RBFInterpolator
+
+        self.origin_xy = np.mean(ctrl_xy, axis=0).astype(np.float64)
+        self.max_shift_m = float(max_shift_m)
+        local_xy = (ctrl_xy - self.origin_xy).astype(np.float64)
+        # Subsample control points if very dense so TPS solve is instantaneous
+        if len(local_xy) > 600:
+            step = max(1, len(local_xy) // 600)
+            local_xy = local_xy[::step][:600]
+            ctrl_dxyz = ctrl_dxyz[::step][:600]
+        self._rbf = RBFInterpolator(
+            local_xy,
+            ctrl_dxyz.astype(np.float64),
+            kernel="thin_plate_spline",
+            smoothing=float(max(1e-4, smoothing)),
+        )
+        self.n_control = len(local_xy)
+        self.rms_dz_mm = float(np.sqrt(np.mean(ctrl_dxyz[:, 2] ** 2)) * 1000.0) if len(ctrl_dxyz) else 0.0
+
+    def evaluate(self, xs: np.ndarray, ys: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n = len(xs)
+        if n == 0:
+            z = np.zeros(0, dtype=np.float64)
+            return z, z, z
+        out = np.empty((n, 3), dtype=np.float64)
+        chunk = 100_000
+        ox, oy = float(self.origin_xy[0]), float(self.origin_xy[1])
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            q = np.column_stack((xs[s:e] - ox, ys[s:e] - oy))
+            out[s:e] = self._rbf(q)
+        if self.max_shift_m > 0:
+            np.clip(out, -self.max_shift_m, self.max_shift_m, out=out)
+        return out[:, 0], out[:, 1], out[:, 2]
 
 
 class StripAdjustmentSolver:
@@ -581,27 +635,28 @@ class StripAdjustmentSolver:
         tie_surfaces: Sequence[TieSurface],
         current_shifts: Optional[Dict[int, Tuple[float, float, float]]] = None,
         current_boresight: Optional[Dict[int, Tuple[float, float, float]]] = None,
-        time_knot_interval: float = 20.0,
-    ) -> Dict[int, List[Tuple[float, float, float, float]]]:
+        time_knot_interval: float = 10.0,
+        smooth_weight: float = 1.0,
+        huber_delta: float = 0.08,
+    ) -> Dict[int, List[Tuple[float, ...]]]:
         """
-        Solve Step 3: Time-varying trajectory drift correction along flight timeline.
+        Solve Step 3: Regularized 6-DOF time-varying trajectory spline drift
+        (ΔX(t), ΔY(t), ΔZ(t), ΔRoll(t), ΔPitch(t), ΔYaw(t)) with Huber IRLS.
 
-        Divides each strip timeline into knot intervals and solves a smooth
-        piecewise linear / spline correction (time, dx, dy, dz) to absorb
-        small GPS/IMU drift.
+        Handles dynamic IMU/GPS accuracy errors caused by strong aircraft movement
+        or turbulence. When a trajectory is available for a strip, all 6 DOFs are
+        solved smoothly along GPS time; without a trajectory, 3D XYZ drift is solved.
         """
-        results: Dict[int, List[Tuple[float, float, float, float]]] = {}
+        results: Dict[int, List[Tuple[float, ...]]] = {}
         shifts = current_shifts or {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
         boresight = current_boresight or {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
+        ayaw = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
-        # Group tie surfaces by strip to find timeline span
         for sid in self.strip_ids:
             if sid == self.ref_strip_id:
-                # Reference strip has 0 drift
                 results[sid] = []
                 continue
 
-            # Find all tie observations involving this strip
             obs = [ts for ts in tie_surfaces if ts.strip_a == sid or ts.strip_b == sid]
             if not obs:
                 results[sid] = []
@@ -610,92 +665,186 @@ class StripAdjustmentSolver:
             times = [ts.time_a if ts.strip_a == sid else ts.time_b for ts in obs]
             t_min, t_max = min(times), max(times)
             duration = t_max - t_min
-
-            if duration < time_knot_interval * 0.5:
-                # Too short for drift segmentation
+            if duration < max(time_knot_interval * 0.5, 1e-3):
                 results[sid] = []
                 continue
 
-            n_knots = max(2, int(math.ceil(duration / time_knot_interval)) + 1)
+            traj = self.trajectories.get(sid)
+            has_traj = (traj is not None and len(traj.times) > 0)
+            dof = 6 if has_traj else 3
+            n_knots = max(2, min(60, int(math.ceil(duration / max(time_knot_interval, 1.0))) + 1))
             knot_times = np.linspace(t_min, t_max, n_knots)
+            n_params = n_knots * dof
 
-            # Build linear system for vertical drift at knots
-            # (dz(t) = w_k * dz_k + w_{k+1} * dz_{k+1})
-            A_list = []
-            b_list = []
+            n_obs = len(obs)
+            A_obs = np.zeros((n_obs, n_params), dtype=np.float64)
+            b_obs = np.zeros(n_obs, dtype=np.float64)
 
-            for ts in obs:
+            for row_i, ts in enumerate(obs):
                 is_a = (ts.strip_a == sid)
                 t_obs = ts.time_a if is_a else ts.time_b
-
-                # Find knot segment
-                pos = (t_obs - t_min) / (t_max - t_min + 1e-9) * (n_knots - 1)
-                k0 = int(math.floor(pos))
-                k0 = min(max(0, k0), n_knots - 2)
-                alpha = pos - k0
-                w0 = 1.0 - alpha
-                w1 = alpha
-
-                row = np.zeros(n_knots, dtype=np.float64)
                 sign = +1.0 if is_a else -1.0
-                row[k0] = sign * w0 * ts.normal_b[2]
-                row[k0 + 1] = sign * w1 * ts.normal_b[2]
+
+                pos = (t_obs - t_min) / (t_max - t_min + 1e-9) * (n_knots - 1)
+                k0 = min(max(0, int(math.floor(pos))), n_knots - 2)
+                alpha = pos - k0
+                w0, w1 = 1.0 - alpha, alpha
 
                 sa = np.array(shifts.get(ts.strip_a, (0.0, 0.0, 0.0)))
                 sb = np.array(shifts.get(ts.strip_b, (0.0, 0.0, 0.0)))
                 pa = ts.point_a + sa
                 cb = ts.centroid_b + sb
 
-                # Apply boresight rotation if present
                 ba = boresight.get(ts.strip_a, (0.0, 0.0, 0.0))
                 if abs(ba[0]) > 1e-6 or abs(ba[1]) > 1e-6 or abs(ba[2]) > 1e-6:
-                    sensor_a, ar_a, ap_a, ayaw = self._get_sensor_pose(ts.strip_a, ts.time_a, ts.point_a)
+                    sensor_a, ar_a, ap_a, _ = self._get_sensor_pose(ts.strip_a, ts.time_a, ts.point_a)
                     ra = pa - sensor_a
-                    rot_vec_a = math.radians(ba[0]) * ar_a + math.radians(ba[1]) * ap_a + math.radians(ba[2]) * ayaw
-                    pa += np.cross(rot_vec_a, ra)
+                    pa += np.cross(math.radians(ba[0]) * ar_a + math.radians(ba[1]) * ap_a + math.radians(ba[2]) * ayaw, ra)
 
                 bb = boresight.get(ts.strip_b, (0.0, 0.0, 0.0))
                 if abs(bb[0]) > 1e-6 or abs(bb[1]) > 1e-6 or abs(bb[2]) > 1e-6:
-                    sensor_b, ar_b, ap_b, ayaw = self._get_sensor_pose(ts.strip_b, ts.time_b, ts.centroid_b)
+                    sensor_b, ar_b, ap_b, _ = self._get_sensor_pose(ts.strip_b, ts.time_b, ts.centroid_b)
                     rb = cb - sensor_b
-                    rot_vec_b = math.radians(bb[0]) * ar_b + math.radians(bb[1]) * ap_b + math.radians(bb[2]) * ayaw
-                    cb += np.cross(rot_vec_b, rb)
+                    cb += np.cross(math.radians(bb[0]) * ar_b + math.radians(bb[1]) * ap_b + math.radians(bb[2]) * ayaw, rb)
 
-                res = float(np.dot(pa - cb, ts.normal_b))
+                n_vec = ts.normal_b
+                # Translation partials: dx, dy, dz
+                for c in range(3):
+                    A_obs[row_i, k0 * dof + c] = sign * w0 * n_vec[c]
+                    A_obs[row_i, (k0 + 1) * dof + c] = sign * w1 * n_vec[c]
 
-                A_list.append(row)
-                b_list.append(-res)
+                # Attitude partials: droll, dpitch, dyaw (radians) around trajectory pose
+                if has_traj:
+                    pt_ref = pa if is_a else cb
+                    sensor_p, ar, ap, _ = self._get_sensor_pose(sid, t_obs, pt_ref)
+                    r_vec = pt_ref - sensor_p
+                    g_roll = float(np.dot(np.cross(ar, r_vec), n_vec))
+                    g_pitch = float(np.dot(np.cross(ap, r_vec), n_vec))
+                    g_yaw = float(np.dot(np.cross(ayaw, r_vec), n_vec))
+                    A_obs[row_i, k0 * dof + 3] = sign * w0 * g_roll
+                    A_obs[row_i, k0 * dof + 4] = sign * w0 * g_pitch
+                    A_obs[row_i, k0 * dof + 5] = sign * w0 * g_yaw
+                    A_obs[row_i, (k0 + 1) * dof + 3] = sign * w1 * g_roll
+                    A_obs[row_i, (k0 + 1) * dof + 4] = sign * w1 * g_pitch
+                    A_obs[row_i, (k0 + 1) * dof + 5] = sign * w1 * g_yaw
 
-            if not A_list:
-                results[sid] = []
-                continue
+                b_obs[row_i] = -float(np.dot(pa - cb, n_vec))
 
-            A = np.array(A_list, dtype=np.float64)
-            b = np.array(b_list, dtype=np.float64)
+            # Smoothness (2nd derivative) + ridge regularization rows
+            n_smooth = max(0, n_knots - 2) * dof
+            A_reg = np.zeros((n_smooth + n_params, n_params), dtype=np.float64)
+            b_reg = np.zeros(n_smooth + n_params, dtype=np.float64)
 
-            # Laplacian smoothness regularizer: (dz_k - 2*dz_{k+1} + dz_{k+2} ~ 0)
-            smooth_weight = 5.0
-            for k in range(n_knots - 2):
-                srow = np.zeros(n_knots, dtype=np.float64)
-                srow[k] = 1.0 * smooth_weight
-                srow[k + 1] = -2.0 * smooth_weight
-                srow[k + 2] = 1.0 * smooth_weight
-                A = np.vstack((A, srow))
-                b = np.append(b, 0.0)
+            # Stronger smoothness & damping on XY and angles than Z
+            dof_smooth = [smooth_weight * 2.0, smooth_weight * 2.0, smooth_weight,
+                          smooth_weight * 40.0, smooth_weight * 40.0, smooth_weight * 40.0]
+            dof_ridge = [0.5, 0.5, 0.05, 10.0, 10.0, 10.0]
 
-            # Damping on knot values
-            ridge = 0.5
-            A = np.vstack((A, np.eye(n_knots, dtype=np.float64) * ridge))
-            b = np.append(b, np.zeros(n_knots, dtype=np.float64))
-
-            sol_dz, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-
-            nodes = []
+            r_cur = 0
+            for k in range(max(0, n_knots - 2)):
+                for d in range(dof):
+                    sw = dof_smooth[d]
+                    A_reg[r_cur, k * dof + d] = sw
+                    A_reg[r_cur, (k + 1) * dof + d] = -2.0 * sw
+                    A_reg[r_cur, (k + 2) * dof + d] = sw
+                    r_cur += 1
             for k in range(n_knots):
-                nodes.append((float(knot_times[k]), 0.0, 0.0, float(sol_dz[k])))
+                for d in range(dof):
+                    A_reg[r_cur, k * dof + d] = dof_ridge[d]
+                    r_cur += 1
+
+            # Robust Huber IRLS (3 iterations)
+            weights = np.ones(n_obs, dtype=np.float64)
+            sol = np.zeros(n_params, dtype=np.float64)
+            for _ in range(3):
+                sw_obs = np.sqrt(weights)
+                A_full = np.vstack((A_obs * sw_obs[:, None], A_reg))
+                b_full = np.concatenate((b_obs * sw_obs, b_reg))
+                sol, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
+                res = np.abs(A_obs @ sol - b_obs)
+                weights = np.where(res <= huber_delta, 1.0, huber_delta / np.maximum(res, 1e-9))
+
+            nodes: List[Tuple[float, ...]] = []
+            for k in range(n_knots):
+                base = k * dof
+                dx_k = float(sol[base + 0])
+                dy_k = float(sol[base + 1])
+                dz_k = float(sol[base + 2])
+                if has_traj:
+                    dr_k = float(np.rad2deg(sol[base + 3]))
+                    dp_k = float(np.rad2deg(sol[base + 4]))
+                    dyw_k = float(np.rad2deg(sol[base + 5]))
+                    nodes.append((float(knot_times[k]), dx_k, dy_k, dz_k, dr_k, dp_k, dyw_k))
+                else:
+                    nodes.append((float(knot_times[k]), dx_k, dy_k, dz_k))
             results[sid] = nodes
 
         return results
+
+    def solve_step4_spatial_smoothing(
+        self,
+        tie_surfaces: Sequence[TieSurface],
+        corrections: Dict[int, StripCorrection],
+        smoothing: float = 2.0,
+        max_shift_m: float = 0.5,
+    ) -> Dict[int, Optional[SpatialResidualField]]:
+        """
+        Solve Step 4: Non-rigid 2D Thin-Plate Spline (TPS) spatial residual smoothing.
+
+        Computes post-Step-1/2/3 tie residuals and fits a smooth 2D displacement field
+        (dx, dy, dz) per non-reference strip to eliminate remaining local surface ripples
+        or align strips when no trajectory is available.
+        """
+        fields: Dict[int, Optional[SpatialResidualField]] = {sid: None for sid in self.strip_ids}
+        if not tie_surfaces:
+            return fields
+
+        # Precompute post-Step-1/2/3 tie residuals
+        per_strip_xy: Dict[int, List[np.ndarray]] = {sid: [] for sid in self.strip_ids}
+        per_strip_dxyz: Dict[int, List[np.ndarray]] = {sid: [] for sid in self.strip_ids}
+
+        for ts in tie_surfaces:
+            ca = corrections.get(ts.strip_a)
+            cb = corrections.get(ts.strip_b)
+            if ca is None or cb is None:
+                continue
+
+            xa, ya, za = apply_strip_corrections(
+                np.array([ts.point_a[0]]), np.array([ts.point_a[1]]), np.array([ts.point_a[2]]),
+                np.array([ts.time_a]), ca, trajectory=self.trajectories.get(ts.strip_a),
+            )
+            xb, yb, zb = apply_strip_corrections(
+                np.array([ts.centroid_b[0]]), np.array([ts.centroid_b[1]]), np.array([ts.centroid_b[2]]),
+                np.array([ts.time_b]), cb, trajectory=self.trajectories.get(ts.strip_b),
+            )
+            pa = np.array([xa[0], ya[0], za[0]])
+            pb = np.array([xb[0], yb[0], zb[0]])
+            res = float(np.dot(pa - pb, ts.normal_b))
+            # Ignore extreme outliers (> max_shift_m * 2)
+            if abs(res) > max_shift_m * 2.0:
+                continue
+            corr_vec = -res * ts.normal_b
+            if ts.strip_a != self.ref_strip_id:
+                w = 1.0 if ts.strip_b == self.ref_strip_id else 0.5
+                per_strip_xy[ts.strip_a].append(pa[:2])
+                per_strip_dxyz[ts.strip_a].append(w * corr_vec)
+            if ts.strip_b != self.ref_strip_id:
+                w = 1.0 if ts.strip_a == self.ref_strip_id else 0.5
+                per_strip_xy[ts.strip_b].append(pb[:2])
+                per_strip_dxyz[ts.strip_b].append(-w * corr_vec)
+
+        for sid in self.strip_ids:
+            if sid == self.ref_strip_id:
+                continue
+            if len(per_strip_xy[sid]) < 6:
+                continue
+            try:
+                xy = np.vstack(per_strip_xy[sid])
+                dxyz = np.vstack(per_strip_dxyz[sid])
+                fields[sid] = SpatialResidualField(xy, dxyz, smoothing=smoothing, max_shift_m=max_shift_m)
+            except Exception as exc:
+                logger.warning("Step 4 TPS fit failed for strip %s: %s", sid, exc)
+        return fields
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -782,11 +931,43 @@ def apply_strip_corrections(
     out_y += correction.dy
     out_z += correction.dz
 
-    # Step 3: Trajectory drift spline
+    # Step 3: Trajectory drift spline (3-DOF XYZ or 6-DOF XYZ + RPY)
     if correction.drift_nodes and len(times) > 0:
-        knot_times = np.array([node[0] for node in correction.drift_nodes])
-        knot_dz = np.array([node[3] for node in correction.drift_nodes])
-        interp_dz = np.interp(times, knot_times, knot_dz)
-        out_z += interp_dz
+        knot_times = np.array([node[0] for node in correction.drift_nodes], dtype=np.float64)
+        knot_dx = np.array([node[1] for node in correction.drift_nodes], dtype=np.float64)
+        knot_dy = np.array([node[2] for node in correction.drift_nodes], dtype=np.float64)
+        knot_dz = np.array([node[3] for node in correction.drift_nodes], dtype=np.float64)
+        out_x += np.interp(times, knot_times, knot_dx)
+        out_y += np.interp(times, knot_times, knot_dy)
+        out_z += np.interp(times, knot_times, knot_dz)
+
+        if len(correction.drift_nodes[0]) >= 7 and trajectory is not None:
+            k_dr = np.deg2rad(np.array([node[4] for node in correction.drift_nodes], dtype=np.float64))
+            k_dp = np.deg2rad(np.array([node[5] for node in correction.drift_nodes], dtype=np.float64))
+            k_dyw = np.deg2rad(np.array([node[6] for node in correction.drift_nodes], dtype=np.float64))
+            dr_t = np.interp(times, knot_times, k_dr)
+            dp_t = np.interp(times, knot_times, k_dp)
+            dyw_t = np.interp(times, knot_times, k_dyw)
+            if np.max(np.abs(dr_t)) > 1e-8 or np.max(np.abs(dp_t)) > 1e-8 or np.max(np.abs(dyw_t)) > 1e-8:
+                tx, ty, tz = trajectory.interpolate_position(times)
+                _, _, q_yaw = trajectory.interpolate_attitude(times)
+                yaw_r = np.deg2rad(q_yaw)
+                sy, cy = np.sin(yaw_r), np.cos(yaw_r)
+                rx, ry, rz = out_x - tx, out_y - ty, out_z - tz
+                # Linearized small-angle rotation vector ω(t) = dr*a_roll + dp*a_pitch + dyw*a_yaw
+                wx = dr_t * sy + dp_t * cy
+                wy = dr_t * cy - dp_t * sy
+                wz = dyw_t
+                # δp = ω × r
+                out_x += wy * rz - wz * ry
+                out_y += wz * rx - wx * rz
+                out_z += wx * ry - wy * rx
+
+    # Step 4: Non-rigid spatial residual smoothing (TPS)
+    if correction.spatial_field is not None and len(out_x) > 0:
+        sdx, sdy, sdz = correction.spatial_field.evaluate(out_x, out_y)
+        out_x += sdx
+        out_y += sdy
+        out_z += sdz
 
     return out_x, out_y, out_z

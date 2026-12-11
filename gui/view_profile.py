@@ -401,15 +401,15 @@ class ViewProfile(QWidget):
                             cb[m] = int(fl_col[2] * 255)
                 else:  # mode == "class"
                     cls_vals = self._classifications[vis_idx] if self._classifications is not None else np.zeros(n_vis, dtype=np.int32)
-                    cr = np.zeros(n_vis, dtype=np.uint8)
-                    cg = np.zeros(n_vis, dtype=np.uint8)
-                    cb = np.zeros(n_vis, dtype=np.uint8)
-                    for code in np.unique(cls_vals):
-                        m = cls_vals == code
-                        r, g, b = get_class_color(int(code))
-                        cr[m] = int(r * 255)
-                        cg[m] = int(g * 255)
-                        cb[m] = int(b * 255)
+                    lut = getattr(self, "_class_lut_u8", None)
+                    if lut is None:
+                        lut = np.array(
+                            [[int(c * 255) for c in get_class_color(i)] for i in range(256)],
+                            dtype=np.uint8,
+                        )
+                        self._class_lut_u8 = lut
+                    rgb = lut[np.clip(cls_vals.astype(np.int32), 0, 255)]
+                    cr, cg, cb = rgb[:, 0], rgb[:, 1], rgb[:, 2]
 
                 # Identify selected points mask
                 is_sel = self._current_mask[vis_idx] if self._current_mask is not None else None
@@ -629,8 +629,8 @@ class ViewProfile(QWidget):
             # Continuous rect brush painting
             self._compute_rect_brush_selection(wx, wy, additive=True)
         else:
-            # Emit hover info for nearest point (only when Point Info is off)
-            if not self._point_info_active:
+            # Emit hover info for nearest point only when Point Info mode is active
+            if self._point_info_active:
                 self._emit_hover(wx, wy)
 
         # Repaint for cursor indicator in brush/rect_brush modes (fast cached blit!)

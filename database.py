@@ -104,6 +104,7 @@ class Database:
             db_path: Path to the SQLite database file.
         """
         self._db_path = Path(db_path)
+        self._local = __import__("threading").local()
 
     @property
     def db_path(self) -> Path:
@@ -112,32 +113,69 @@ class Database:
 
     # ── connection management ──────────────────────────────────────
 
+    def _get_thread_conn(self) -> sqlite3.Connection:
+        """Return (or lazily open) a persistent thread-local SQLite connection."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+                return conn
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._local.conn = None
+
+        conn = sqlite3.connect(str(self._db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        self._local.conn = conn
+        self._local.depth = 0
+        return conn
+
+    def close(self) -> None:
+        """Close the current thread's cached SQLite connection (if open)."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+            self._local.depth = 0
+
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         """
-        Context manager yielding a thread-local SQLite connection.
+        Context manager yielding a persistent thread-local SQLite connection.
 
-        The connection has :attr:`row_factory` set to ``sqlite3.Row``
-        for dict-like access and WAL journaling enabled automatically.
+        Supports safe nesting (commits only at outermost exit) and avoids
+        per-call connect/PRAGMA/fsync churn.
         """
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
+        conn = self._get_thread_conn()
+        depth = getattr(self._local, "depth", 0)
+        self._local.depth = depth + 1
         try:
             yield conn
-            conn.commit()
+            if depth == 0:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if depth == 0:
+                conn.rollback()
             raise
         finally:
-            conn.close()
+            self._local.depth = depth
 
     def _get_conn(self) -> sqlite3.Connection:
-        """Convenience: open a connection without context manager."""
-        conn = sqlite3.connect(str(self._db_path))
+        """Convenience: return a fresh connection for standalone callers."""
+        conn = sqlite3.connect(str(self._db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
@@ -146,6 +184,7 @@ class Database:
     def initialize(self) -> None:
         """Create tables and indexes if they do not exist."""
         with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
             self._migrate(conn)
 
@@ -630,7 +669,7 @@ class Database:
             p25, p75, by_step (breakdown), by_batch (breakdown).
         """
         with self.connect() as conn:
-            query = "SELECT * FROM processing_times WHERE 1=1"
+            query = "SELECT step, batch_id, duration_seconds, timestamp FROM processing_times WHERE 1=1"
             params: list = []
 
             if step:

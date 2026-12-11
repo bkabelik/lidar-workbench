@@ -9,7 +9,11 @@ except ImportError:
 
 from collections import OrderedDict
 from pointcept.models.utils.structure import Point
-from pointcept.engines.hooks import HookBase
+try:
+    from pointcept.engines.hooks import HookBase
+except ImportError:
+    class HookBase:
+        pass
 
 
 def is_ocnn_module(module):

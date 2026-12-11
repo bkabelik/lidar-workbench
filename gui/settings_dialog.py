@@ -248,6 +248,23 @@ class SettingsDialog(QDialog):
         storage_vbox.addLayout(storage_row)
 
         gen_layout.addWidget(storage_group)
+
+        temp_group = QGroupBox("Local Temporary Staging Directory")
+        temp_vbox = QVBoxLayout(temp_group)
+        temp_vbox.addWidget(
+            QLabel("Fast local SSD folder for temporary import/processing files (leave blank for OS default temp):")
+        )
+        temp_row = QHBoxLayout()
+        import tempfile as _tempfile
+        self._temp_dir_edit = QLineEdit(self._general.get("temp_dir", ""))
+        self._temp_dir_edit.setPlaceholderText(f"Default: {_tempfile.gettempdir()}")
+        temp_browse = QPushButton("Browse…")
+        temp_browse.clicked.connect(self._browse_temp_dir)
+        temp_row.addWidget(self._temp_dir_edit)
+        temp_row.addWidget(temp_browse)
+        temp_vbox.addLayout(temp_row)
+        gen_layout.addWidget(temp_group)
+
         gen_layout.addStretch()
 
         self._tabs.addTab(gen_tab, "General & Storage")
@@ -394,6 +411,13 @@ class SettingsDialog(QDialog):
             self._rect_width_spin.setValue(DEFAULT_RECT_WIDTH_M)
             self._rect_height_spin.setValue(DEFAULT_RECT_HEIGHT_M)
             self._storage_edit.setText("")
+            self._temp_dir_edit.setText("")
+
+    def _browse_temp_dir(self) -> None:
+        current = self._temp_dir_edit.text().strip()
+        d = QFileDialog.getExistingDirectory(self, "Select Local Temp Directory", current)
+        if d:
+            self._temp_dir_edit.setText(d)
 
     def _on_accept(self) -> None:
         # Save Shortcuts
@@ -408,6 +432,7 @@ class SettingsDialog(QDialog):
         self._general["rect_width"] = self._rect_width_spin.value()
         self._general["rect_height"] = self._rect_height_spin.value()
         self._general["shared_storage_root"] = self._storage_edit.text().strip()
+        self._general["temp_dir"] = self._temp_dir_edit.text().strip()
         save_general_settings(self._general)
 
         # Save Pointcept / AI

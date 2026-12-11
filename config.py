@@ -53,7 +53,7 @@ def _resolve_bundled_path(rel_path: str) -> str:
 # Pointcept is bundled inside the project (see Pointcept/prediction.py)
 DEFAULT_POINTCEPT_PATH: Final[str] = _resolve_bundled_path("Pointcept")
 DEFAULT_MODEL_PATH: Final[str] = _resolve_bundled_path("models/model_best.pth")
-DEFAULT_CONFIG_PATH: Final[str] = _resolve_bundled_path("Pointcept/configs/dales/ptv3_dales.py")
+DEFAULT_CONFIG_PATH: Final[str] = _resolve_bundled_path("Pointcept/configs/dales/ptv3_als_7ch_7cls.py")
 
 # ── Tiling defaults ───────────────────────────────────────────────────
 DEFAULT_TILE_SIZE_M: Final[float] = 200.0       # meters
@@ -305,12 +305,28 @@ def load_general_settings() -> dict:
         "rect_width": DEFAULT_RECT_WIDTH_M,
         "rect_height": DEFAULT_RECT_HEIGHT_M,
         "shared_storage_root": "",
+        "temp_dir": "",
     }
     saved_gen = all_settings.get("general", {})
     if not saved_gen and any(k in all_settings for k in defaults):
         saved_gen = all_settings
     defaults.update({k: v for k, v in saved_gen.items() if k in defaults})
     return defaults
+
+
+def get_temp_dir() -> Path:
+    """Return the configured local temporary staging directory, falling back to system temp."""
+    import tempfile
+    custom = str(load_general_settings().get("temp_dir", "") or "").strip()
+    if custom:
+        try:
+            p = Path(custom)
+            p.mkdir(parents=True, exist_ok=True)
+            if p.is_dir():
+                return p
+        except Exception as exc:
+            logger.warning("Configured temp_dir '%s' is unavailable (%s); falling back to system temp", custom, exc)
+    return Path(tempfile.gettempdir())
 
 
 def save_general_settings(settings: dict) -> None:
@@ -347,6 +363,13 @@ def load_pointcept_settings() -> dict:
                 if not Path(str(v)).exists():
                     continue
             defaults[k] = v
+
+    # Auto-migrate legacy 4ch/8cls ptv3_dales.py saved config when using the bundled v3.0 7ch/7cls model
+    if (
+        Path(str(defaults["config_path"])).name == "ptv3_dales.py"
+        and Path(str(defaults["model_path"])).name == "model_best.pth"
+    ):
+        defaults["config_path"] = DEFAULT_CONFIG_PATH
     return defaults
 
 

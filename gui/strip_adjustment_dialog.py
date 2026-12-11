@@ -75,8 +75,10 @@ class _StripAdjustmentWorker(QThread):
         step1_enabled: bool,
         step2_enabled: bool,
         step3_enabled: bool,
+        step4_enabled: bool = False,
         ref_strip_id: Optional[int] = None,
-        time_knot_interval: float = 20.0,
+        time_knot_interval: float = 10.0,
+        spatial_smoothing: float = 2.0,
         tile_manager=None,
         tile_ids: Optional[Sequence[str]] = None,
         strip_data_map: Optional[Dict[int, dict]] = None,
@@ -89,8 +91,10 @@ class _StripAdjustmentWorker(QThread):
         self.step1_enabled = step1_enabled
         self.step2_enabled = step2_enabled
         self.step3_enabled = step3_enabled
+        self.step4_enabled = step4_enabled
         self.ref_strip_id = ref_strip_id
         self.time_knot_interval = time_knot_interval
+        self.spatial_smoothing = spatial_smoothing
         self.tile_manager = tile_manager
         self.tile_ids = list(tile_ids) if tile_ids else []
         self.strip_data_map = strip_data_map
@@ -123,69 +127,85 @@ class _StripAdjustmentWorker(QThread):
 
             all_tie_surfaces: List[TieSurface] = []
 
-            # ── Mode A: Tile-native streaming extraction across disk tiles ──
+            # ── Mode A: Tile-native parallel extraction across disk tiles ──
             if self.tile_manager is not None and len(self.tile_ids) > 0:
-                n_tiles = len(self.tile_ids)
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                import laspy
 
-                for idx, tid in enumerate(self.tile_ids):
+                # On very large projects (>160 tiles), stride evenly across the survey
+                # (we cap total tie-surfaces at 8,000 anyway -> 160 * 50 = 8,000 full coverage)
+                scan_tids = list(self.tile_ids)
+                if len(scan_tids) > 160:
+                    step_t = max(1, len(scan_tids) // 160)
+                    scan_tids = scan_tids[::step_t][:160]
+                n_tiles = len(scan_tids)
+                strip_set = set(self.strip_ids)
+
+                def _extract_tile_ties(tid: str) -> List[TieSurface]:
                     if self._is_cancelled:
-                        self.error.emit("Strip adjustment calculation cancelled by user.")
-                        return
-
-                    pct = 5.0 + (idx / max(1, n_tiles)) * 50.0
-                    self.progress.emit(
-                        f"Analyzing overlap in tile {idx+1}/{n_tiles} ({tid})…", pct
-                    )
-
-                    data = self.tile_manager.load_tile_points_full(tid)
-                    if not data or len(data.get("x", [])) == 0:
-                        continue
-
-                    psids = data.get("point_source_id")
-                    if psids is None or len(psids) == 0:
-                        continue
-
+                        return []
+                    tile_path = self.tile_manager.tile_las_path(tid)
+                    if not tile_path or not os.path.exists(tile_path):
+                        return []
+                    try:
+                        las = laspy.read(str(tile_path))
+                    except Exception:
+                        return []
+                    if len(las.x) == 0 or not hasattr(las, "point_source_id"):
+                        return []
+                    psids = np.asarray(las.point_source_id)
                     unique_in_tile = np.unique(psids)
-                    present = [sid for sid in self.strip_ids if sid in unique_in_tile]
+                    present = [int(sid) for sid in unique_in_tile if int(sid) in strip_set]
                     if len(present) < 2:
-                        continue
+                        return []
+                    present.sort()
 
-                    xs = data["x"]
-                    ys = data["y"]
-                    zs = data["z"]
-                    ts = data.get("gps_time", np.zeros_like(zs))
+                    xs = np.asarray(las.x, dtype=np.float64)
+                    ys = np.asarray(las.y, dtype=np.float64)
+                    zs = np.asarray(las.z, dtype=np.float64)
+                    ts = np.asarray(las.gps_time, dtype=np.float64) if hasattr(las, "gps_time") else np.zeros_like(zs)
 
-                    # Split points by strip in this tile
                     tile_subsets = {}
                     for sid in present:
                         mask = (psids == sid)
                         tile_subsets[sid] = {
-                            "x": xs[mask],
-                            "y": ys[mask],
-                            "z": zs[mask],
-                            "gps_time": ts[mask],
+                            "x": xs[mask], "y": ys[mask], "z": zs[mask], "gps_time": ts[mask],
                         }
 
-                    # Extract tie surfaces for active strip pairs in this tile
-                    # Limit candidates per pair and per tile to ensure fast streaming
-                    tile_ties_count = 0
+                    out_ties: List[TieSurface] = []
                     for i in range(len(present)):
                         for j in range(i + 1, len(present)):
-                            if tile_ties_count >= 50:
+                            if len(out_ties) >= 50:
                                 break
                             s1, s2 = present[i], present[j]
                             ties = extract_tie_planes(
-                                tile_subsets[s1],
-                                tile_subsets[s2],
-                                s1, s2,
-                                patch_radius=1.5,
-                                min_patch_pts=15,
-                                max_roughness=0.04,
-                                max_samples=40,
+                                tile_subsets[s1], tile_subsets[s2], s1, s2,
+                                patch_radius=1.5, min_patch_pts=15,
+                                max_roughness=0.04, max_samples=40,
                             )
                             if ties:
-                                all_tie_surfaces.extend(ties)
-                                tile_ties_count += len(ties)
+                                out_ties.extend(ties)
+                    return out_ties
+
+                n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
+                done_cnt = 0
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = {pool.submit(_extract_tile_ties, tid): tid for tid in scan_tids}
+                    for fut in as_completed(futs):
+                        if self._is_cancelled:
+                            self.error.emit("Strip adjustment calculation cancelled by user.")
+                            return
+                        done_cnt += 1
+                        pct = 5.0 + (done_cnt / max(1, n_tiles)) * 50.0
+                        self.progress.emit(
+                            f"Analyzing overlaps ({n_workers}× parallel): {done_cnt}/{n_tiles} tiles…", pct
+                        )
+                        try:
+                            t_res = fut.result()
+                            if t_res:
+                                all_tie_surfaces.extend(t_res)
+                        except Exception as exc:
+                            logger.debug("Tile tie extraction failed: %s", exc)
 
             # Subsample across the whole dataset if total tie surfaces exceed 8,000
             if len(all_tie_surfaces) > 8000:
@@ -251,9 +271,9 @@ class _StripAdjustmentWorker(QThread):
                 self.progress.emit("Solving Step 2: Boresight angles (Roll, Pitch, Yaw)…", 75.0)
                 angles = solver.solve_step2_boresight(all_tie_surfaces, current_shifts=shifts)
 
-            # Step 3: Dynamic Trajectory Drift
+            # Step 3: Dynamic 6-DOF Trajectory Drift Spline
             if self.step3_enabled:
-                self.progress.emit("Solving Step 3: Trajectory drift spline…", 88.0)
+                self.progress.emit("Solving Step 3: 6-DOF trajectory spline drift…", 84.0)
                 drift_nodes = solver.solve_step3_drift(
                     all_tie_surfaces,
                     current_shifts=shifts,
@@ -261,7 +281,7 @@ class _StripAdjustmentWorker(QThread):
                     time_knot_interval=self.time_knot_interval,
                 )
 
-            # Assemble corrections and evaluate final post-adjustment residuals
+            # Assemble Step 1-3 corrections
             corrections: Dict[int, StripCorrection] = {}
             for sid in self.strip_ids:
                 dx, dy, dz = shifts.get(sid, (0.0, 0.0, 0.0))
@@ -274,37 +294,33 @@ class _StripAdjustmentWorker(QThread):
                     drift_nodes=dnodes,
                 )
 
+            # Step 4: Non-rigid spatial residual smoothing (TPS)
+            if self.step4_enabled:
+                self.progress.emit("Solving Step 4: Non-rigid spatial residual smoothing (TPS)…", 91.0)
+                spatial_fields = solver.solve_step4_spatial_smoothing(
+                    all_tie_surfaces,
+                    corrections,
+                    smoothing=self.spatial_smoothing,
+                )
+                for sid, sf in spatial_fields.items():
+                    corrections[sid].spatial_field = sf
+
             self.progress.emit("Evaluating post-adjustment overlap residuals…", 95.0)
 
             final_residuals = []
             for ts in all_tie_surfaces:
                 ca = corrections[ts.strip_a]
                 cb = corrections[ts.strip_b]
-
-                pa_adj = ts.point_a.copy()
-                if abs(ca.droll) > 1e-6 or abs(ca.dpitch) > 1e-6 or abs(ca.dyaw) > 1e-6:
-                    sensor_a, ar_a, ap_a, ayaw = solver._get_sensor_pose(ts.strip_a, ts.time_a, ts.point_a)
-                    ra = pa_adj - sensor_a
-                    rot_vec_a = math.radians(ca.droll) * ar_a + math.radians(ca.dpitch) * ap_a + math.radians(ca.dyaw) * ayaw
-                    pa_adj += np.cross(rot_vec_a, ra)
-                pa_adj += np.array([ca.dx, ca.dy, ca.dz])
-                if ca.drift_nodes and len(ca.drift_nodes) > 0:
-                    kt_a = np.array([n[0] for n in ca.drift_nodes])
-                    kz_a = np.array([n[3] for n in ca.drift_nodes])
-                    pa_adj[2] += float(np.interp(ts.time_a, kt_a, kz_a))
-
-                cb_adj = ts.centroid_b.copy()
-                if abs(cb.droll) > 1e-6 or abs(cb.dpitch) > 1e-6 or abs(cb.dyaw) > 1e-6:
-                    sensor_b, ar_b, ap_b, ayaw = solver._get_sensor_pose(ts.strip_b, ts.time_b, ts.centroid_b)
-                    rb = cb_adj - sensor_b
-                    rot_vec_b = math.radians(cb.droll) * ar_b + math.radians(cb.dpitch) * ap_b + math.radians(cb.dyaw) * ayaw
-                    cb_adj += np.cross(rot_vec_b, rb)
-                cb_adj += np.array([cb.dx, cb.dy, cb.dz])
-                if cb.drift_nodes and len(cb.drift_nodes) > 0:
-                    kt_b = np.array([n[0] for n in cb.drift_nodes])
-                    kz_b = np.array([n[3] for n in cb.drift_nodes])
-                    cb_adj[2] += float(np.interp(ts.time_b, kt_b, kz_b))
-
+                xa, ya, za = apply_strip_corrections(
+                    np.array([ts.point_a[0]]), np.array([ts.point_a[1]]), np.array([ts.point_a[2]]),
+                    np.array([ts.time_a]), ca, trajectory=self.trajectories.get(ts.strip_a),
+                )
+                xb, yb, zb = apply_strip_corrections(
+                    np.array([ts.centroid_b[0]]), np.array([ts.centroid_b[1]]), np.array([ts.centroid_b[2]]),
+                    np.array([ts.time_b]), cb, trajectory=self.trajectories.get(ts.strip_b),
+                )
+                pa_adj = np.array([xa[0], ya[0], za[0]])
+                cb_adj = np.array([xb[0], yb[0], zb[0]])
                 res_adj = float(np.dot(pa_adj - cb_adj, ts.normal_b))
                 final_residuals.append(res_adj)
 
@@ -378,39 +394,41 @@ class _ApplyAdjustmentWorker(QThread):
     def run(self):
         try:
             import laspy
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            import tempfile
+            from ..config import get_temp_dir
+
             n_tiles = len(self.target_tids)
             if n_tiles == 0:
                 self.finished.emit(0)
                 return
 
+            tmp_root = Path(tempfile.mkdtemp(prefix="lw_stripadj_", dir=str(get_temp_dir())))
+            _COPY_BUF = 8 * 1024 * 1024
             modified_count = 0
             db_updates = []
 
-            for i, tid in enumerate(self.target_tids):
+            def _apply_one_tile(tid: str):
                 if self._is_cancelled:
-                    self.error.emit(f"Adjustment cancelled by user after processing {modified_count} tiles.")
-                    return
-
-                pct = (i / max(1, n_tiles)) * 100.0
-                self.progress.emit(f"Applying adjustment to tile {i+1}/{n_tiles} ({tid})…", pct)
-
+                    return None
                 tile_path = self.tile_manager.tile_las_path(tid) if self.tile_manager else None
                 if not tile_path or not os.path.exists(tile_path):
                     direct = Path(self.project_dir) / "tiles" / f"{tid}.las"
                     if direct.is_file():
                         tile_path = direct
                     else:
-                        continue
+                        return None
+                tile_path = Path(tile_path)
 
                 try:
-                    las = laspy.read(tile_path)
+                    las = laspy.read(str(tile_path))
                 except Exception as exc:
                     logger.error("Failed to read tile %s: %s", tid, exc)
-                    continue
+                    return None
 
-                psids = np.array(las.point_source_id) if hasattr(las, "point_source_id") else None
+                psids = np.asarray(las.point_source_id) if hasattr(las, "point_source_id") else None
                 if psids is None or len(psids) == 0:
-                    continue
+                    return None
 
                 xs = np.array(las.x, dtype=np.float64)
                 ys = np.array(las.y, dtype=np.float64)
@@ -422,7 +440,6 @@ class _ApplyAdjustmentWorker(QThread):
                     mask = (psids == sid)
                     if not mask.any():
                         continue
-
                     strip_origin = self.strip_origins.get(sid)
                     sub_x, sub_y, sub_z = apply_strip_corrections(
                         xs[mask], ys[mask], zs[mask], ts[mask],
@@ -434,22 +451,64 @@ class _ApplyAdjustmentWorker(QThread):
                     zs[mask] = sub_z
                     needs_update = True
 
-                if needs_update:
-                    bak_path = str(tile_path) + ".bak"
-                    if not os.path.exists(bak_path):
-                        shutil.copy2(tile_path, bak_path)
+                if not needs_update:
+                    return None
 
-                    las.x = xs
-                    las.y = ys
-                    las.z = zs
-                    las.write(tile_path)
-                    modified_count += 1
+                # Write adjusted LAS locally on SSD, instant-rename original to .bak, then 8 MB stream copy
+                local_tmp = tmp_root / f"{tid}.las"
+                las.x = xs
+                las.y = ys
+                las.z = zs
+                las.write(str(local_tmp))
 
-                    if hasattr(self.tile_manager, "_point_cache"):
-                        self.tile_manager._point_cache.pop(tid, None)
+                bak_path = Path(str(tile_path) + ".bak")
+                if not bak_path.exists():
+                    try:
+                        os.replace(str(tile_path), str(bak_path))
+                    except OSError:
+                        shutil.copy2(str(tile_path), str(bak_path))
 
-                    bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
-                    db_updates.append((tid, bbox, len(xs)))
+                same_drv = (
+                    os.path.splitdrive(str(local_tmp.resolve()))[0].lower()
+                    == os.path.splitdrive(str(tile_path.resolve()))[0].lower()
+                )
+                if same_drv:
+                    os.replace(str(local_tmp), str(tile_path))
+                else:
+                    with open(local_tmp, "rb", buffering=_COPY_BUF) as fsrc, \
+                         open(tile_path, "wb", buffering=_COPY_BUF) as fdst:
+                        shutil.copyfileobj(fsrc, fdst, length=_COPY_BUF)
+                    try:
+                        local_tmp.unlink()
+                    except OSError:
+                        pass
+
+                bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+                return (tid, bbox, len(xs))
+
+            n_workers = min(4, max(1, os.cpu_count() or 2), n_tiles)
+            done_cnt = 0
+            try:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = {pool.submit(_apply_one_tile, tid): tid for tid in self.target_tids}
+                    for fut in as_completed(futs):
+                        if self._is_cancelled:
+                            self.error.emit(f"Adjustment cancelled by user after processing {modified_count} tiles.")
+                            return
+                        done_cnt += 1
+                        pct = (done_cnt / max(1, n_tiles)) * 100.0
+                        self.progress.emit(
+                            f"Applying adjustment ({n_workers}× parallel): {done_cnt}/{n_tiles} tiles…", pct
+                        )
+                        res = fut.result()
+                        if res is not None:
+                            tid, bbox, n_pts = res
+                            modified_count += 1
+                            if hasattr(self.tile_manager, "_point_cache"):
+                                self.tile_manager._point_cache.pop(tid, None)
+                            db_updates.append((tid, bbox, n_pts))
+            finally:
+                shutil.rmtree(tmp_root, ignore_errors=True)
 
             # Batch update database bounding boxes
             if self.database and db_updates:
@@ -569,9 +628,13 @@ class StripAdjustmentDialog(QDialog):
         self._step2_chk.setChecked(True)
         v_steps.addWidget(self._step2_chk)
 
-        self._step3_chk = QCheckBox("Step 3: Dynamic Trajectory Drift (time-dependent smooth spline)")
+        self._step3_chk = QCheckBox("Step 3: Dynamic 6-DOF Trajectory Drift (regularized spline + Huber IRLS)")
         self._step3_chk.setChecked(False)
         v_steps.addWidget(self._step3_chk)
+
+        self._step4_chk = QCheckBox("Step 4: Non-Rigid Spatial Smoothing (TPS residual field — turbulence / no-traj)")
+        self._step4_chk.setChecked(False)
+        v_steps.addWidget(self._step4_chk)
 
         steps_hint = QLabel(
             "<span style='color: #555; font-size: 11px;'>"
@@ -593,11 +656,21 @@ class StripAdjustmentDialog(QDialog):
         knot_row = QHBoxLayout()
         knot_row.addWidget(QLabel("Step 3 Drift Knot Interval:"))
         self._knot_spin = QDoubleSpinBox()
-        self._knot_spin.setRange(5.0, 120.0)
-        self._knot_spin.setValue(20.0)
+        self._knot_spin.setRange(2.0, 120.0)
+        self._knot_spin.setValue(10.0)
         self._knot_spin.setSuffix(" s")
         knot_row.addWidget(self._knot_spin)
         v_params.addLayout(knot_row)
+
+        smooth_row = QHBoxLayout()
+        smooth_row.addWidget(QLabel("Step 4 Spatial Smoothing:"))
+        self._spatial_smooth_spin = QDoubleSpinBox()
+        self._spatial_smooth_spin.setRange(0.1, 50.0)
+        self._spatial_smooth_spin.setValue(2.0)
+        self._spatial_smooth_spin.setSingleStep(0.5)
+        self._spatial_smooth_spin.setToolTip("Higher = smoother TPS surface; lower = tighter local fit.")
+        smooth_row.addWidget(self._spatial_smooth_spin)
+        v_params.addLayout(smooth_row)
         steps_layout.addLayout(v_params, 1)
 
         main_layout.addWidget(steps_grp)
@@ -752,44 +825,54 @@ class StripAdjustmentDialog(QDialog):
             except Exception as exc:
                 logger.warning("Could not query strip info from database: %s", exc)
 
-        # 2. GPS bounds discovery: fast start/end sampling across all active tiles
-        for tid in target_tids:
+        # 2. GPS bounds discovery: fast parallel start/end sampling on up to 24 representative tiles
+        from concurrent.futures import ThreadPoolExecutor
+        import laspy
+
+        sample_tids = target_tids
+        if len(sample_tids) > 24:
+            step_s = max(1, len(sample_tids) // 24)
+            sample_tids = sample_tids[::step_s][:24]
+
+        def _sample_tile_gps(tid):
             tile_path = self._tm.tile_las_path(tid) if self._tm else None
             if not tile_path or not os.path.exists(tile_path):
                 direct = Path(self._project_dir) / "tiles" / f"{tid}.las"
                 if direct.is_file():
                     tile_path = direct
                 else:
-                    continue
-
+                    return []
+            out_bounds = []
             try:
                 with laspy.open(tile_path) as r:
                     n = r.header.point_count
                     if n == 0:
-                        continue
-                    k = min(30000, n)
+                        return []
+                    k = min(5000, n)
                     pts_1 = r.read_points(k)
-                    pts_2 = None
+                    pts_list = [pts_1]
                     if n > k:
                         r.seek(n - k)
-                        pts_2 = r.read_points(k)
-
-                    for pts in ([pts_1, pts_2] if pts_2 is not None else [pts_1]):
+                        pts_list.append(r.read_points(k))
+                    for pts in pts_list:
                         sids = np.asarray(pts.point_source_id)
                         gt = np.asarray(pts.gps_time)
                         for sid in np.unique(sids):
-                            sid_int = int(sid)
-                            if sid_int not in self._strip_meta:
-                                continue
                             sub_gt = gt[sids == sid]
                             valid = sub_gt[sub_gt > 0]
                             if len(valid):
-                                cur_min = self._strip_meta[sid_int]["t_min"]
-                                cur_max = self._strip_meta[sid_int]["t_max"]
-                                self._strip_meta[sid_int]["t_min"] = min(cur_min, float(valid.min()))
-                                self._strip_meta[sid_int]["t_max"] = max(cur_max, float(valid.max()))
+                                out_bounds.append((int(sid), float(valid.min()), float(valid.max())))
             except Exception:
                 pass
+            return out_bounds
+
+        if self._strip_meta and sample_tids:
+            with ThreadPoolExecutor(max_workers=min(6, len(sample_tids))) as pool:
+                for bounds_list in pool.map(_sample_tile_gps, sample_tids):
+                    for sid_int, t_lo, t_hi in bounds_list:
+                        if sid_int in self._strip_meta:
+                            self._strip_meta[sid_int]["t_min"] = min(self._strip_meta[sid_int]["t_min"], t_lo)
+                            self._strip_meta[sid_int]["t_max"] = max(self._strip_meta[sid_int]["t_max"], t_hi)
 
         # 3. Fallback path (e.g. if DB is empty or missing flightline metadata)
         if not self._strip_meta:
@@ -1078,8 +1161,10 @@ class StripAdjustmentDialog(QDialog):
             step1_enabled=self._step1_chk.isChecked(),
             step2_enabled=self._step2_chk.isChecked(),
             step3_enabled=self._step3_chk.isChecked(),
+            step4_enabled=self._step4_chk.isChecked(),
             ref_strip_id=ref_id,
             time_knot_interval=self._knot_spin.value(),
+            spatial_smoothing=self._spatial_smooth_spin.value(),
             tile_manager=self._tm,
             tile_ids=target_tids,
             strip_data_map=self._strip_data_map if self._strip_data_map else None,
@@ -1126,7 +1211,9 @@ class StripAdjustmentDialog(QDialog):
         if self._step2_chk.isChecked():
             active_steps.append("Step 2 (RPY)")
         if self._step3_chk.isChecked():
-            active_steps.append("Step 3 (Drift)")
+            active_steps.append("Step 3 (6-DOF Spline)")
+        if self._step4_chk.isChecked():
+            active_steps.append("Step 4 (TPS Smoothing)")
         steps_str = " + ".join(active_steps) if active_steps else "None"
 
         note = ""

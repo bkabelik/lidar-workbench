@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
@@ -155,6 +156,7 @@ class TileManager:
         scanner_override: str = '',
         crs_epsg: Optional[int] = None,
         crs_wkt: Optional[str] = None,
+        vertical_crs_epsg: Optional[int] = None,
         progress_callback: Optional[callable] = None,
     ) -> List[str]:
         """
@@ -359,6 +361,12 @@ class TileManager:
         if self._pm.is_open:
             self._pm.metadata["tile_size_m"] = float(tile_size_m)
             self._pm.metadata["tile_overlap_m"] = float(overlap_m)
+            if crs_epsg is not None:
+                self._pm.metadata["crs_epsg"] = int(crs_epsg)
+            if vertical_crs_epsg is not None:
+                self._pm.metadata["vertical_crs_epsg"] = int(vertical_crs_epsg)
+            if crs_wkt:
+                self._pm.metadata["crs_wkt"] = str(crs_wkt)
             try:
                 self._pm.save()
             except Exception:
@@ -381,18 +389,32 @@ class TileManager:
         if progress_callback:
             progress_callback(f"Importing {len(las_files)} file(s) → {len(tile_bboxes)} tile(s)…", 5.0)
 
-        # ── Phase 3: stream files, flush per file to disk ─────────
+        # ── Phase 3: stream files, append directly to per-tile local SSD bin ──
         tiles_dir = self._pm.tiles_dir
         assert tiles_dir is not None
 
-        chunk_dir = tiles_dir / ".tmp_import"
-        chunk_dir.mkdir(parents=True, exist_ok=True)
-        # Clean leftovers from a previous crashed import
-        for stale in chunk_dir.glob("*.bin"):
-            stale.unlink()
+        # Prefer configured local SSD temp dir for intermediate bins so network/NAS projects
+        # avoid 5x read/write SMB churn (only 1 sequential .las write hits the NAS).
+        import tempfile as _tempfile
+        from .config import get_temp_dir as _get_temp_dir
+        base_tmp_dir = _get_temp_dir()
+        est_bin_bytes = int(total_points * chunk_dtype.itemsize * 1.25) + (1024 ** 3)
+        use_local_tmp = False
+        try:
+            tmp_free = shutil.disk_usage(str(base_tmp_dir)).free
+            use_local_tmp = tmp_free >= est_bin_bytes
+        except Exception:
+            use_local_tmp = False
 
-        # In-memory buffers for the CURRENT file only (flushed after each file)
-        tile_buffers: Dict[int, Dict[str, list]] = {}
+        if use_local_tmp:
+            chunk_dir = Path(_tempfile.mkdtemp(prefix="lw_import_", dir=str(base_tmp_dir)))
+            logger.info("Using local SSD temp staging dir: %s", chunk_dir)
+        else:
+            chunk_dir = tiles_dir / ".tmp_import"
+            chunk_dir.mkdir(parents=True, exist_ok=True)
+            for stale in chunk_dir.glob("*.bin"):
+                stale.unlink()
+
         # Cumulative metadata trackers (tiny — just counter dicts)
         tile_scanner_map: Dict[int, Dict[str, int]] = {}
         tile_sensor_type_map: Dict[int, Dict[str, int]] = {}
@@ -402,14 +424,50 @@ class TileManager:
         imported_ids: List[str] = []
         total_processed = 0
 
-        for file_idx, info in enumerate(header_infos):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from threading import Lock
+
+        meta_lock = Lock()
+        tile_locks: Dict[int, Lock] = {}
+        tile_locks_guard = Lock()
+        max_rows = int(np.ceil((global_bbox[3] - grid_y0) / stride))
+
+        # Auto-tune parallel flightline readers:
+        # - Up to 4 workers for .laz (CPU-bound decompression) or local SSD files
+        # - 2 workers for uncompressed .las on UNC network shares to avoid NAS seek thrashing
+        has_laz = any(info["path"].suffix.lower() == ".laz" for info in header_infos)
+        is_unc_src = str(directory).startswith("\\\\")
+        cpu_cap = max(1, min(4, (os.cpu_count() or 2)))
+        n_read_workers = min(len(header_infos), cpu_cap if (has_laz or not is_unc_src) else 2)
+
+        def _process_input_file(file_idx: int, info: dict) -> None:
+            nonlocal total_processed
             flight_line = info["flight_line"]
             las_path = info["path"]
-            file_total = info["point_count"]
-            file_processed = 0
+            sc_name = info.get("scanner", '')
+            st = info.get("sensor_type", '')
 
-            # Fresh buffers for this file
-            tile_buffers.clear()
+            local_buffers: Dict[int, Dict[str, list]] = {}
+            local_sc: Dict[int, int] = {}
+            local_st: Dict[int, int] = {}
+            local_fl_tiles: set[int] = set()
+            buffered_pts = 0
+            FLUSH_THRESHOLD = 4_000_000  # Keep per-worker RAM bounded when running 4 workers
+
+            def _do_flush():
+                nonlocal buffered_pts
+                if not local_buffers:
+                    return
+                flushed = _flush_tile_buffers(
+                    local_buffers, chunk_dir, file_idx,
+                    chunk_dtype=chunk_dtype, extra_dim_names=extra_dim_names,
+                    tile_locks=tile_locks, tile_locks_guard=tile_locks_guard,
+                )
+                with meta_lock:
+                    for tidx_f, n_f in flushed.items():
+                        tile_total_points[tidx_f] = tile_total_points.get(tidx_f, 0) + n_f
+                local_buffers.clear()
+                buffered_pts = 0
 
             try:
                 with laspy.open(las_path) as reader:
@@ -421,237 +479,517 @@ class TileManager:
                         col = ((x - grid_x0) / stride).astype(np.int64)
                         row = ((y - grid_y0) / stride).astype(np.int64)
                         col = np.clip(col, 0, grid_cols - 1)
-                        max_rows = int(np.ceil((global_bbox[3] - grid_y0) / stride))
                         row = np.clip(row, 0, max_rows - 1)
                         tile_idx_arr = row * grid_cols + col
 
                         z = np.array(chunk.z, dtype=np.float64)
-                        cl = (_safe_attr(chunk, "classification", np.uint8, 0))
-                        intens = (_safe_attr(chunk, "intensity", np.uint16, 0))
-                        rn = (_safe_attr(chunk, "return_number", np.uint8, 1))
-                        nr = (_safe_attr(chunk, "number_of_returns", np.uint8, 1))
+                        cl = _safe_attr(chunk, "classification", np.uint8, 0)
+                        intens = _safe_attr(chunk, "intensity", np.uint16, 0)
+                        rn = _safe_attr(chunk, "return_number", np.uint8, 1)
+                        nr = _safe_attr(chunk, "number_of_returns", np.uint8, 1)
                         src = np.full(n, flight_line, dtype=np.uint16)
-                        gt  = (_safe_attr(chunk, "gps_time", np.float64, 0.0))
-                        sar = (_safe_attr(chunk, "scan_angle_rank", np.int8, 0))
-                        sa_deg = (_safe_attr(chunk, "scan_angle", np.float64, 0.0))
-                        sdf = (_safe_attr(chunk, "scan_direction_flag", np.uint8, 0))
-                        efl = (_safe_attr(chunk, "edge_of_flight_line", np.uint8, 0))
-                        ud  = (_safe_attr(chunk, "user_data", np.uint8, 0))
-                        red = (_safe_attr(chunk, "red", np.uint16, 0))
-                        grn = (_safe_attr(chunk, "green", np.uint16, 0))
-                        blu = (_safe_attr(chunk, "blue", np.uint16, 0))
-                        kp  = (_safe_attr(chunk, "key_point", np.uint8, 0))
-                        syn = (_safe_attr(chunk, "synthetic", np.uint8, 0))
-                        wh  = (_safe_attr(chunk, "withheld", np.uint8, 0))
-                        ov  = (_safe_attr(chunk, "overlap", np.uint8, 0))
+                        gt  = _safe_attr(chunk, "gps_time", np.float64, 0.0)
+                        sar = _safe_attr(chunk, "scan_angle_rank", np.int8, 0)
+                        sa_deg = _safe_attr(chunk, "scan_angle", np.float64, 0.0)
+                        sdf = _safe_attr(chunk, "scan_direction_flag", np.uint8, 0)
+                        efl = _safe_attr(chunk, "edge_of_flight_line", np.uint8, 0)
+                        ud  = _safe_attr(chunk, "user_data", np.uint8, 0)
+                        red = _safe_attr(chunk, "red", np.uint16, 0)
+                        grn = _safe_attr(chunk, "green", np.uint16, 0)
+                        blu = _safe_attr(chunk, "blue", np.uint16, 0)
+                        kp  = _safe_attr(chunk, "key_point", np.uint8, 0)
+                        syn = _safe_attr(chunk, "synthetic", np.uint8, 0)
+                        wh  = _safe_attr(chunk, "withheld", np.uint8, 0)
+                        ov  = _safe_attr(chunk, "overlap", np.uint8, 0)
 
-                        # Extra dimensions (union across files; absent dims → 0)
                         extra_arrs = {
                             name: _safe_attr(chunk, name, _union_extra_dims[name], 0)
                             for name in extra_dim_names
                         }
 
-                        # Only iterate tiles that actually received points
-                        occupied = np.unique(tile_idx_arr)
-                        for tidx in occupied:
-                            tidx = int(tidx)
-                            mask = tile_idx_arr == tidx
-                            if tidx not in tile_buffers:
-                                tile_buffers[tidx] = {
-                                    "x":[], "y":[], "z":[],
-                                    "cl":[], "in":[], "rn":[], "nr":[], "src":[],
-                                    "gt":[], "sar":[], "sa":[], "sdf":[], "efl":[], "ud":[],
-                                    "red":[], "grn":[], "blu":[],
-                                    "kp":[], "syn":[], "wh":[], "ov":[],
+                        order = np.argsort(tile_idx_arr, kind="mergesort")
+                        sorted_tidx = tile_idx_arr[order]
+                        uniq_tidx, starts = np.unique(sorted_tidx, return_index=True)
+                        ends = np.append(starts[1:], len(order))
+
+                        x_s, y_s, z_s = x[order], y[order], z[order]
+                        cl_s, in_s = cl[order], intens[order]
+                        rn_s, nr_s, src_s = rn[order], nr[order], src[order]
+                        gt_s, sar_s, sa_s = gt[order], sar[order], sa_deg[order]
+                        sdf_s, efl_s, ud_s = sdf[order], efl[order], ud[order]
+                        red_s, grn_s, blu_s = red[order], grn[order], blu[order]
+                        kp_s, syn_s, wh_s, ov_s = kp[order], syn[order], wh[order], ov[order]
+                        extra_sorted = {name: extra_arrs[name][order] for name in extra_dim_names}
+
+                        for tidx_val, s_i, e_i in zip(uniq_tidx, starts, ends):
+                            tidx = int(tidx_val)
+                            cnt = int(e_i - s_i)
+                            if tidx not in local_buffers:
+                                local_buffers[tidx] = {
+                                    "x": [], "y": [], "z": [],
+                                    "cl": [], "in": [], "rn": [], "nr": [], "src": [],
+                                    "gt": [], "sar": [], "sa": [], "sdf": [], "efl": [], "ud": [],
+                                    "red": [], "grn": [], "blu": [],
+                                    "kp": [], "syn": [], "wh": [], "ov": [],
                                     **{name: [] for name in extra_dim_names},
                                 }
-                                if tidx not in tile_scanner_map:
-                                    tile_scanner_map[tidx] = {}
-                                if tidx not in tile_sensor_type_map:
-                                    tile_sensor_type_map[tidx] = {}
-                            buf = tile_buffers[tidx]
-                            buf["x"].append(x[mask])
-                            buf["y"].append(y[mask])
-                            buf["z"].append(z[mask])
-                            buf["cl"].append(cl[mask])
-                            buf["in"].append(intens[mask])
-                            buf["rn"].append(rn[mask])
-                            buf["nr"].append(nr[mask])
-                            buf["src"].append(src[mask])
-                            buf["gt"].append(gt[mask])
-                            buf["sar"].append(sar[mask])
-                            buf["sa"].append(sa_deg[mask])
-                            buf["sdf"].append(sdf[mask])
-                            buf["efl"].append(efl[mask])
-                            buf["ud"].append(ud[mask])
-                            buf["red"].append(red[mask])
-                            buf["grn"].append(grn[mask])
-                            buf["blu"].append(blu[mask])
-                            buf["kp"].append(kp[mask])
-                            buf["syn"].append(syn[mask])
-                            buf["wh"].append(wh[mask])
-                            buf["ov"].append(ov[mask])
+                            buf = local_buffers[tidx]
+                            buf["x"].append(x_s[s_i:e_i])
+                            buf["y"].append(y_s[s_i:e_i])
+                            buf["z"].append(z_s[s_i:e_i])
+                            buf["cl"].append(cl_s[s_i:e_i])
+                            buf["in"].append(in_s[s_i:e_i])
+                            buf["rn"].append(rn_s[s_i:e_i])
+                            buf["nr"].append(nr_s[s_i:e_i])
+                            buf["src"].append(src_s[s_i:e_i])
+                            buf["gt"].append(gt_s[s_i:e_i])
+                            buf["sar"].append(sar_s[s_i:e_i])
+                            buf["sa"].append(sa_s[s_i:e_i])
+                            buf["sdf"].append(sdf_s[s_i:e_i])
+                            buf["efl"].append(efl_s[s_i:e_i])
+                            buf["ud"].append(ud_s[s_i:e_i])
+                            buf["red"].append(red_s[s_i:e_i])
+                            buf["grn"].append(grn_s[s_i:e_i])
+                            buf["blu"].append(blu_s[s_i:e_i])
+                            buf["kp"].append(kp_s[s_i:e_i])
+                            buf["syn"].append(syn_s[s_i:e_i])
+                            buf["wh"].append(wh_s[s_i:e_i])
+                            buf["ov"].append(ov_s[s_i:e_i])
                             for name in extra_dim_names:
-                                buf[name].append(extra_arrs[name][mask])
-                            sc_name = info.get("scanner", '')
-                            tile_scanner_map[tidx][sc_name] = (
-                                tile_scanner_map[tidx].get(sc_name, 0) + mask.sum()
-                            )
-                            st = info.get("sensor_type", '')
-                            tile_sensor_type_map[tidx][st] = (
-                                tile_sensor_type_map[tidx].get(st, 0) + mask.sum()
-                            )
-                            if tidx not in tile_fl_sensor_types:
-                                tile_fl_sensor_types[tidx] = {}
-                            tile_fl_sensor_types[tidx][flight_line] = st if st else ''
+                                buf[name].append(extra_sorted[name][s_i:e_i])
+                            local_sc[tidx] = local_sc.get(tidx, 0) + cnt
+                            local_st[tidx] = local_st.get(tidx, 0) + cnt
+                            local_fl_tiles.add(tidx)
 
-                        file_processed += n
-                        total_processed += n
+                        buffered_pts += n
+                        if buffered_pts >= FLUSH_THRESHOLD:
+                            _do_flush()
+
+                        with meta_lock:
+                            total_processed += n
+                            tp_snap = total_processed
                         if progress_callback:
-                            pct = 5.0 + (total_processed / total_points) * 85.0
+                            pct = 5.0 + (tp_snap / max(1, total_points)) * 85.0
                             progress_callback(
-                                f"File {file_idx+1}/{len(header_infos)} — "
-                                f"{file_processed/file_total*100:.0f}%", pct
+                                f"Importing ({n_read_workers}× parallel) — {tp_snap / max(1, total_points) * 100:.0f}%",
+                                pct,
                             )
 
-                # Flush this file's buffers to disk, then free RAM
-                if tile_buffers:
-                    flushed = _flush_tile_buffers(
-                        tile_buffers, chunk_dir, file_idx,
-                        chunk_dtype=chunk_dtype, extra_dim_names=extra_dim_names,
-                    )
-                    for tidx, n_pts in flushed.items():
-                        tile_total_points[tidx] = tile_total_points.get(tidx, 0) + n_pts
-                    tile_buffers.clear()
-
+                _do_flush()
+                with meta_lock:
+                    for tidx_m, cnt_m in local_sc.items():
+                        d_sc = tile_scanner_map.setdefault(tidx_m, {})
+                        d_sc[sc_name] = d_sc.get(sc_name, 0) + cnt_m
+                    for tidx_m, cnt_m in local_st.items():
+                        d_st = tile_sensor_type_map.setdefault(tidx_m, {})
+                        d_st[st] = d_st.get(st, 0) + cnt_m
+                    for tidx_m in local_fl_tiles:
+                        d_fl = tile_fl_sensor_types.setdefault(tidx_m, {})
+                        d_fl[flight_line] = st if st else ''
             except Exception as exc:
                 logger.error("Error reading %s: %s", las_path, exc)
-                tile_buffers.clear()
-                continue
+                local_buffers.clear()
 
-        # ── Phase 4: merge chunks and write final tiles ────────────
+        if n_read_workers > 1:
+            logger.info("Phase 3: reading %d input file(s) with %d parallel workers", len(header_infos), n_read_workers)
+            with ThreadPoolExecutor(max_workers=n_read_workers) as read_pool:
+                futs = [read_pool.submit(_process_input_file, idx, inf) for idx, inf in enumerate(header_infos)]
+                for fut in as_completed(futs):
+                    fut.result()
+        else:
+            for idx, inf in enumerate(header_infos):
+                _process_input_file(idx, inf)
+
+        # ── Phase 4: build LAS tiles in parallel on local SSD, then pipeline-copy to tiles_dir ──
+        # Building LAS locally avoids slow SMB random seeks/header rewrites on NAS shares;
+        # when chunk_dir and tiles_dir are on the same drive, os.replace() is an instant O(1) move.
         if progress_callback:
-            progress_callback("Merging tile chunks…", 90.0)
+            progress_callback("Building & transferring final LAS tiles…", 90.0)
 
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        tile_idxs = sorted(tile_total_points.keys())
+        same_drive = (
+            os.path.splitdrive(str(chunk_dir.resolve()))[0].lower()
+            == os.path.splitdrive(str(tiles_dir.resolve()))[0].lower()
+        )
+        _COPY_BUF = 8 * 1024 * 1024  # 8 MB sequential buffer for max SMB/NAS throughput
+
+        def _build_and_transfer_tile(tidx: int):
+            bin_path = chunk_dir / f"tile_{tidx:04d}.bin"
+            if not bin_path.is_file():
+                return None
+
+            data = np.fromfile(str(bin_path), dtype=chunk_dtype)
+            try:
+                bin_path.unlink()
+            except OSError:
+                pass
+
+            n_pts = len(data)
+            if n_pts < min_points_per_tile:
+                return None
+
+            xs = data["x"]; ys = data["y"]; zs = data["z"]
+            cls = data["classification"]; intens = data["intensity"]
+            rns = data["return_number"]; nrs = data["number_of_returns"]
+            srcs = data["point_source_id"]; gts = data["gps_time"]
+            sars = data["scan_angle_rank"]; sa_degs = data["scan_angle"]
+            sdfs = data["scan_direction_flag"]; efls = data["edge_of_flight_line"]
+            uds = data["user_data"]
+            reds = data["red"]; grns = data["green"]; blus = data["blue"]
+            kps = data["key_point"]; syns = data["synthetic"]
+            whs = data["withheld"]; ovs = data["overlap"]
+            extra_vals = {name: data[name] for name in extra_dim_names}
+            del data  # free structured array immediately
+
+            tile_id = f"tile_{tidx:04d}"
+            local_las = chunk_dir / f"{tile_id}.las"
+            final_las = tiles_dir / f"{tile_id}.las"
+
+            # 1. Pack & write LAS on fast local SSD (zero SMB seeks)
+            _write_las_file(
+                local_las, xs, ys, zs,
+                classes=cls, intensities=intens,
+                return_numbers=rns, num_returns=nrs,
+                point_source_ids=srcs,
+                gps_times=gts, scan_angle_ranks=sars,
+                scan_angles=sa_degs,
+                scan_direction_flags=sdfs, edge_of_flight_lines=efls,
+                user_data_array=uds,
+                reds=reds, greens=grns, blues=blus,
+                key_points=kps, synthetics=syns,
+                withhelds=whs, overlaps=ovs,
+                extra_dims=extra_vals,
+                header_template=header_template,
+            )
+
+            # 2. Move (instant if same drive) or 8 MB sequential stream copy to NAS
+            if same_drive:
+                os.replace(str(local_las), str(final_las))
+            else:
+                with open(local_las, "rb", buffering=_COPY_BUF) as fsrc, \
+                     open(final_las, "wb", buffering=_COPY_BUF) as fdst:
+                    shutil.copyfileobj(fsrc, fdst, length=_COPY_BUF)
+                try:
+                    local_las.unlink()
+                except OSError:
+                    pass
+
+            # Dominant scanner & flight line
+            sc_map = tile_scanner_map.get(tidx, {})
+            dominant_scanner = ''
+            all_scanner_names: List[str] = []
+            if sc_map:
+                sorted_scanners = sorted(sc_map.items(), key=lambda kv: kv[1], reverse=True)
+                dominant_scanner = sorted_scanners[0][0] if sorted_scanners[0][0] else ''
+                all_scanner_names = [s for s, _ in sorted_scanners if s]
+
+            if len(srcs) > 0:
+                flight_line_val = int(np.bincount(srcs.astype(np.int64)).argmax())
+            else:
+                flight_line_val = 0
+
+            st_map = tile_sensor_type_map.get(tidx, {})
+            dominant_sensor_type = sensor_type
+            if not dominant_sensor_type and st_map:
+                best_st = max(st_map.items(), key=lambda kv: kv[1])
+                dominant_sensor_type = best_st[0] if best_st[0] else ''
+
+            return (
+                tidx, tile_id, n_pts, flight_line_val,
+                dominant_scanner, all_scanner_names, dominant_sensor_type,
+            )
+
+        n_workers = min(4, max(1, (os.cpu_count() or 2)))
+        done_tiles = 0
         with self._db.connect() as conn:
-            tile_idxs = sorted(tile_total_points.keys())
-            for i, tidx in enumerate(tile_idxs):
-                # Gather all chunks for this tile
-                pattern = f"tile_{tidx:04d}_*.bin"
-                chunk_paths = sorted(chunk_dir.glob(pattern))
-                if not chunk_paths:
-                    continue
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                futures = [pool.submit(_build_and_transfer_tile, tidx) for tidx in tile_idxs]
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    done_tiles += 1
+                    if res is not None:
+                        (
+                            tidx, tile_id, n_pts, flight_line_val,
+                            dominant_scanner, all_scanner_names, dominant_sensor_type,
+                        ) = res
+                        self._db.insert_tile(
+                            conn, tile_id=tile_id, filename=f"{tile_id}.las",
+                            bbox=tile_bboxes[tidx], point_count=n_pts,
+                            flight_line=flight_line_val,
+                            scanner=dominant_scanner,
+                            all_scanners=all_scanner_names,
+                            sensor_type=dominant_sensor_type,
+                            flightline_sensor_types=tile_fl_sensor_types.get(tidx),
+                            crs_epsg=crs_epsg,
+                            crs_wkt=crs_wkt,
+                            status=TileStatus.IMPORTED,
+                        )
+                        imported_ids.append(tile_id)
+                    if progress_callback:
+                        pct = 90.0 + (done_tiles / max(1, len(tile_idxs))) * 10.0
+                        progress_callback(f"Tile {done_tiles}/{len(tile_idxs)}…", pct)
 
-                if len(chunk_paths) == 1:
-                    # Single chunk — read directly
-                    data = np.fromfile(str(chunk_paths[0]), dtype=chunk_dtype)
-                else:
-                    # Byte-level concatenate all chunks into one temp file,
-                    # then read once.  Avoids loading N arrays + np.concatenate.
-                    merged_path = chunk_dir / f"tile_{tidx:04d}_merged.bin"
-                    with open(merged_path, "wb") as out:
-                        for cp in chunk_paths:
-                            with open(cp, "rb") as inp:
-                                while True:
-                                    buf = inp.read(16 * 1024 * 1024)  # 16 MiB
-                                    if not buf:
-                                        break
-                                    out.write(buf)
-                    data = np.fromfile(str(merged_path), dtype=chunk_dtype)
-                    merged_path.unlink()  # clean up the merge temp
-
-                n_pts = len(data)
-                if n_pts < min_points_per_tile:
-                    for p in chunk_paths:
-                        p.unlink()
-                    continue
-
-                xs = data["x"]; ys = data["y"]; zs = data["z"]
-                cls = data["classification"]; intens = data["intensity"]
-                rns = data["return_number"]; nrs = data["number_of_returns"]
-                srcs = data["point_source_id"]; gts = data["gps_time"]
-                sars = data["scan_angle_rank"]; sa_degs = data["scan_angle"]
-                sdfs = data["scan_direction_flag"]; efls = data["edge_of_flight_line"]
-                uds = data["user_data"]
-                reds = data["red"]; grns = data["green"]; blus = data["blue"]
-                kps = data["key_point"]; syns = data["synthetic"]
-                whs = data["withheld"]; ovs = data["overlap"]
-                extra_vals = {name: data[name] for name in extra_dim_names}
-                del data  # free the structured array
-
-                tile_id = f"tile_{tidx:04d}"
-                tile_path = tiles_dir / f"{tile_id}.las"
-                _write_las_file(
-                    tile_path, xs, ys, zs,
-                    classes=cls, intensities=intens,
-                    return_numbers=rns, num_returns=nrs,
-                    point_source_ids=srcs,
-                    gps_times=gts, scan_angle_ranks=sars,
-                    scan_angles=sa_degs,
-                    scan_direction_flags=sdfs, edge_of_flight_lines=efls,
-                    user_data_array=uds,
-                    reds=reds, greens=grns, blues=blus,
-                    key_points=kps, synthetics=syns,
-                    withhelds=whs, overlaps=ovs,
-                    extra_dims=extra_vals,
-                    header_template=header_template,
-                )
-
-                # Determine dominant scanner for this tile
-                sc_map = tile_scanner_map.get(tidx, {})
-                dominant_scanner = ''
-                all_scanner_names: List[str] = []
-                if sc_map:
-                    sorted_scanners = sorted(sc_map.items(), key=lambda kv: kv[1], reverse=True)
-                    dominant_scanner = sorted_scanners[0][0] if sorted_scanners[0][0] else ''
-                    all_scanner_names = [s for s, _ in sorted_scanners if s]
-
-                # Representative flight_line (mode of point_source_id)
-                if len(srcs) > 0:
-                    src_int = srcs.astype(np.int64)
-                    flight_line_val = int(np.bincount(src_int).argmax())
-                else:
-                    flight_line_val = 0
-
-                # Dominant sensor_type
-                st_map = tile_sensor_type_map.get(tidx, {})
-                dominant_sensor_type = sensor_type
-                if not dominant_sensor_type and st_map:
-                    best_st = max(st_map.items(), key=lambda kv: kv[1])
-                    dominant_sensor_type = best_st[0] if best_st[0] else ''
-
-                self._db.insert_tile(
-                    conn, tile_id=tile_id, filename=f"{tile_id}.las",
-                    bbox=tile_bboxes[tidx], point_count=n_pts,
-                    flight_line=flight_line_val,
-                    scanner=dominant_scanner,
-                    all_scanners=all_scanner_names,
-                    sensor_type=dominant_sensor_type,
-                    flightline_sensor_types=tile_fl_sensor_types.get(tidx),
-                    crs_epsg=crs_epsg,
-                    crs_wkt=crs_wkt,
-                    status=TileStatus.IMPORTED,
-                )
-                imported_ids.append(tile_id)
-
-                # Clean up chunks for this tile
-                for p in chunk_paths:
-                    p.unlink()
-
-                if progress_callback:
-                    pct = 90.0 + ((i + 1) / len(tile_idxs)) * 10.0
-                    progress_callback(f"Tile {i+1}/{len(tile_idxs)}…", pct)
-
-        # Remove temp directory if empty
-        try:
-            chunk_dir.rmdir()
-        except OSError:
-            pass
+        imported_ids.sort()
+        # Clean up staging directory
+        shutil.rmtree(chunk_dir, ignore_errors=True)
 
         if progress_callback:
             progress_callback("Import complete", 100.0)
 
         logger.info("Imported %d tile(s) from %d file(s)", len(imported_ids), len(las_files))
+        return imported_ids
+
+    def import_existing_tiles(
+        self,
+        directory: str | Path,
+        overlap_m: float = 0.0,
+        min_points_per_tile: Optional[int] = None,
+        sensor_type: str = '',
+        scanner_override: str = '',
+        crs_epsg: Optional[int] = None,
+        crs_wkt: Optional[str] = None,
+        vertical_crs_epsg: Optional[int] = None,
+        progress_callback: Optional[callable] = None,
+    ) -> List[str]:
+        """
+        Import already-tiled LAS/LAZ files directly as project tiles without retiling.
+
+        When ``overlap_m > 0``, border points within ``overlap_m`` meters from
+        spatially adjacent neighbor tiles are automatically appended to each tile
+        so downstream algorithms (Ground, AutoFilter, Pointcept, Contours) have
+        seamless overlap across tile edges.
+        """
+        if not HAS_LASPY:
+            raise RuntimeError("laspy is required for importing LAS/LAZ files")
+        if not self._pm.is_open:
+            raise RuntimeError("No project is currently open")
+
+        src_dir = Path(directory)
+        if not src_dir.is_dir():
+            raise FileNotFoundError(f"Directory not found: {src_dir}")
+
+        las_files = sorted(
+            p for p in src_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".las", ".laz")
+        )
+        if not las_files:
+            raise FileNotFoundError(f"No .las or .laz files found in {src_dir}")
+
+        if min_points_per_tile is None:
+            min_points_per_tile = DEFAULT_MIN_POINTS_PER_TILE
+        overlap_m = max(0.0, float(overlap_m or 0.0))
+
+        tiles_dir = self._pm.tiles_dir
+        assert tiles_dir is not None
+
+        if progress_callback:
+            progress_callback(f"Scanning {len(las_files)} existing tile header(s)…", 2.0)
+
+        # Phase 1: scan all tile headers (fast, zero point reading)
+        tile_entries: List[dict] = []
+        used_ids: set[str] = set()
+        for lf in las_files:
+            try:
+                with laspy.open(lf) as reader:
+                    hdr = reader.header
+                    n_pts = int(hdr.point_count)
+                    bbox: BBox = (
+                        float(hdr.mins[0]), float(hdr.mins[1]),
+                        float(hdr.maxs[0]), float(hdr.maxs[1]),
+                    )
+                    sc_name = scanner_override or _detect_scanner_from_filename(lf)
+            except Exception as exc:
+                logger.warning("Skipping unreadable tile %s: %s", lf.name, exc)
+                continue
+
+            if n_pts < min_points_per_tile or n_pts == 0:
+                continue
+
+            base_id = lf.stem
+            tid = base_id
+            suffix = 1
+            while tid in used_ids:
+                tid = f"{base_id}_{suffix}"
+                suffix += 1
+            used_ids.add(tid)
+
+            tile_entries.append({
+                "path": lf,
+                "tile_id": tid,
+                "bbox": bbox,
+                "point_count": n_pts,
+                "scanner": sc_name,
+            })
+
+        if not tile_entries:
+            raise ValueError("No valid tiles found meeting minimum point count.")
+
+        # Estimate nominal tile size from median width/height
+        widths = [max(e["bbox"][2] - e["bbox"][0], e["bbox"][3] - e["bbox"][1]) for e in tile_entries]
+        nominal_size = float(np.median(widths)) if widths else DEFAULT_TILE_SIZE_M
+
+        if self._pm.is_open:
+            self._pm.metadata["tile_size_m"] = nominal_size
+            self._pm.metadata["tile_overlap_m"] = float(overlap_m)
+            if crs_epsg is not None:
+                self._pm.metadata["crs_epsg"] = int(crs_epsg)
+            if vertical_crs_epsg is not None:
+                self._pm.metadata["vertical_crs_epsg"] = int(vertical_crs_epsg)
+            if crs_wkt:
+                self._pm.metadata["crs_wkt"] = str(crs_wkt)
+            try:
+                self._pm.save()
+            except Exception:
+                logger.warning("Could not persist tile import metadata to project.json")
+
+        def _set_crs_vlr(hdr, wkt_str: Optional[str]) -> None:
+            if not wkt_str:
+                return
+            try:
+                hdr.vlrs = [v for v in hdr.vlrs if getattr(v, "record_id", None) != 2112]
+                vlr = laspy.VLR(
+                    user_id="LASF_Projection",
+                    record_id=2112,
+                    description="OGC WKT Coordinate System",
+                    record_data=wkt_str.encode("utf-8") + b"\x00",
+                )
+                hdr.vlrs.append(vlr)
+            except Exception:
+                logger.debug("Could not write CRS VLR 2112", exc_info=True)
+
+        imported_ids: List[str] = []
+        n_tiles = len(tile_entries)
+
+        with self._db.connect() as conn:
+            for i, entry in enumerate(tile_entries):
+                src_path: Path = entry["path"]
+                tid: str = entry["tile_id"]
+                x0, y0, x1, y1 = entry["bbox"]
+                dest_path = tiles_dir / f"{tid}.las"
+
+                if progress_callback:
+                    pct = 5.0 + (i / max(n_tiles, 1)) * 90.0
+                    progress_callback(f"Importing tile {i + 1}/{n_tiles}: {tid}…", pct)
+
+                # Find overlapping neighbors if overlap_m > 0
+                neighbors: List[dict] = []
+                exp_bbox: BBox = (x0 - overlap_m, y0 - overlap_m, x1 + overlap_m, y1 + overlap_m)
+                if overlap_m > 0.0:
+                    for j, other in enumerate(tile_entries):
+                        if j == i:
+                            continue
+                        ox0, oy0, ox1, oy1 = other["bbox"]
+                        if ox1 >= exp_bbox[0] and ox0 <= exp_bbox[2] and oy1 >= exp_bbox[1] and oy0 <= exp_bbox[3]:
+                            neighbors.append(other)
+
+                if overlap_m <= 0.0 and src_path.suffix.lower() == ".las" and not crs_wkt:
+                    shutil.copy2(src_path, dest_path)
+                    final_n = entry["point_count"]
+                    final_bbox = entry["bbox"]
+                    flight_line_val = 0
+                    try:
+                        with laspy.open(dest_path) as r:
+                            chunk = next(r.chunk_iterator(50_000), None)
+                            if chunk is not None and hasattr(chunk, "point_source_id") and len(chunk) > 0:
+                                flight_line_val = int(np.bincount(np.asarray(chunk.point_source_id, dtype=np.int64)).argmax())
+                    except Exception:
+                        pass
+                else:
+                    las = laspy.read(str(src_path))
+                    if neighbors:
+                        extra_x, extra_y, extra_z = [], [], []
+                        extra_cls, extra_int, extra_rn, extra_nr, extra_src = [], [], [], [], []
+                        extra_gt, extra_sar = [], []
+                        for nb in neighbors:
+                            try:
+                                with laspy.open(str(nb["path"])) as nb_r:
+                                    for ch in nb_r.chunk_iterator(500_000):
+                                        cx = np.asarray(ch.x, dtype=np.float64)
+                                        cy = np.asarray(ch.y, dtype=np.float64)
+                                        in_exp = (
+                                            (cx >= exp_bbox[0]) & (cx <= exp_bbox[2])
+                                            & (cy >= exp_bbox[1]) & (cy <= exp_bbox[3])
+                                        )
+                                        if not np.any(in_exp):
+                                            continue
+                                        cnt = int(in_exp.sum())
+                                        extra_x.append(cx[in_exp])
+                                        extra_y.append(cy[in_exp])
+                                        extra_z.append(np.asarray(ch.z, dtype=np.float64)[in_exp])
+                                        extra_cls.append(np.asarray(ch.classification, dtype=np.uint8)[in_exp] if hasattr(ch, "classification") else np.zeros(cnt, dtype=np.uint8))
+                                        extra_int.append(np.asarray(ch.intensity, dtype=np.uint16)[in_exp] if hasattr(ch, "intensity") else np.zeros(cnt, dtype=np.uint16))
+                                        extra_rn.append(np.asarray(ch.return_number, dtype=np.uint8)[in_exp] if hasattr(ch, "return_number") else np.ones(cnt, dtype=np.uint8))
+                                        extra_nr.append(np.asarray(ch.number_of_returns, dtype=np.uint8)[in_exp] if hasattr(ch, "number_of_returns") else np.ones(cnt, dtype=np.uint8))
+                                        extra_src.append(np.asarray(ch.point_source_id, dtype=np.uint16)[in_exp] if hasattr(ch, "point_source_id") else np.zeros(cnt, dtype=np.uint16))
+                                        extra_gt.append(np.asarray(ch.gps_time, dtype=np.float64)[in_exp] if hasattr(ch, "gps_time") else np.zeros(cnt, dtype=np.float64))
+                                        extra_sar.append(np.asarray(ch.scan_angle_rank, dtype=np.int8)[in_exp] if hasattr(ch, "scan_angle_rank") else np.zeros(cnt, dtype=np.int8))
+                            except Exception as exc:
+                                logger.warning("Could not read neighbor %s for overlap: %s", nb["path"].name, exc)
+
+                        if extra_x:
+                            all_x = np.concatenate([np.asarray(las.x, dtype=np.float64)] + extra_x)
+                            all_y = np.concatenate([np.asarray(las.y, dtype=np.float64)] + extra_y)
+                            all_z = np.concatenate([np.asarray(las.z, dtype=np.float64)] + extra_z)
+                            all_cls = np.concatenate([np.asarray(las.classification, dtype=np.uint8)] + extra_cls)
+                            all_int = np.concatenate([np.asarray(las.intensity, dtype=np.uint16)] + extra_int)
+                            all_rn = np.concatenate([np.asarray(las.return_number, dtype=np.uint8)] + extra_rn)
+                            all_nr = np.concatenate([np.asarray(las.number_of_returns, dtype=np.uint8)] + extra_nr)
+                            all_src = np.concatenate([np.asarray(las.point_source_id, dtype=np.uint16)] + extra_src)
+                            all_gt = np.concatenate([np.asarray(las.gps_time, dtype=np.float64) if hasattr(las, "gps_time") else np.zeros(len(las.x), dtype=np.float64)] + extra_gt)
+                            all_sar = np.concatenate([np.asarray(las.scan_angle_rank, dtype=np.int8) if hasattr(las, "scan_angle_rank") else np.zeros(len(las.x), dtype=np.int8)] + extra_sar)
+                            _write_las_file(
+                                dest_path, all_x, all_y, all_z,
+                                classes=all_cls, intensities=all_int,
+                                return_numbers=all_rn, num_returns=all_nr,
+                                point_source_ids=all_src, gps_times=all_gt,
+                                scan_angle_ranks=all_sar,
+                                header_template=_read_las_header_template(src_path),
+                            )
+                            if crs_wkt:
+                                out_las = laspy.read(str(dest_path))
+                                _set_crs_vlr(out_las.header, crs_wkt)
+                                out_las.write(str(dest_path))
+                            final_n = len(all_x)
+                            final_bbox = (float(all_x.min()), float(all_y.min()), float(all_x.max()), float(all_y.max()))
+                            flight_line_val = int(np.bincount(all_src.astype(np.int64)).argmax()) if len(all_src) else 0
+                        else:
+                            _set_crs_vlr(las.header, crs_wkt)
+                            las.write(str(dest_path))
+                            final_n = len(las.x)
+                            final_bbox = entry["bbox"]
+                            srcs = np.asarray(las.point_source_id, dtype=np.int64) if hasattr(las, "point_source_id") else np.array([], dtype=np.int64)
+                            flight_line_val = int(np.bincount(srcs).argmax()) if len(srcs) else 0
+                    else:
+                        _set_crs_vlr(las.header, crs_wkt)
+                        las.write(str(dest_path))
+                        final_n = len(las.x)
+                        final_bbox = entry["bbox"]
+                        srcs = np.asarray(las.point_source_id, dtype=np.int64) if hasattr(las, "point_source_id") else np.array([], dtype=np.int64)
+                        flight_line_val = int(np.bincount(srcs).argmax()) if len(srcs) else 0
+
+                sc = entry["scanner"]
+                self._db.insert_tile(
+                    conn,
+                    tile_id=tid,
+                    filename=f"{tid}.las",
+                    bbox=final_bbox,
+                    point_count=final_n,
+                    flight_line=flight_line_val,
+                    scanner=sc,
+                    all_scanners=[sc] if sc else [],
+                    sensor_type=sensor_type,
+                    crs_epsg=crs_epsg,
+                    crs_wkt=crs_wkt,
+                    status=TileStatus.IMPORTED,
+                )
+                imported_ids.append(tid)
+
+        if progress_callback:
+            progress_callback("Import complete", 100.0)
+
+        logger.info("Imported %d existing tile(s) (overlap=%.1fm)", len(imported_ids), overlap_m)
         return imported_ids
 
     # ── tile data access ───────────────────────────────────────────
@@ -695,6 +1033,11 @@ class TileManager:
             return None
 
         self._point_cache[tile_id] = (xs, ys, zs)
+        # Bound cache to 8 most recent tiles to prevent unbounded RAM growth
+        if len(self._point_cache) > 8:
+            oldest_key = next(iter(self._point_cache))
+            if oldest_key != tile_id:
+                self._point_cache.pop(oldest_key, None)
         return (xs, ys, zs)
 
     def load_tile_points_full(self, tile_id: str) -> Optional[Dict[str, np.ndarray]]:
@@ -955,7 +1298,8 @@ class TileManager:
             return 0
 
         tile_size_m = float(self._pm.metadata.get("tile_size_m", 200.0) or 200.0)
-        overlap_m = float(self._pm.metadata.get("tile_overlap_m", 5.0) or 5.0)
+        _raw_ov = self._pm.metadata.get("tile_overlap_m")
+        overlap_m = float(_raw_ov) if _raw_ov is not None else 0.0
         stride = tile_size_m - overlap_m if tile_size_m > overlap_m else tile_size_m
 
         survey_tiles = [
@@ -1241,6 +1585,8 @@ def _flush_tile_buffers(
     file_idx: int,
     chunk_dtype: Optional[np.dtype] = None,
     extra_dim_names: Optional[List[str]] = None,
+    tile_locks: Optional[Dict[int, Any]] = None,
+    tile_locks_guard: Optional[Any] = None,
 ) -> Dict[int, int]:
     """Serialize accumulated in-memory tile buffers to raw binary chunks on disk.
 
@@ -1263,13 +1609,22 @@ def _flush_tile_buffers(
         if n_pts == 0:
             continue
 
-        # Build structured array and write raw binary
+        # Build structured array and append directly to this tile's single staging .bin
         data = np.empty(n_pts, dtype=dtype)
         for field_name, arr in arrays.items():
             data[field_name] = arr
 
-        chunk_path = chunk_dir / f"tile_{tidx:04d}_{file_idx:04d}.bin"
-        data.tofile(str(chunk_path))
+        chunk_path = chunk_dir / f"tile_{tidx:04d}.bin"
+        if tile_locks is not None and tile_locks_guard is not None:
+            from threading import Lock as _Lock
+            with tile_locks_guard:
+                tlock = tile_locks.setdefault(tidx, _Lock())
+            with tlock:
+                with open(chunk_path, "ab") as fh:
+                    data.tofile(fh)
+        else:
+            with open(chunk_path, "ab") as fh:
+                data.tofile(fh)
         tile_pts[tidx] = n_pts
 
     return tile_pts

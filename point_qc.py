@@ -420,8 +420,9 @@ def generate_strip_difference_raster(
             sub_z = sub_z[valid]
 
             flat_idx = rows * width + cols
-            np.add.at(sum_arr.ravel(), flat_idx, sub_z)
-            np.add.at(cnt_arr.ravel(), flat_idx, 1)
+            n_cells = height * width
+            sum_arr.ravel()[:] += np.bincount(flat_idx, weights=sub_z, minlength=n_cells)
+            cnt_arr.ravel()[:] += np.bincount(flat_idx, minlength=n_cells)
 
     # Compute difference where both strips exist
     overlap_mask = (cnt_z_a > 0) & (cnt_z_b > 0)

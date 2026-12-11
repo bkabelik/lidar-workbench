@@ -52,12 +52,42 @@ from .classification_dialog import ClusterExecutionWidget
 logger = logging.getLogger("lidar_workbench.gui.adaptive_outlier_dialog")
 
 
-def _adaptive_outlier_process_tile(tid: str, las_path_str: str, params_dict: dict) -> dict:
+def _adaptive_outlier_process_tile(
+    tid: str,
+    las_path_str: str,
+    params_dict: dict,
+    remerge_existing_noise: bool = False,
+) -> dict:
     """Run Auto Adaptive Outlier Classification on a single tile (picklable for ProcessPoolExecutor)."""
     import laspy
 
     las_path = Path(las_path_str)
     las = laspy.read(str(las_path))
+
+    # Redo mode: restore previously split noise points back into this tile before re-filtering
+    noise_dir = las_path.parent / "noise"
+    prev_noise_path = noise_dir / f"{las_path.stem}_noise.las"
+    remerged = False
+    if remerge_existing_noise and prev_noise_path.is_file():
+        try:
+            prev_noise = laspy.read(str(prev_noise_path))
+            if len(prev_noise.points) > 0:
+                merged_arr = np.concatenate([las.points.array, prev_noise.points.array])
+                merged_las = laspy.LasData(las.header)
+                merged_las.points = laspy.ScaleAwarePointRecord(
+                    merged_arr,
+                    las.header.point_format,
+                    las.header.scales,
+                    las.header.offsets,
+                )
+                cls_m = np.asarray(merged_las.classification, dtype=np.uint8).copy()
+                cls_m[(cls_m == 7) | (cls_m == 18)] = 1
+                merged_las.classification = cls_m
+                las = merged_las
+                remerged = True
+        except Exception as exc:
+            logger.warning("Could not re-merge previous noise file %s: %s", prev_noise_path, exc)
+
     n_pts = len(las.x)
     if n_pts == 0:
         return {"tile_id": tid, "empty": True}
@@ -109,6 +139,14 @@ def _adaptive_outlier_process_tile(tid: str, las_path_str: str, params_dict: dic
         nx_arr = np.asarray(noise_las.x)
         ny_arr = np.asarray(noise_las.y)
         noise_bbox = (float(nx_arr.min()), float(ny_arr.min()), float(nx_arr.max()), float(ny_arr.max()))
+    elif remerged:
+        # All restored points are clean now: write merged cloud back & remove stale noise file
+        las.write(str(las_path))
+        try:
+            if prev_noise_path.is_file():
+                prev_noise_path.unlink()
+        except OSError:
+            pass
 
     return {
         "tile_id": tid,
@@ -138,6 +176,7 @@ class _AdaptiveOutlierWorker(QThread):
         db: Database,
         tile_ids: List[str],
         params: OutlierParams,
+        remerge_existing_noise: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -145,6 +184,7 @@ class _AdaptiveOutlierWorker(QThread):
         self._db = db
         self._tile_ids = list(tile_ids)
         self._params = params
+        self._remerge_existing_noise = bool(remerge_existing_noise)
         self._cancelled = False
         self._pool = None
 
@@ -237,12 +277,16 @@ class _AdaptiveOutlierWorker(QThread):
                     if tile_info and self._tm._pm.tiles_dir:
                         las_path = self._tm._pm.tiles_dir / tile_info["filename"]
                         if las_path.is_file():
-                            out = _adaptive_outlier_process_tile(tid, str(las_path), params_dict)
+                            out = _adaptive_outlier_process_tile(
+                                tid, str(las_path), params_dict,
+                                remerge_existing_noise=self._remerge_existing_noise,
+                            )
                             self._record_tile_result(tid, tile_info, out)
                             c7, c18 = int(out.get("c7", 0)), int(out.get("c18", 0))
-                            rep = evaluate_point_cloud(data)
-                            res = classify_outliers_adaptive(data, params=self._params, report=rep, cancel_check=lambda: self._cancelled)
-                            apply_outlier_classification_with_undo(self._db, tid, old_cls, res)
+                            if not self._remerge_existing_noise:
+                                rep = evaluate_point_cloud(data)
+                                res = classify_outliers_adaptive(data, params=self._params, report=rep, cancel_check=lambda: self._cancelled)
+                                apply_outlier_classification_with_undo(self._db, tid, old_cls, res)
                             total_c7 += c7
                             total_c18 += c18
                             processed += 1
@@ -269,7 +313,9 @@ class _AdaptiveOutlierWorker(QThread):
             with ProcessPoolExecutor(max_workers=max_w) as pool:
                 self._pool = pool
                 fut_map = {
-                    pool.submit(_adaptive_outlier_process_tile, tid, lp, params_dict): (tid, tinfo)
+                    pool.submit(
+                        _adaptive_outlier_process_tile, tid, lp, params_dict, self._remerge_existing_noise
+                    ): (tid, tinfo)
                     for tid, lp, tinfo in jobs
                 }
                 for fut in as_completed(fut_map):
@@ -363,7 +409,6 @@ class AdaptiveOutlierDialog(QDialog):
             "Radiometry & Bathy:",
             QLabel(
                 f"RIEGL Extra Bytes: {eb_str} | "
-                f"Bathymetry: {'Detected' if r.has_bathymetry else 'No'} | "
                 f"Eval: {r.eval_time_ms:.1f} ms"
             ),
         )
@@ -537,24 +582,28 @@ class AdaptiveOutlierDialog(QDialog):
         f4.addRow("Radiometric Weight:", self._spn_rad_wt)
         p_lay.addWidget(g4)
 
-        # Group 5: Bathymetry
-        g5 = QGroupBox("5. Conditional Bathymetry Sub-Pass")
-        f5 = QFormLayout(g5)
-        self._cmb_bathy = QComboBox()
-        self._cmb_bathy.addItem("Auto (Run if bathymetry detected)", "auto")
-        self._cmb_bathy.addItem("On (Force water-column & spray filter)", "on")
-        self._cmb_bathy.addItem("Off", "off")
-        self._cmb_bathy.setToolTip(
-            "Controls Step 5 water-column & surface-spray filtering.\n"
-            "• Auto: runs only if water/bathymetry classes or weak multi-return water pulses are detected.\n"
-            "• On: forces water-column filtering.\n"
-            "• Off: disables Step 5 (use if sparse bathymetric bottom points are being removed)."
-        )
-        f5.addRow("Bathymetry Mode:", self._cmb_bathy)
-        p_lay.addWidget(g5)
-
         scroll.setWidget(param_host)
         root.addWidget(scroll, stretch=1)
+
+        # Redo option: re-merge existing tiles/noise/*_noise.las before re-filtering
+        has_existing_noise = False
+        if self._tm and self._tm._pm and self._tm._pm.tiles_dir:
+            ndir = self._tm._pm.tiles_dir / "noise"
+            if ndir.is_dir():
+                for tid in self._tile_ids:
+                    if (ndir / f"{tid}_noise.las").is_file():
+                        has_existing_noise = True
+                        break
+        self._chk_remerge = QCheckBox(
+            "Redo Filter — re-merge existing tiles/noise/*_noise.las back into tiles before re-filtering"
+        )
+        self._chk_remerge.setChecked(has_existing_noise)
+        self._chk_remerge.setToolTip(
+            "Restores previously split Class 7 / Class 18 noise points back into each tile "
+            "(resetting them to Unclassified) before running AutoFilter again. "
+            "Use this when re-running AutoFilter after changing parameters."
+        )
+        root.addWidget(self._chk_remerge)
 
         # ── 4. Distributed Cluster Execution ─────────────────────────
         self._cluster_exec = ClusterExecutionWidget(self._tm, parent=self)
@@ -586,7 +635,6 @@ class AdaptiveOutlierDialog(QDialog):
             w.valueChanged.connect(self._mark_custom)
         for c in (self._chk_refl_gate, self._chk_protect_canopy, self._chk_per_strip):
             c.toggled.connect(self._mark_custom)
-        self._cmb_bathy.currentIndexChanged.connect(self._mark_custom)
 
     def _dspin(self, lo: float, hi: float, step: float, suffix: str, tip: str) -> QDoubleSpinBox:
         s = QDoubleSpinBox()
@@ -650,9 +698,6 @@ class AdaptiveOutlierDialog(QDialog):
             self._spn_plane_res.setValue(p.max_plane_residual_m)
             self._spn_norm_ang.setValue(p.max_normal_angle_deg)
             self._spn_rad_wt.setValue(p.radiometric_weight)
-            b_idx = self._cmb_bathy.findData(p.bathy_mode)
-            if b_idx >= 0:
-                self._cmb_bathy.setCurrentIndex(b_idx)
         finally:
             self._updating_ui = False
 
@@ -677,7 +722,6 @@ class AdaptiveOutlierDialog(QDialog):
             max_plane_residual_m=self._spn_plane_res.value(),
             max_normal_angle_deg=self._spn_norm_ang.value(),
             radiometric_weight=self._spn_rad_wt.value(),
-            bathy_mode=str(self._cmb_bathy.currentData() or "auto"),
         )
 
     def _on_run(self) -> None:
@@ -709,7 +753,11 @@ class AdaptiveOutlierDialog(QDialog):
 
         self._run_btn.setEnabled(False)
         self._progress.setValue(0)
-        self._worker = _AdaptiveOutlierWorker(self._tm, self._db, self._tile_ids, params, parent=self)
+        self._worker = _AdaptiveOutlierWorker(
+            self._tm, self._db, self._tile_ids, params,
+            remerge_existing_noise=self._chk_remerge.isChecked(),
+            parent=self,
+        )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_all.connect(self._on_finished)
         self._worker.error.connect(self._on_error)

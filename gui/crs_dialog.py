@@ -69,7 +69,7 @@ class CrsDialog(QDialog):
     """
 
     crs_assigned = Signal(str, int)   # wkt, epsg
-    transform_applied = Signal(str, str)  # source_crs, target_crs
+    transform_applied = Signal(str, str, dict)  # source_crs, target_crs, options
     match_transform_applied = Signal(str, dict)  # method ("helmert"/"affine"), params
 
     def __init__(
@@ -102,6 +102,7 @@ class CrsDialog(QDialog):
         layout.addWidget(self._info_banner)
 
         tabs = QTabWidget()
+        self._tabs = tabs
         tabs.addTab(self._build_info_tab(), "Info")
         tabs.addTab(self._build_transform_tab(), "Transform")
         tabs.addTab(self._build_matchpoints_tab(), "Match Points")
@@ -130,7 +131,21 @@ class CrsDialog(QDialog):
             if idx >= 0:
                 self._epsg_combo.setCurrentIndex(idx)
         self._epsg_combo.currentIndexChanged.connect(self._on_epsg_selected)
-        layout.addRow("Assign CRS:", self._epsg_combo)
+        layout.addRow("Assign Horizontal CRS:", self._epsg_combo)
+
+        self._vcrs_combo = QComboBox()
+        self._vcrs_combo.setEditable(True)
+        for vcode, vdesc in crs_module.VERTICAL_CRS_PRESETS:
+            label = vdesc if vcode == 0 else f"EPSG:{vcode} — {vdesc}"
+            self._vcrs_combo.addItem(label, vcode)
+        _, cur_vepsg = crs_module.extract_crs_components(self._current_wkt)
+        if cur_vepsg:
+            vidx = self._vcrs_combo.findData(cur_vepsg)
+            if vidx < 0:
+                self._vcrs_combo.addItem(f"EPSG:{cur_vepsg}", cur_vepsg)
+                vidx = self._vcrs_combo.count() - 1
+            self._vcrs_combo.setCurrentIndex(vidx)
+        layout.addRow("Height System (Vertical):", self._vcrs_combo)
 
         self._crs_detail = QLabel("")
         self._crs_detail.setWordWrap(True)
@@ -191,30 +206,89 @@ class CrsDialog(QDialog):
         layout = QVBoxLayout(w)
 
         # Source
-        src_group = QGroupBox("Source CRS")
+        src_group = QGroupBox("Source CRS & Height System")
         sf = QFormLayout(src_group)
         self._src_epsg_combo = QComboBox()
         self._src_epsg_combo.setEditable(True)
         self._src_epsg_combo.addItem("(auto from data)", -1)
         for code, desc in _COMMON_EPSG:
             self._src_epsg_combo.addItem(f"EPSG:{code} — {desc}", code)
-        sf.addRow("Source:", self._src_epsg_combo)
+        if self._current_epsg:
+            idx = self._src_epsg_combo.findData(self._current_epsg)
+            if idx >= 0:
+                self._src_epsg_combo.setCurrentIndex(idx)
+        sf.addRow("Horizontal:", self._src_epsg_combo)
+
+        self._src_vcrs_combo = QComboBox()
+        self._src_vcrs_combo.setEditable(True)
+        for vcode, vdesc in crs_module.VERTICAL_CRS_PRESETS:
+            label = vdesc if vcode == 0 else f"EPSG:{vcode} — {vdesc}"
+            self._src_vcrs_combo.addItem(label, vcode)
+        _, cur_vepsg = crs_module.extract_crs_components(self._current_wkt)
+        if cur_vepsg:
+            vidx = self._src_vcrs_combo.findData(cur_vepsg)
+            if vidx >= 0:
+                self._src_vcrs_combo.setCurrentIndex(vidx)
+        sf.addRow("Height System:", self._src_vcrs_combo)
         layout.addWidget(src_group)
 
         # Target
-        tgt_group = QGroupBox("Target CRS")
+        tgt_group = QGroupBox("Target CRS & Height System")
         tf = QFormLayout(tgt_group)
         self._tgt_epsg_combo = QComboBox()
         self._tgt_epsg_combo.setEditable(True)
         for code, desc in _COMMON_EPSG:
             self._tgt_epsg_combo.addItem(f"EPSG:{code} — {desc}", code)
-        self._tgt_epsg_combo.setCurrentIndex(0)
-        tf.addRow("Target:", self._tgt_epsg_combo)
+        if self._current_epsg:
+            idx = self._tgt_epsg_combo.findData(self._current_epsg)
+            if idx >= 0:
+                self._tgt_epsg_combo.setCurrentIndex(idx)
+        tf.addRow("Horizontal:", self._tgt_epsg_combo)
+
+        self._tgt_vcrs_combo = QComboBox()
+        self._tgt_vcrs_combo.setEditable(True)
+        for vcode, vdesc in crs_module.VERTICAL_CRS_PRESETS:
+            label = vdesc if vcode == 0 else f"EPSG:{vcode} — {vdesc}"
+            self._tgt_vcrs_combo.addItem(label, vcode)
+        tf.addRow("Height System:", self._tgt_vcrs_combo)
         layout.addWidget(tgt_group)
+
+        # Optional axis-aligned retiling (only relevant for horizontal reprojection, not pure vertical)
+        retile_group = QGroupBox("Post-Reprojection Grid Retiling (Horizontal CRS Changes Only)")
+        rf = QFormLayout(retile_group)
+        self._retile_chk = QCheckBox("Retile into axis-aligned square grid after horizontal reprojection")
+        self._retile_chk.setChecked(True)
+        self._retile_chk.setToolTip(
+            "Avoids skewed/rotated tile footprints caused by meridian convergence when changing horizontal CRS.\n"
+            "Automatically disabled for pure vertical / geoid height-system conversions."
+        )
+        rf.addRow(self._retile_chk)
+
+        self._retile_size_spin = QDoubleSpinBox()
+        self._retile_size_spin.setRange(10.0, 5000.0)
+        self._retile_size_spin.setValue(200.0)
+        self._retile_size_spin.setSuffix(" m")
+        rf.addRow("New Tile Size:", self._retile_size_spin)
+
+        self._retile_overlap_spin = QDoubleSpinBox()
+        self._retile_overlap_spin.setRange(0.0, 500.0)
+        self._retile_overlap_spin.setValue(10.0)
+        self._retile_overlap_spin.setSuffix(" m")
+        rf.addRow("New Overlap:", self._retile_overlap_spin)
+
+        self._retile_group = retile_group
+        layout.addWidget(retile_group)
+
+        self._src_epsg_combo.currentIndexChanged.connect(self._update_retile_state)
+        self._tgt_epsg_combo.currentIndexChanged.connect(self._update_retile_state)
+        self._retile_chk.toggled.connect(self._update_retile_state)
+        self._update_retile_state()
 
         self._transform_info = QLabel(
             "Transform will be applied to all selected tiles. "
-            "Coordinates (X, Y, Z) are reprojected using pyproj."
+            "Supports Horizontal, Vertical (Height System / Geoid), or full 3D Compound reprojection via PROJ.\n"
+            "Keep Horizontal identical on Source & Target to perform a pure height-system conversion "
+            "(e.g. Ellipsoidal → EVRF2000 Austria, EGM2008 → DHHN2016, GHA → EVRF2000)."
         )
         self._transform_info.setWordWrap(True)
         layout.addWidget(self._transform_info)
@@ -396,18 +470,59 @@ class CrsDialog(QDialog):
 
     # ── Accept ────────────────────────────────────────────────────
 
-    def _on_accept(self):
-        # Info tab: assign CRS
-        epsg = self._epsg_combo.currentData()
-        if epsg and epsg > 0:
-            wkt = crs_module.epsg_to_wkt(epsg) or ""
-            self.crs_assigned.emit(wkt, epsg)
+    @staticmethod
+    def _parse_combo_epsg(combo: QComboBox, allow_zero: bool = False) -> Optional[int]:
+        data = combo.currentData()
+        if data is not None:
+            val = int(data)
+            if val > 0 or (allow_zero and val == 0):
+                return val
+        text = combo.currentText().strip()
+        if text.upper().startswith("EPSG:"):
+            text = text.split(":", 1)[1].split()[0]
+        try:
+            val = int(text)
+            if val > 0 or (allow_zero and val == 0):
+                return val
+        except ValueError:
+            pass
+        return 0 if allow_zero else None
 
-        # Transform tab: signal intent
-        src_epsg = self._src_epsg_combo.currentData()
-        tgt_epsg = self._tgt_epsg_combo.currentData()
-        if src_epsg and src_epsg > 0 and tgt_epsg and tgt_epsg > 0:
-            self.transform_applied.emit(str(src_epsg), str(tgt_epsg))
+    def _update_retile_state(self) -> None:
+        src_h = self._parse_combo_epsg(self._src_epsg_combo) or self._current_epsg
+        tgt_h = self._parse_combo_epsg(self._tgt_epsg_combo)
+        horiz_changed = bool(src_h and tgt_h and src_h != tgt_h)
+        self._retile_chk.setEnabled(horiz_changed)
+        spins_on = horiz_changed and self._retile_chk.isChecked()
+        self._retile_size_spin.setEnabled(spins_on)
+        self._retile_overlap_spin.setEnabled(spins_on)
+
+    def _on_accept(self):
+        active_tab = self._tabs.currentIndex() if hasattr(self, "_tabs") else 0
+
+        if active_tab == 0:
+            # Info tab: assign Horizontal + optional Vertical CRS
+            epsg = self._parse_combo_epsg(self._epsg_combo)
+            vepsg = self._parse_combo_epsg(self._vcrs_combo, allow_zero=True) or None
+            if epsg and epsg > 0:
+                wkt = crs_module.make_compound_wkt(epsg, vepsg) or crs_module.epsg_to_wkt(epsg) or ""
+                self.crs_assigned.emit(wkt, epsg)
+        elif active_tab == 1:
+            # Transform tab: Horizontal and/or Vertical (Height System) transform
+            src_h = self._parse_combo_epsg(self._src_epsg_combo) or self._current_epsg
+            tgt_h = self._parse_combo_epsg(self._tgt_epsg_combo)
+            src_v = self._parse_combo_epsg(self._src_vcrs_combo, allow_zero=True) or 0
+            tgt_v = self._parse_combo_epsg(self._tgt_vcrs_combo, allow_zero=True) or 0
+            if src_h and tgt_h:
+                src_str = f"EPSG:{src_h}+EPSG:{src_v}" if src_v > 0 else f"EPSG:{src_h}"
+                tgt_str = f"EPSG:{tgt_h}+EPSG:{tgt_v}" if tgt_v > 0 else f"EPSG:{tgt_h}"
+                if src_str != tgt_str:
+                    opts = {
+                        "retile": bool(src_h != tgt_h and self._retile_chk.isChecked()),
+                        "tile_size_m": float(self._retile_size_spin.value()),
+                        "overlap_m": float(self._retile_overlap_spin.value()),
+                    }
+                    self.transform_applied.emit(src_str, tgt_str, opts)
 
         self.accept()
 
