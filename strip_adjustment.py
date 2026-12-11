@@ -325,36 +325,63 @@ class StripCorrection:
 
 class SpatialResidualField:
     """
-    Smooth 2D Thin-Plate Spline (TPS) residual displacement field (dx, dy, dz)
-    fitted in local UTM-centered coordinates to remove non-rigid local strip
-    mismatches (e.g. from strong turbulence, GNSS dropouts, or no-trajectory strips).
+    Smooth, non-oscillating 2D Gaussian-RBF residual displacement field (dx, dy, dz)
+    fitted on 25 m spatially binned median tie-residuals.
+
+    Unlike unnormalized Thin-Plate Splines (which can oscillate on nearby noisy
+    patches and extrapolate linearly at strip edges), a scale-normalized Gaussian RBF
+    stays bounded everywhere and smoothly decays to zero outside overlap zones.
     """
 
     def __init__(
         self,
         ctrl_xy: np.ndarray,
         ctrl_dxyz: np.ndarray,
-        smoothing: float = 1.0,
-        max_shift_m: float = 0.5,
+        smoothing: float = 2.0,
+        max_shift_m: float = 0.25,
+        bin_size_m: float = 25.0,
+        corr_length_m: float = 120.0,
     ):
         from scipy.interpolate import RBFInterpolator
 
         self.origin_xy = np.mean(ctrl_xy, axis=0).astype(np.float64)
         self.max_shift_m = float(max_shift_m)
+        self.corr_length_m = float(max(30.0, corr_length_m))
         local_xy = (ctrl_xy - self.origin_xy).astype(np.float64)
-        # Subsample control points if very dense so TPS solve is instantaneous
-        if len(local_xy) > 600:
-            step = max(1, len(local_xy) // 600)
-            local_xy = local_xy[::step][:600]
-            ctrl_dxyz = ctrl_dxyz[::step][:600]
+
+        # Spatially bin control points into bin_size_m cells using robust median
+        # to eliminate coincident-point singularities and per-patch noise
+        gx = np.floor(local_xy[:, 0] / bin_size_m).astype(np.int64)
+        gy = np.floor(local_xy[:, 1] / bin_size_m).astype(np.int64)
+        cell_keys = np.ascontiguousarray(np.column_stack((gx, gy))).view(
+            np.dtype((np.void, 16))
+        ).ravel()
+        _, inv = np.unique(cell_keys, return_inverse=True)
+        n_cells = int(inv.max()) + 1
+        binned_xy = np.empty((n_cells, 2), dtype=np.float64)
+        binned_dxyz = np.empty((n_cells, 3), dtype=np.float64)
+        for c in range(n_cells):
+            m = (inv == c)
+            binned_xy[c] = np.median(local_xy[m], axis=0)
+            binned_dxyz[c] = np.median(ctrl_dxyz[m], axis=0)
+
+        # Subsample if still very large (>500 cells)
+        if len(binned_xy) > 500:
+            step = max(1, len(binned_xy) // 500)
+            binned_xy = binned_xy[::step][:500]
+            binned_dxyz = binned_dxyz[::step][:500]
+
+        scaled_xy = binned_xy / self.corr_length_m
         self._rbf = RBFInterpolator(
-            local_xy,
-            ctrl_dxyz.astype(np.float64),
-            kernel="thin_plate_spline",
-            smoothing=float(max(1e-4, smoothing)),
+            scaled_xy,
+            binned_dxyz,
+            kernel="gaussian",
+            epsilon=1.0,
+            smoothing=float(max(0.05, smoothing)),
+            degree=-1,  # pure zero-mean Gaussian RBF -> decays to 0 outside overlap
         )
-        self.n_control = len(local_xy)
-        self.rms_dz_mm = float(np.sqrt(np.mean(ctrl_dxyz[:, 2] ** 2)) * 1000.0) if len(ctrl_dxyz) else 0.0
+        self.n_control = len(binned_xy)
+        self.rms_dz_mm = float(np.sqrt(np.mean(binned_dxyz[:, 2] ** 2)) * 1000.0) if len(binned_dxyz) else 0.0
 
     def evaluate(self, xs: np.ndarray, ys: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         n = len(xs)
@@ -364,9 +391,10 @@ class SpatialResidualField:
         out = np.empty((n, 3), dtype=np.float64)
         chunk = 100_000
         ox, oy = float(self.origin_xy[0]), float(self.origin_xy[1])
+        inv_l = 1.0 / self.corr_length_m
         for s in range(0, n, chunk):
             e = min(s + chunk, n)
-            q = np.column_stack((xs[s:e] - ox, ys[s:e] - oy))
+            q = np.column_stack(((xs[s:e] - ox) * inv_l, (ys[s:e] - oy) * inv_l))
             out[s:e] = self._rbf(q)
         if self.max_shift_m > 0:
             np.clip(out, -self.max_shift_m, self.max_shift_m, out=out)
