@@ -551,9 +551,10 @@ class View3D(QWidget):
     def set_class_visibility(self, visibility: np.ndarray) -> None:
         """Set which ASPRS classes are visible (bool array indexed by class code).
         Triggers an immediate scene rebuild."""
-        if self._class_visibility is not None and np.array_equal(self._class_visibility, visibility):
+        vis_copy = np.array(visibility, dtype=bool, copy=True)
+        if self._class_visibility is not None and np.array_equal(self._class_visibility, vis_copy):
             return
-        self._class_visibility = visibility
+        self._class_visibility = vis_copy
         if self._point_data is not None:
             self._rebuild_scene()
 

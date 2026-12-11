@@ -328,9 +328,9 @@ class MultiViewWidget(QWidget):
         self._current_tile_id = tile_id
         self._point_data = point_data
 
-        # Pre-assign 3D class visibility before loading so scene builds only once
+        # Pre-assign a COPY of 3D class visibility so in-place toggles are never aliased
         if "3d" in self._class_visibility:
-            self._view_3d._class_visibility = self._class_visibility["3d"]
+            self._view_3d._class_visibility = self._class_visibility["3d"].copy()
 
         # 3D overview
         self._view_3d.load_point_cloud(
