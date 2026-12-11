@@ -98,6 +98,44 @@ def _get_target_bboxes(
     return bboxes
 
 
+def _load_tile_qc_fields(
+    tile_manager: Any,
+    tid: str,
+    need_z: bool = False,
+    need_psid: bool = False,
+    need_ret: bool = False,
+    need_cls: bool = False,
+) -> Optional[Dict[str, np.ndarray]]:
+    """Fast minimal-column LAS loader for PointQC (avoids unpacking 18 unused attributes)."""
+    import laspy
+
+    las_path = tile_manager.tile_las_path(tid) if hasattr(tile_manager, "tile_las_path") else None
+    if las_path and os.path.isfile(las_path):
+        try:
+            las = laspy.read(str(las_path))
+            if len(las.x) == 0:
+                return None
+            out: Dict[str, np.ndarray] = {
+                "x": np.asarray(las.x, dtype=np.float64),
+                "y": np.asarray(las.y, dtype=np.float64),
+            }
+            if need_z:
+                out["z"] = np.asarray(las.z, dtype=np.float64)
+            if need_psid and hasattr(las, "point_source_id"):
+                out["point_source_id"] = np.asarray(las.point_source_id)
+            if need_ret:
+                if hasattr(las, "return_number"):
+                    out["return_number"] = np.asarray(las.return_number)
+                if hasattr(las, "number_of_returns"):
+                    out["number_of_returns"] = np.asarray(las.number_of_returns)
+            if need_cls and hasattr(las, "classification"):
+                out["classification"] = np.asarray(las.classification)
+            return out
+        except Exception:
+            pass
+    return tile_manager.load_tile_points_full(tid)
+
+
 def generate_density_raster(
     tile_manager: Any,
     database: Any,
@@ -165,53 +203,54 @@ def generate_density_raster(
     # 32-bit float count grid
     count_grid = np.zeros((height, width), dtype=np.float32)
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     total_tiles = len(target_tids)
-    for idx, tid in enumerate(target_tids):
-        if progress_callback:
-            progress_callback(idx, total_tiles, f"Processing tile {tid} ({idx+1}/{total_tiles})…")
+    need_ret = return_filter in ("first", "last", "last_only", "last_and_only")
+    need_cls = (return_filter == "ground")
 
-        data = tile_manager.load_tile_points_full(tid)
+    def _tile_density(tid: str):
+        data = _load_tile_qc_fields(tile_manager, tid, need_ret=need_ret, need_cls=need_cls)
         if data is None or "x" not in data or len(data["x"]) == 0:
-            continue
-
+            return None
         x = data["x"]
         y = data["y"]
-
-        # Apply return / classification filter if requested
         if return_filter == "first" and "return_number" in data:
             mask = data["return_number"] == 1
-            x = x[mask]
-            y = y[mask]
+            x, y = x[mask], y[mask]
         elif return_filter in ("last", "last_only", "last_and_only") and "return_number" in data:
             rn = data["return_number"]
             nr = data.get("number_of_returns")
-            if nr is not None:
-                # Last return of multi-return pulse (rn == nr) OR only return of single-return pulse (nr <= 1)
-                mask = (rn == nr) | (nr <= 1)
-            else:
-                mask = (rn >= 1)
-            x = x[mask]
-            y = y[mask]
+            mask = ((rn == nr) | (nr <= 1)) if nr is not None else (rn >= 1)
+            x, y = x[mask], y[mask]
         elif return_filter == "ground" and "classification" in data:
-            mask = np.isin(data["classification"], [2, 9, 8])  # Ground, Water, Reserved
-            x = x[mask]
-            y = y[mask]
-
+            mask = np.isin(data["classification"], [2, 9, 8])
+            x, y = x[mask], y[mask]
         if len(x) == 0:
-            continue
+            return None
 
-        # Fast 2D histogram
         col_indices = np.floor((x - global_min_x) / cell_size).astype(np.int64)
-        # Note: image row 0 is top (max_y) down to row height-1 (min_y)
         row_indices = np.floor((global_max_y - y) / cell_size).astype(np.int64)
-
         valid = (col_indices >= 0) & (col_indices < width) & (row_indices >= 0) & (row_indices < height)
-        col_indices = col_indices[valid]
-        row_indices = row_indices[valid]
+        if not np.any(valid):
+            return None
+        flat_indices = row_indices[valid] * width + col_indices[valid]
+        u_idx, cnts = np.unique(flat_indices, return_counts=True)
+        return u_idx, cnts.astype(np.float32)
 
-        flat_indices = row_indices * width + col_indices
-        counts = np.bincount(flat_indices, minlength=width * height)
-        count_grid += counts.reshape((height, width)).astype(np.float32)
+    n_workers = min(6, max(1, os.cpu_count() or 4), max(1, total_tiles))
+    count_flat = count_grid.ravel()
+    done_cnt = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = {pool.submit(_tile_density, tid): tid for tid in target_tids}
+        for fut in as_completed(futs):
+            done_cnt += 1
+            if progress_callback:
+                progress_callback(done_cnt, total_tiles, f"Density ({n_workers}× parallel): {done_cnt}/{total_tiles} tiles…")
+            res = fut.result()
+            if res is not None:
+                u_idx, cnts = res
+                count_flat[u_idx] += cnts
 
     # Convert counts to density (pts / m²)
     area_per_cell = cell_size * cell_size
@@ -373,56 +412,64 @@ def generate_strip_difference_raster(
     sum_z_b = np.zeros((height, width), dtype=np.float64)
     cnt_z_b = np.zeros((height, width), dtype=np.int32)
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     total_tiles = len(target_tids)
-    for idx, tid in enumerate(target_tids):
-        if progress_callback:
-            progress_callback(idx, total_tiles, f"Scanning tile {tid} for strip overlap…")
 
-        data = tile_manager.load_tile_points_full(tid)
+    def _tile_pair_diff(tid: str):
+        data = _load_tile_qc_fields(tile_manager, tid, need_z=True, need_psid=True)
         if data is None or "x" not in data or "point_source_id" not in data:
-            continue
-
+            return None
         psid = data["point_source_id"]
-        x = data["x"]
-        y = data["y"]
-        z = data["z"]
-
+        x, y, z = data["x"], data["y"], data["z"]
         unique_strips = np.unique(psid)
         if len(unique_strips) < 2 and (strip_a is None or strip_b is None):
-            # No strip overlap in this tile and no explicit pair
-            continue
-
-        # Target strips
+            return None
         s_a = strip_a if strip_a is not None else int(unique_strips[0])
         s_b = strip_b if strip_b is not None else int(unique_strips[1] if len(unique_strips) > 1 else unique_strips[0])
-
         if s_a not in unique_strips or s_b not in unique_strips:
-            continue
+            return None
 
-        mask_a = psid == s_a
-        mask_b = psid == s_b
-
-        for mask, sum_arr, cnt_arr in [(mask_a, sum_z_a, cnt_z_a), (mask_b, sum_z_b, cnt_z_b)]:
+        out = []
+        for s_id in (s_a, s_b):
+            mask = (psid == s_id)
             if not np.any(mask):
+                out.append(None)
                 continue
-            sub_x = x[mask]
-            sub_y = y[mask]
-            sub_z = z[mask]
-
-            cols = np.floor((sub_x - global_min_x) / cell_size).astype(np.int64)
-            rows = np.floor((global_max_y - sub_y) / cell_size).astype(np.int64)
-
+            cols = np.floor((x[mask] - global_min_x) / cell_size).astype(np.int64)
+            rows = np.floor((global_max_y - y[mask]) / cell_size).astype(np.int64)
             valid = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
             if not np.any(valid):
+                out.append(None)
                 continue
-            cols = cols[valid]
-            rows = rows[valid]
-            sub_z = sub_z[valid]
+            flat_idx = rows[valid] * width + cols[valid]
+            sub_z = z[mask][valid]
+            u_idx, inv = np.unique(flat_idx, return_inverse=True)
+            s_z = np.bincount(inv, weights=sub_z)
+            c_z = np.bincount(inv).astype(np.int32)
+            out.append((u_idx, s_z, c_z))
+        return tuple(out)
 
-            flat_idx = rows * width + cols
-            n_cells = height * width
-            sum_arr.ravel()[:] += np.bincount(flat_idx, weights=sub_z, minlength=n_cells)
-            cnt_arr.ravel()[:] += np.bincount(flat_idx, minlength=n_cells)
+    n_workers = min(6, max(1, os.cpu_count() or 4), max(1, total_tiles))
+    sum_a_f, cnt_a_f = sum_z_a.ravel(), cnt_z_a.ravel()
+    sum_b_f, cnt_b_f = sum_z_b.ravel(), cnt_z_b.ravel()
+    done_cnt = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = {pool.submit(_tile_pair_diff, tid): tid for tid in target_tids}
+        for fut in as_completed(futs):
+            done_cnt += 1
+            if progress_callback:
+                progress_callback(done_cnt, total_tiles, f"Strip diff ({n_workers}× parallel): {done_cnt}/{total_tiles} tiles…")
+            res = fut.result()
+            if res is None:
+                continue
+            pa, pb = res
+            if pa is not None:
+                sum_a_f[pa[0]] += pa[1]
+                cnt_a_f[pa[0]] += pa[2]
+            if pb is not None:
+                sum_b_f[pb[0]] += pb[1]
+                cnt_b_f[pb[0]] += pb[2]
 
     # Compute difference where both strips exist
     overlap_mask = (cnt_z_a > 0) & (cnt_z_b > 0)
@@ -527,52 +574,54 @@ def generate_max_strip_difference_raster(
     global_min_z = np.full(total_pixels, np.inf, dtype=np.float32)
     strip_count = np.zeros(total_pixels, dtype=np.uint16)
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     total_tiles = len(target_tids)
-    for idx, tid in enumerate(target_tids):
-        if progress_callback:
-            progress_callback(idx, total_tiles, f"Scanning tile {tid} ({idx + 1}/{total_tiles})…")
 
-        data = tile_manager.load_tile_points_full(tid)
+    def _tile_max_diff(tid: str):
+        data = _load_tile_qc_fields(tile_manager, tid, need_z=True, need_psid=True)
         if data is None or "x" not in data or "point_source_id" not in data:
-            continue
-
+            return None
         psid = data["point_source_id"]
-        x = data["x"]
-        y = data["y"]
-        z = data["z"]
-
+        x, y, z = data["x"], data["y"], data["z"]
         unique_strips = np.unique(psid)
         if len(unique_strips) < 2:
-            # A single strip in this tile cannot produce overlap
-            continue
+            return None
 
+        per_strip = []
         for s in unique_strips:
-            mask = psid == s
+            mask = (psid == s)
             if not np.any(mask):
                 continue
-            sub_x = x[mask]
-            sub_y = y[mask]
-            sub_z = z[mask]
-
-            cols = np.floor((sub_x - global_min_x) / cell_size).astype(np.int64)
-            rows = np.floor((global_max_y - sub_y) / cell_size).astype(np.int64)
-
+            cols = np.floor((x[mask] - global_min_x) / cell_size).astype(np.int64)
+            rows = np.floor((global_max_y - y[mask]) / cell_size).astype(np.int64)
             valid = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
             if not np.any(valid):
                 continue
             flat_idx = rows[valid] * width + cols[valid]
-            sub_z = sub_z[valid]
-
+            sub_z = z[mask][valid]
             u_idx, inv = np.unique(flat_idx, return_inverse=True)
-            sum_z = np.zeros(len(u_idx), dtype=np.float64)
-            cnt_z = np.zeros(len(u_idx), dtype=np.int32)
-            np.add.at(sum_z, inv, sub_z)
-            np.add.at(cnt_z, inv, 1)
+            sum_z = np.bincount(inv, weights=sub_z)
+            cnt_z = np.bincount(inv)
             mean_z = (sum_z / cnt_z).astype(np.float32)
+            per_strip.append((u_idx, mean_z))
+        return per_strip
 
-            global_max_z[u_idx] = np.maximum(global_max_z[u_idx], mean_z)
-            global_min_z[u_idx] = np.minimum(global_min_z[u_idx], mean_z)
-            strip_count[u_idx] += 1
+    n_workers = min(6, max(1, os.cpu_count() or 4), max(1, total_tiles))
+    done_cnt = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = {pool.submit(_tile_max_diff, tid): tid for tid in target_tids}
+        for fut in as_completed(futs):
+            done_cnt += 1
+            if progress_callback:
+                progress_callback(done_cnt, total_tiles, f"Max strip diff ({n_workers}× parallel): {done_cnt}/{total_tiles} tiles…")
+            res = fut.result()
+            if not res:
+                continue
+            for u_idx, mean_z in res:
+                global_max_z[u_idx] = np.maximum(global_max_z[u_idx], mean_z)
+                global_min_z[u_idx] = np.minimum(global_min_z[u_idx], mean_z)
+                strip_count[u_idx] += 1
 
     overlap_mask = strip_count >= 2
     nodata_val = -9999.0
