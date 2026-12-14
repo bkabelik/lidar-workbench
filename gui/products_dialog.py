@@ -283,7 +283,6 @@ class ProductsDialog(QDialog):
         self._crs_epsg = crs_epsg
         self._overlap_m = float(overlap_m)
         self._tile_size_m = float(tile_size_m) if tile_size_m is not None else None
-        self._merge_geojson = bool(tasks.pop("_merge_geojson", True))
         self._worker: Optional[_ProductsWorker] = None
         self._cnt_major_color: str = "#D97706"
         self._cnt_minor_color: str = "#94A3B8"
