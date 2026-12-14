@@ -1004,16 +1004,26 @@ class PointQCWindow(QMainWindow):
                             and ("forestry" in l.name.lower() or "trees" in l.file_path.stem.lower())
                         )
                         if use_tree_models:
+                            _type_map = {"conifer": 0, "deciduous": 1, "broadleaf": 1, "shrub": 2}
                             tree_tuples = []
                             for feat in l.features:
                                 p = feat.properties or {}
                                 if "height_m" in p and "top_x" in p and "top_y" in p:
+                                    hm = float(p["height_m"])
+                                    cd = float(p.get("crown_diameter_m", max(1.5, hm * 0.25)))
+                                    tt_str = str(p.get("tree_type", "")).lower().strip()
+                                    if tt_str in _type_map:
+                                        tcode = _type_map[tt_str]
+                                    else:
+                                        # Infer species group from height & crown slenderness for older exports
+                                        tcode = 2 if hm < 4.5 else (1 if (cd / max(hm, 0.5)) >= 0.44 else 0)
                                     tree_tuples.append((
                                         float(p["top_x"]),
                                         float(p["top_y"]),
                                         float(p.get("ground_z", 0.0)),
-                                        float(p["height_m"]),
-                                        float(p.get("crown_diameter_m", max(1.5, float(p["height_m"]) * 0.25))),
+                                        hm,
+                                        cd,
+                                        tcode,
                                     ))
                             if tree_tuples and v3.add_overlay_trees(key, tree_tuples):
                                 self._3d_synced_keys.add(key)

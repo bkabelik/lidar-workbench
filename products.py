@@ -4218,6 +4218,7 @@ def extract_trees_chm_tiled(
             c_idxs = crown_buckets.get(oi, [])
             if len(c_idxs) >= 4:
                 c_pts = can_xy[c_idxs]
+                c_h = can_h[c_idxs]
                 mp = MultiPoint(c_pts)
                 try:
                     poly = shapely.concave_hull(mp, ratio=0.4, allow_holes=False)
@@ -4227,14 +4228,32 @@ def extract_trees_chm_tiled(
                     poly = mp.buffer(res_actual * 0.75)
                 poly = poly.simplify(res_actual * 0.6, preserve_topology=True)
                 crown_area = float(poly.area)
+                crown_fullness = float(np.mean(c_h) / max(h_m, 0.1))
+                upper_frac = float(np.mean(c_h >= 0.72 * h_m))
             else:
                 r_est = max(0.8, min(max_crown_radius_m, h_m * 0.14))
                 poly = shapely.Point(cx, cy).buffer(r_est, quad_segs=6)
                 crown_area = float(poly.area)
+                crown_fullness = 0.55
+                upper_frac = 0.25
 
             if poly.geom_type == "MultiPolygon":
                 poly = max(poly.geoms, key=lambda g: g.area)
             crown_diam = 2.0 * math.sqrt(crown_area / math.pi)
+            aspect_ratio = crown_diam / max(h_m, 0.5)
+
+            # Classify tree species group from CHM crown profile + slenderness
+            # Conifers: conical profile (low fullness & small upper-crown area, slender)
+            # Deciduous/broadleaf: domed/rounded crown (high fullness, broad upper canopy, wider aspect)
+            if h_m < 4.5:
+                tree_type = "shrub"
+            else:
+                f_score = max(0.0, min(1.0, (crown_fullness - 0.56) / 0.16))
+                u_score = max(0.0, min(1.0, (upper_frac - 0.24) / 0.18))
+                a_score = max(0.0, min(1.0, (aspect_ratio - 0.36) / 0.20))
+                broadleaf_prob = 0.45 * f_score + 0.35 * u_score + 0.20 * a_score
+                tree_type = "deciduous" if broadleaf_prob >= 0.50 else "conifer"
+
             ring = np.asarray(poly.exterior.coords, dtype=np.float64)
             crown_z = gz + h_m * 0.70
             coords_3d = np.column_stack((ring[:, 0], ring[:, 1], np.full(len(ring), crown_z)))
@@ -4248,19 +4267,22 @@ def extract_trees_chm_tiled(
                 },
                 "properties": {
                     "tile_id": tid, "tree_id": tree_id, "feature_type": "tree_crown",
+                    "tree_type": tree_type,
                     "top_x": round(cx, 3), "top_y": round(cy, 3),
                     "ground_z": round(gz, 2), "top_z": round(tz, 2),
                     "height_m": round(h_m, 2), "crown_diameter_m": round(crown_diam, 2),
                     "crown_area_m2": round(crown_area, 2),
+                    "crown_fullness": round(crown_fullness, 3),
                 },
             })
             dxf_lines.append(("TREE_CROWNS", coords_3d))
             dxf_lines.append(("TREE_TRUNKS", np.array([[cx, cy, gz], [cx, cy, tz]], dtype=np.float64)))
             rows.append({
-                "tile_id": tid, "tree_id": tree_id, "x": round(cx, 3), "y": round(cy, 3),
+                "tile_id": tid, "tree_id": tree_id, "tree_type": tree_type,
+                "x": round(cx, 3), "y": round(cy, 3),
                 "ground_z": round(gz, 2), "top_z": round(tz, 2),
                 "height_m": round(h_m, 2), "crown_diameter_m": round(crown_diam, 2),
-                "crown_area_m2": round(crown_area, 2),
+                "crown_area_m2": round(crown_area, 2), "crown_fullness": round(crown_fullness, 3),
             })
 
         if not features:
@@ -4271,7 +4293,7 @@ def extract_trees_chm_tiled(
         qml_p = _write_forestry_qml(for_dir / f"{tid}_trees.qml")
         csv_p = for_dir / f"{tid}_trees_inventory.csv"
         with open(csv_p, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=["tile_id", "tree_id", "x", "y", "ground_z", "top_z", "height_m", "crown_diameter_m", "crown_area_m2"])
+            w = csv.DictWriter(f, fieldnames=["tile_id", "tree_id", "tree_type", "x", "y", "ground_z", "top_z", "height_m", "crown_diameter_m", "crown_area_m2", "crown_fullness"])
             w.writeheader()
             w.writerows(rows)
         return tid, tree_id, [str(gj_p), str(dxf_p), str(qml_p), str(csv_p)]

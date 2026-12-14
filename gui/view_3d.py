@@ -743,11 +743,216 @@ class View3D(QWidget):
         self._render()
         return True
 
+    @staticmethod
+    def _get_tree_templates() -> dict:
+        """
+        Build & cache 3 high-detail normalized procedural tree templates
+        (radius=1.0, height=1.0, base at z=0.0):
+          0 = conifer   (flared trunk + 6 scalloped drooping alpine spruce whorls)
+          1 = deciduous (flared trunk + 3 diverging limbs + 6-lobe organic leafy crown)
+          2 = shrub     (short stem + 4 low organic foliage mounds)
+        Each template returns (verts[V,3], tris[T,3], colors[V,3], is_foliage[V]).
+        """
+        cached = getattr(View3D, "_tree_templates_cache", None)
+        if cached is not None:
+            return cached
+
+        def _append_part(v_list, t_list, c_list, f_list, v, t, c, is_fol: bool):
+            off = sum(len(a) for a in v_list)
+            v_list.append(v)
+            t_list.append(t + off)
+            c_list.append(c)
+            f_list.append(np.full(len(v), is_fol, dtype=bool))
+
+        def _make_tube(p0, p1, r0, r1, n_seg, col0, col1):
+            p0 = np.asarray(p0, dtype=np.float64)
+            p1 = np.asarray(p1, dtype=np.float64)
+            axis = p1 - p0
+            L = float(np.linalg.norm(axis))
+            if L < 1e-6:
+                axis = np.array([0.0, 0.0, 1.0])
+            else:
+                axis /= L
+            ref = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+            u = np.cross(axis, ref); u /= np.linalg.norm(u)
+            w = np.cross(axis, u)
+            ang = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+            ring = np.cos(ang)[:, None] * u[None, :] + np.sin(ang)[:, None] * w[None, :]
+            v = np.vstack((p0[None, :] + r0 * ring, p1[None, :] + r1 * ring))
+            tris = []
+            for i in range(n_seg):
+                j = (i + 1) % n_seg
+                tris.append([i, j, n_seg + j])
+                tris.append([i, n_seg + j, n_seg + i])
+            c = np.vstack((
+                np.tile(np.asarray(col0, dtype=np.float64), (n_seg, 1)),
+                np.tile(np.asarray(col1, dtype=np.float64), (n_seg, 1)),
+            ))
+            return v, np.asarray(tris, dtype=np.int32), c
+
+        def _make_organic_lobe(center, radii, base_col, seed: float, n_lon: int = 8, n_lat: int = 3):
+            """Organically perturbed UV-sphere cluster (leafy crown bough, not a sterile ball)."""
+            cx, cy, cz = center
+            rx, ry, rz = radii
+            verts = [[0.0, 0.0, -1.0]]  # bottom pole
+            for il in range(1, n_lat + 1):
+                phi = -0.5 * math.pi + math.pi * (il / (n_lat + 1))
+                cp, sp = math.cos(phi), math.sin(phi)
+                for io in range(n_lon):
+                    th = 2.0 * math.pi * (io / n_lon) + 0.35 * (il % 2)
+                    verts.append([cp * math.cos(th), cp * math.sin(th), sp])
+            verts.append([0.0, 0.0, 1.0])  # top pole
+            v = np.asarray(verts, dtype=np.float64)
+
+            # Deterministic leafy surface ripple
+            ripple = (
+                1.0
+                + 0.11 * np.sin(v[:, 0] * 4.3 + seed * 1.7) * np.cos(v[:, 1] * 3.9 - seed)
+                + 0.08 * np.cos(v[:, 2] * 5.1 + v[:, 0] * 2.7 + seed * 2.3)
+            )
+            v_scaled = np.column_stack((
+                cx + v[:, 0] * rx * ripple,
+                cy + v[:, 1] * ry * ripple,
+                cz + v[:, 2] * rz * ripple,
+            ))
+
+            tris = []
+            # Bottom cap
+            for io in range(n_lon):
+                j = (io + 1) % n_lon
+                tris.append([0, 1 + j, 1 + io])
+            # Middle quads
+            for il in range(n_lat - 1):
+                r_a = 1 + il * n_lon
+                r_b = 1 + (il + 1) * n_lon
+                for io in range(n_lon):
+                    j = (io + 1) % n_lon
+                    tris.append([r_a + io, r_a + j, r_b + j])
+                    tris.append([r_a + io, r_b + j, r_b + io])
+            # Top cap
+            top_idx = len(v) - 1
+            r_top = 1 + (n_lat - 1) * n_lon
+            for io in range(n_lon):
+                j = (io + 1) % n_lon
+                tris.append([r_top + io, r_top + j, top_idx])
+
+            # Vertical ambient-occlusion shading: darker underside, sunlit top
+            shade = np.clip(0.74 + 0.38 * (0.5 * (v[:, 2] + 1.0)), 0.65, 1.15)
+            bc = np.asarray(base_col, dtype=np.float64)
+            c = np.clip(bc[None, :] * shade[:, None], 0.0, 1.0)
+            return v_scaled, np.asarray(tris, dtype=np.int32), c
+
+        # ------------------------------------------------------------------
+        # 0. HIGH-DETAIL CONIFER (Alpine Spruce / Fir: flared trunk + 6 scalloped whorls)
+        # ------------------------------------------------------------------
+        cv, ct, cc, cf = [], [], [], []
+        bark_dark = [0.30, 0.19, 0.10]
+        bark_mid = [0.39, 0.25, 0.14]
+        v, t, c = _make_tube([0, 0, 0.0], [0, 0, 0.08], 0.16, 0.10, 8, bark_dark, bark_mid)
+        _append_part(cv, ct, cc, cf, v, t, c, False)
+        v, t, c = _make_tube([0, 0, 0.08], [0, 0, 0.75], 0.10, 0.025, 8, bark_mid, bark_dark)
+        _append_part(cv, ct, cc, cf, v, t, c, False)
+
+        # 6 staggered scalloped branch whorls (z_base, z_apex, radius, twist_rad, shade)
+        whorls = [
+            (0.17, 0.44, 0.96, 0.00, 0.80),
+            (0.30, 0.58, 0.86, 0.28, 0.88),
+            (0.44, 0.72, 0.72, 0.55, 0.95),
+            (0.58, 0.83, 0.56, 0.82, 1.02),
+            (0.71, 0.93, 0.39, 1.10, 1.08),
+            (0.83, 1.00, 0.21, 1.38, 1.14),
+        ]
+        k_w = 12  # 12-sided scalloped ring (alternating branch tips & notches)
+        base_pine = np.array([0.13, 0.42, 0.18], dtype=np.float64)
+        for zb, za, rw, twist, sh in whorls:
+            ang = np.linspace(0.0, 2.0 * math.pi, k_w, endpoint=False) + twist
+            # Alternating outer bough tips and inward scalloped notches + slight droop at tips
+            scallop = np.where((np.arange(k_w) % 2) == 0, 1.08, 0.76)
+            droop = np.where((np.arange(k_w) % 2) == 0, -0.028 * rw, 0.008 * rw)
+            rad_ring = rw * scallop
+            # Ring 0: scalloped outer skirt, Ring 1: inner underside collar, Apex: top tip
+            v_outer = np.column_stack((rad_ring * np.cos(ang), rad_ring * np.sin(ang), np.full(k_w, zb) + droop))
+            v_inner = np.column_stack((0.18 * rw * np.cos(ang), 0.18 * rw * np.sin(ang), np.full(k_w, zb + 0.025)))
+            v_apex = np.array([[0.0, 0.0, za]], dtype=np.float64)
+            vw = np.vstack((v_outer, v_inner, v_apex))
+            apex_i = 2 * k_w
+            tw = []
+            for i in range(k_w):
+                j = (i + 1) % k_w
+                # Upper bough cone faces
+                tw.append([i, j, apex_i])
+                # Closed underside skirt faces (darker shadow under branches)
+                tw.append([i, k_w + j, j])
+                tw.append([i, k_w + i, k_w + j])
+            cw = np.vstack((
+                np.tile(np.clip(base_pine * sh * 0.96, 0.0, 1.0), (k_w, 1)),
+                np.tile(np.clip(base_pine * sh * 0.62, 0.0, 1.0), (k_w, 1)),
+                np.clip(base_pine * sh * 1.12, 0.0, 1.0)[None, :],
+            ))
+            _append_part(cv, ct, cc, cf, vw, np.asarray(tw, dtype=np.int32), cw, True)
+
+        tmpl_conifer = (np.vstack(cv), np.vstack(ct), np.vstack(cc), np.concatenate(cf))
+
+        # ------------------------------------------------------------------
+        # 1. HIGH-DETAIL DECIDUOUS / BROADLEAF (Beech / Oak: trunk + limbs + 6 organic lobes)
+        # ------------------------------------------------------------------
+        dv, dt, dc, df = [], [], [], []
+        hb_dark = [0.36, 0.27, 0.18]
+        hb_mid = [0.46, 0.35, 0.24]
+        v, t, c = _make_tube([0, 0, 0.0], [0, 0, 0.08], 0.19, 0.12, 8, hb_dark, hb_mid)
+        _append_part(dv, dt, dc, df, v, t, c, False)
+        v, t, c = _make_tube([0, 0, 0.08], [0, 0, 0.44], 0.12, 0.085, 8, hb_mid, hb_dark)
+        _append_part(dv, dt, dc, df, v, t, c, False)
+        # 3 diverging main boughs reaching into the crown
+        for bi, (bx, by, bz) in enumerate([(0.34, 0.14, 0.62), (-0.28, 0.24, 0.60), (-0.06, -0.34, 0.58)]):
+            v, t, c = _make_tube([0, 0, 0.36], [bx, by, bz], 0.065, 0.03, 6, hb_mid, hb_dark)
+            _append_part(dv, dt, dc, df, v, t, c, False)
+
+        # 6 overlapping organically perturbed foliage clusters
+        broadleaf_col = [0.24, 0.56, 0.19]
+        lobes = [
+            ((0.00, 0.00, 0.74), (0.64, 0.64, 0.24), [0.22, 0.54, 0.18], 1.1),
+            ((0.42, 0.16, 0.63), (0.50, 0.46, 0.20), [0.24, 0.57, 0.19], 2.3),
+            ((-0.38, 0.28, 0.65), (0.48, 0.50, 0.21), [0.21, 0.53, 0.17], 3.7),
+            ((-0.14, -0.42, 0.60), (0.50, 0.46, 0.19), [0.23, 0.55, 0.18], 4.9),
+            ((0.26, -0.30, 0.72), (0.44, 0.44, 0.18), [0.26, 0.59, 0.20], 6.1),
+            ((0.05, 0.04, 0.89), (0.42, 0.40, 0.13), [0.29, 0.63, 0.22], 7.4),
+        ]
+        for ctr, rads, lcol, sd in lobes:
+            v, t, c = _make_organic_lobe(ctr, rads, lcol, seed=sd, n_lon=8, n_lat=3)
+            _append_part(dv, dt, dc, df, v, t, c, True)
+
+        tmpl_deciduous = (np.vstack(dv), np.vstack(dt), np.vstack(dc), np.concatenate(df))
+
+        # ------------------------------------------------------------------
+        # 2. SHRUB / YOUNG TREE (Short stem + 4 low hugging foliage mounds)
+        # ------------------------------------------------------------------
+        sv, st, sc, sf = [], [], [], []
+        v, t, c = _make_tube([0, 0, 0.0], [0, 0, 0.30], 0.12, 0.06, 6, hb_dark, hb_mid)
+        _append_part(sv, st, sc, sf, v, t, c, False)
+        shrub_lobes = [
+            ((0.00, 0.00, 0.58), (0.68, 0.68, 0.40), [0.28, 0.58, 0.22], 1.5),
+            ((0.40, 0.18, 0.46), (0.52, 0.48, 0.34), [0.26, 0.55, 0.20], 2.9),
+            ((-0.36, 0.24, 0.48), (0.50, 0.52, 0.34), [0.30, 0.60, 0.23], 4.2),
+            ((-0.08, -0.38, 0.44), (0.52, 0.48, 0.32), [0.27, 0.56, 0.21], 5.6),
+        ]
+        for ctr, rads, lcol, sd in shrub_lobes:
+            v, t, c = _make_organic_lobe(ctr, rads, lcol, seed=sd, n_lon=8, n_lat=2)
+            _append_part(sv, st, sc, sf, v, t, c, True)
+
+        tmpl_shrub = (np.vstack(sv), np.vstack(st), np.vstack(sc), np.concatenate(sf))
+
+        cached = {0: tmpl_conifer, 1: tmpl_deciduous, 2: tmpl_shrub}
+        View3D._tree_templates_cache = cached
+        return cached
+
     def add_overlay_trees(self, name: str, trees: list) -> bool:
         """
-        Render procedural scaled 3D tree models (brown trunk + 2-tier alpine conifer crown)
-        from a list of ``(x, y, ground_z, height_m, crown_diameter_m)`` tuples in ONE
-        merged Open3D TriangleMesh draw call (vectorized NumPy, <50 ms for 10k trees).
+        Render high-detail procedural scaled 3D tree models (Conifer, Deciduous/Broadleaf,
+        and Shrub) from a list of ``(x, y, ground_z, height_m, crown_diameter_m[, type_code])``
+        tuples in ONE merged Open3D TriangleMesh draw call.
+        ``type_code``: 0 = conifer, 1 = deciduous/broadleaf, 2 = shrub.
+        If omitted, inferred automatically from height & crown-diameter/height ratio.
         """
         if self._scene is None or not HAS_OPEN3D or not trees:
             return False
@@ -762,16 +967,20 @@ class View3D(QWidget):
             if arr.ndim != 2 or arr.shape[1] < 5 or len(arr) == 0:
                 return False
 
-            # Cap extreme counts for smooth GPU interactivity (>25k trees -> keep tallest 25k)
-            if len(arr) > 25_000:
-                top_idx = np.argpartition(arr[:, 3], -25_000)[-25_000:]
+            # Cap extreme counts for smooth GPU interactivity (>15k detailed trees -> tallest 15k)
+            if len(arr) > 15_000:
+                top_idx = np.argpartition(arr[:, 3], -15_000)[-15_000:]
                 arr = arr[top_idx]
 
-            n = len(arr)
             tx, ty, gz = arr[:, 0], arr[:, 1], arr[:, 2]
             h = np.clip(arr[:, 3], 1.5, 80.0)
-            r = np.clip(arr[:, 4] * 0.5, 0.5, 15.0)
-            r_tr = np.clip(r * 0.14, 0.10, 0.55)
+            r = np.clip(arr[:, 4] * 0.5, 0.5, 16.0)
+
+            if arr.shape[1] >= 6:
+                types = np.clip(np.rint(arr[:, 5]).astype(np.int32), 0, 2)
+            else:
+                aspect = (2.0 * r) / np.maximum(h, 0.5)
+                types = np.where(h < 4.5, 2, np.where(aspect >= 0.44, 1, 0)).astype(np.int32)
 
             auto_fit = False
             if self._world_offset is None:
@@ -782,69 +991,70 @@ class View3D(QWidget):
             ly = ty - oy
             lz = gz - oz
 
-            # 6-sided unit ring
-            k = 6
-            ang = np.linspace(0.0, 2.0 * math.pi, k, endpoint=False)
-            ca, sa = np.cos(ang), np.sin(ang)  # (k,)
+            templates = self._get_tree_templates()
+            all_verts = []
+            all_tris = []
+            all_cols = []
+            v_cursor = 0
 
-            # Per-tree vertices (26 verts/tree):
-            #  0..5:   trunk bottom ring (z = lz, rad = r_tr)
-            #  6..11:  trunk top ring    (z = lz + 0.35*h, rad = 0.65*r_tr)
-            #  12..17: lower crown base  (z = lz + 0.25*h, rad = r)
-            #  18:     lower crown apex  (z = lz + 0.78*h)
-            #  19..24: upper crown base  (z = lz + 0.55*h, rad = 0.68*r)
-            #  25:     tree top apex     (z = lz + h)
-            v_per = 26
-            verts = np.zeros((n, v_per, 3), dtype=np.float64)
-            # Trunk bottom & top
-            verts[:, 0:6, 0] = lx[:, None] + r_tr[:, None] * ca[None, :]
-            verts[:, 0:6, 1] = ly[:, None] + r_tr[:, None] * sa[None, :]
-            verts[:, 0:6, 2] = lz[:, None]
-            verts[:, 6:12, 0] = lx[:, None] + (0.65 * r_tr)[:, None] * ca[None, :]
-            verts[:, 6:12, 1] = ly[:, None] + (0.65 * r_tr)[:, None] * sa[None, :]
-            verts[:, 6:12, 2] = (lz + 0.35 * h)[:, None]
-            # Lower crown
-            verts[:, 12:18, 0] = lx[:, None] + r[:, None] * ca[None, :]
-            verts[:, 12:18, 1] = ly[:, None] + r[:, None] * sa[None, :]
-            verts[:, 12:18, 2] = (lz + 0.25 * h)[:, None]
-            verts[:, 18, 0] = lx; verts[:, 18, 1] = ly; verts[:, 18, 2] = lz + 0.78 * h
-            # Upper crown
-            verts[:, 19:25, 0] = lx[:, None] + (0.68 * r)[:, None] * ca[None, :]
-            verts[:, 19:25, 1] = ly[:, None] + (0.68 * r)[:, None] * sa[None, :]
-            verts[:, 19:25, 2] = (lz + 0.55 * h)[:, None]
-            verts[:, 25, 0] = lx; verts[:, 25, 1] = ly; verts[:, 25, 2] = lz + h
+            for tcode in (0, 1, 2):
+                mask = (types == tcode)
+                cnt = int(np.count_nonzero(mask))
+                if cnt == 0:
+                    continue
+                tv, tt, tc, tfol = templates[tcode]
+                v_per = len(tv)
 
-            # Per-tree triangle indices (24 tris/tree: 12 trunk + 6 lower crown + 6 upper crown)
-            base_tris = []
-            for i in range(k):
-                j = (i + 1) % k
-                base_tris.append([i, j, 6 + j])
-                base_tris.append([i, 6 + j, 6 + i])
-                base_tris.append([12 + i, 12 + j, 18])
-                base_tris.append([19 + i, 19 + j, 25])
-            base_tris_arr = np.asarray(base_tris, dtype=np.int32)  # (24, 3)
-            offsets = (np.arange(n, dtype=np.int32) * v_per)[:, None, None]
-            tris = (base_tris_arr[None, :, :] + offsets).reshape(-1, 3)
+                sx = lx[mask]; sy = ly[mask]; sz = lz[mask]
+                sh = h[mask]; sr = r[mask]
 
-            # Per-vertex colors: bark brown for trunk, height-shaded spruce green for crowns
-            colors = np.zeros((n, v_per, 3), dtype=np.float64)
-            colors[:, 0:12, :] = np.array([0.42, 0.26, 0.12])
-            h_norm = np.clip((h - 4.0) / 26.0, 0.0, 1.0)  # 0=young bright green, 1=tall deep spruce green
-            cr_r = 0.28 - 0.20 * h_norm
-            cr_g = 0.68 - 0.24 * h_norm
-            cr_b = 0.24 - 0.10 * h_norm
-            colors[:, 12:19, 0] = cr_r[:, None] * 0.90
-            colors[:, 12:19, 1] = cr_g[:, None] * 0.90
-            colors[:, 12:19, 2] = cr_b[:, None] * 0.90
-            colors[:, 19:26, 0] = cr_r[:, None] * 1.05
-            colors[:, 19:26, 1] = np.clip(cr_g[:, None] * 1.08, 0.0, 1.0)
-            colors[:, 19:26, 2] = cr_b[:, None] * 1.05
+                # Deterministic per-tree yaw rotation & subtle natural color variation
+                seed_val = np.sin(tx[mask] * 12.9898 + ty[mask] * 78.233) * 43758.5453
+                frac = seed_val - np.floor(seed_val)
+                yaw = frac * (2.0 * math.pi)
+                cy = np.cos(yaw); sy_a = np.sin(yaw)
 
-            verts_flat = verts.reshape(-1, 3)
+                # Scale unit template by (sr, sr, sh) then rotate around Z by yaw and translate
+                vx0 = tv[:, 0][None, :] * sr[:, None]
+                vy0 = tv[:, 1][None, :] * sr[:, None]
+                vz0 = tv[:, 2][None, :] * sh[:, None]
+
+                vx = sx[:, None] + vx0 * cy[:, None] - vy0 * sy_a[:, None]
+                vy = sy[:, None] + vx0 * sy_a[:, None] + vy0 * cy[:, None]
+                vz = sz[:, None] + vz0
+
+                verts_g = np.stack((vx, vy, vz), axis=-1).reshape(-1, 3)
+
+                # Triangle indices offset per instance
+                offs = (v_cursor + np.arange(cnt, dtype=np.int32) * v_per)[:, None, None]
+                tris_g = (tt[None, :, :] + offs).reshape(-1, 3)
+
+                # Per-tree natural foliage variation (subtle height + organic warmth/brightness shift)
+                cols_g = np.broadcast_to(tc[None, :, :], (cnt, v_per, 3)).copy()
+                seed2 = np.sin(tx[mask] * 39.346 + ty[mask] * 11.135) * 24634.6345
+                frac2 = seed2 - np.floor(seed2)
+                bright = 0.88 + 0.24 * frac  # 0.88..1.12
+                warm = (frac2 - 0.5) * 0.08  # subtle olive/sunlit shift
+                h_shade = 1.06 - 0.14 * np.clip((sh - 4.0) / 28.0, 0.0, 1.0)
+                fol_idx = np.flatnonzero(tfol)
+                if len(fol_idx) > 0:
+                    cols_g[:, fol_idx, 0] = np.clip(cols_g[:, fol_idx, 0] * (bright * h_shade)[:, None] + warm[:, None], 0.0, 1.0)
+                    cols_g[:, fol_idx, 1] = np.clip(cols_g[:, fol_idx, 1] * (bright * h_shade)[:, None] + (warm * 0.5)[:, None], 0.0, 1.0)
+                    cols_g[:, fol_idx, 2] = np.clip(cols_g[:, fol_idx, 2] * (bright * h_shade)[:, None] - (warm * 0.4)[:, None], 0.0, 1.0)
+
+                all_verts.append(verts_g)
+                all_tris.append(tris_g)
+                all_cols.append(cols_g.reshape(-1, 3))
+                v_cursor += cnt * v_per
+
+            if not all_verts:
+                return False
+
+            verts_flat = np.vstack(all_verts)
             mesh = o3d.geometry.TriangleMesh()
             mesh.vertices = o3d.utility.Vector3dVector(verts_flat)
-            mesh.triangles = o3d.utility.Vector3iVector(tris)
-            mesh.vertex_colors = o3d.utility.Vector3dVector(colors.reshape(-1, 3))
+            mesh.triangles = o3d.utility.Vector3iVector(np.vstack(all_tris))
+            mesh.vertex_colors = o3d.utility.Vector3dVector(np.vstack(all_cols))
             mesh.compute_vertex_normals()
 
             mat = o3d_render.MaterialRecord()
