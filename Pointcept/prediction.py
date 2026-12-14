@@ -39,6 +39,7 @@ def parse_args():
     parser.add_argument("--target_pts", type=int, default=1000000, help="Target number of points for random/fps sampling")
     parser.add_argument("--intensity_scale", type=float, default=61430.0, help="Physical max intensity of your scanner to normalize to 0-1.")
     parser.add_argument("--tta", type=int, choices=[1, 2, 4], default=1, help="Test-time Z-rotation augmentation passes (1, 2, or 4)")
+    parser.add_argument("--min_confidence", type=float, default=0.0, help="Minimum softmax probability (0.0-0.99); points below this threshold are assigned to ASPRS Class 1 (Unclassified)")
     parser.add_argument("--options", nargs="+", action="append", help="override some settings in the used config")
     return parser.parse_args()
 
@@ -397,6 +398,12 @@ def predict_las(las_file_path, model, transform, cfg, args, out_path_override=No
             visited[block_idx] = True
 
     pred_classes = np.argmax(global_pred_logits, axis=1)
+    # Per-point max softmax confidence across weighted overlapping blocks
+    prob_sum = global_pred_logits.sum(axis=1)
+    max_conf = np.zeros(len(global_pred_logits), dtype=np.float32)
+    has_prob = prob_sum > 1e-8
+    if np.any(has_prob):
+        max_conf[has_prob] = global_pred_logits[has_prob].max(axis=1) / prob_sum[has_prob]
 
     if args.show_predicted == "yes":
         print("Displaying raw predictions (Close window to continue)...")
@@ -417,11 +424,13 @@ def predict_las(las_file_path, model, transform, cfg, args, out_path_override=No
         )
 
     # Mapping back to full cloud
+    max_conf_full = None
     if subsampled:
         if voxel_inverse is not None:
             print("Mapping predictions back to full density (exact voxel inverse)...")
             pred_classes_full = pred_classes[voxel_inverse]
             visited_full = visited[voxel_inverse]
+            max_conf_full = max_conf[voxel_inverse]
         else:
             print("Mapping predictions back to full density (k-NN)...")
             pred_classes_full = _upsample_predictions_knn(
@@ -431,6 +440,7 @@ def predict_las(las_file_path, model, transform, cfg, args, out_path_override=No
     else:
         pred_classes_full = pred_classes
         visited_full = visited
+        max_conf_full = max_conf
 
     # Post-classification (only compute HAG on full cloud when post_process is enabled)
     if args.post_process == "yes":
@@ -447,6 +457,14 @@ def predict_las(las_file_path, model, transform, cfg, args, out_path_override=No
     asprs_preds = id2asprs[pred_classes_full]
     if visited_full is not None and not visited_full.all():
         asprs_preds = np.where(visited_full, asprs_preds, np.uint8(1))
+
+    min_conf = float(getattr(args, "min_confidence", 0.0) or 0.0)
+    if min_conf > 0.0 and max_conf_full is not None:
+        low_conf = max_conf_full < min_conf
+        n_low = int(np.count_nonzero(low_conf))
+        if n_low > 0:
+            asprs_preds = np.where(low_conf, np.uint8(1), asprs_preds)
+            print(f"Confidence filter (< {min_conf * 100:.0f}%): {n_low:,} pts -> Class 1 (Unclassified)")
 
     if valid_indices_full is None:
         final_classes = asprs_preds
@@ -546,6 +564,8 @@ def main():
                     args.smoothing = str(job["smoothing"])
                 if "tta" in job:
                     args.tta = int(job["tta"])
+                if "min_confidence" in job:
+                    args.min_confidence = float(job["min_confidence"])
                 las_path = job["las_path"]
                 out_path = job.get("out_path") or las_path
                 predict_las(las_path, model, test_transform, cfg, args, out_path_override=out_path)

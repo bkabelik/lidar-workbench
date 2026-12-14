@@ -78,6 +78,7 @@ class PointceptWorker(QThread):
         python_exe: Optional[str] = None,
         voxel_size: float = 0.15,
         smoothing: str = "yes",
+        min_confidence: float = 0.0,
         parent: Optional[QThread] = None,
     ) -> None:
         """
@@ -102,6 +103,7 @@ class PointceptWorker(QThread):
         self._python_exe = python_exe or sys.executable
         self._voxel_size = voxel_size
         self._smoothing = smoothing
+        self._min_confidence = max(0.0, min(0.99, float(min_confidence)))
         self._cancelled = False
         self._workers = 1  # set by caller via configure or direct set
 
@@ -176,6 +178,7 @@ class PointceptWorker(QThread):
                 "--smoothing", self._smoothing,
                 "--voxel_size", str(self._voxel_size),
                 "--intensity_scale", str(intensity_scale),
+                "--min_confidence", str(self._min_confidence),
             ]
             proc = subprocess.Popen(
                 cmd,
@@ -409,6 +412,7 @@ class PointceptWorker(QThread):
                 "--smoothing", self._smoothing,
                 "--voxel_size", str(self._voxel_size),
                 "--intensity_scale", str(intensity_scale),
+                "--min_confidence", str(self._min_confidence),
             ]
 
             logger.debug("Pointcept command: %s", " ".join(str(x) for x in cmd))

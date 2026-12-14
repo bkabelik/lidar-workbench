@@ -385,6 +385,18 @@ class ClassificationDialog(QDialog):
         )
         infer_form.addRow("Voxel Size:", self._voxel_spin)
 
+        self._conf_spin = QDoubleSpinBox()
+        self._conf_spin.setRange(0.0, 99.0)
+        self._conf_spin.setSingleStep(5.0)
+        self._conf_spin.setDecimals(0)
+        self._conf_spin.setValue(50.0)
+        self._conf_spin.setSuffix(" %")
+        self._conf_spin.setToolTip(
+            "Points whose highest class probability is below this threshold are set to "
+            "ASPRS Class 1 (Unclassified). Set to 0% to disable."
+        )
+        infer_form.addRow("Min Confidence:", self._conf_spin)
+
         self._smoothing_check = QCheckBox("Enable k-NN smoothing (recommended)")
         self._smoothing_check.setChecked(True)
         self._smoothing_check.setToolTip(
@@ -496,12 +508,15 @@ class ClassificationDialog(QDialog):
             self._voxel_spin.setValue(s["voxel_size"])
         if "smoothing" in s:
             self._smoothing_check.setChecked(s["smoothing"])
+        if "min_confidence" in s:
+            self._conf_spin.setValue(float(s["min_confidence"]) * 100.0)
 
         self._pointcept_edit.textChanged.connect(self._persist_settings)
         self._model_edit.textChanged.connect(self._persist_settings)
         self._config_edit.textChanged.connect(self._persist_settings)
         self._python_edit.textChanged.connect(self._persist_settings)
         self._voxel_spin.valueChanged.connect(self._persist_settings)
+        self._conf_spin.valueChanged.connect(self._persist_settings)
         self._smoothing_check.toggled.connect(self._persist_settings)
 
     def _persist_settings(self) -> None:
@@ -511,6 +526,7 @@ class ClassificationDialog(QDialog):
             "config_path": self._config_edit.text().strip(),
             "python_exe": self._python_edit.text().strip(),
             "voxel_size": self._voxel_spin.value(),
+            "min_confidence": self._conf_spin.value() / 100.0,
             "smoothing": self._smoothing_check.isChecked(),
         })
 
@@ -722,6 +738,7 @@ class ClassificationDialog(QDialog):
             python_exe=python_exe,
             voxel_size=self._voxel_spin.value(),
             smoothing=smoothing,
+            min_confidence=self._conf_spin.value() / 100.0,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.tile_done.connect(self._on_tile_done)
