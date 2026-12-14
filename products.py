@@ -3869,31 +3869,57 @@ def extract_road_markings_tiled(
         if np.count_nonzero(valid) < 50:
             return tid, 0, []
 
-        i_sum = np.bincount(flat, weights=inten, minlength=nx * ny)
+        # Use MAX intensity per fine cell (a retroreflective paint hit mixed with an asphalt hit still pops!)
+        i_grid_raw = np.full(nx * ny, -np.inf, dtype=np.float64)
+        np.maximum.at(i_grid_raw, flat, inten)
+        i_grid = np.where(valid, i_grid_raw.reshape((ny, nx)), 0.0)
+
         z_sum = np.bincount(flat, weights=zs, minlength=nx * ny)
+        z_sq_sum = np.bincount(flat, weights=zs * zs, minlength=nx * ny)
         del xs, ys, zs, inten, ix, iy, flat
 
-        i_grid = np.zeros((ny, nx), dtype=np.float64)
         z_grid = np.zeros((ny, nx), dtype=np.float64)
+        z_var = np.zeros((ny, nx), dtype=np.float64)
         vf = valid.ravel()
-        i_grid.ravel()[vf] = i_sum[vf] / cnts[vf]
-        z_grid.ravel()[vf] = z_sum[vf] / cnts[vf]
+        z_mean = z_sum[vf] / cnts[vf]
+        z_grid.ravel()[vf] = z_mean
+        z_var.ravel()[vf] = np.maximum(0.0, z_sq_sum[vf] / cnts[vf] - z_mean * z_mean)
 
-        # NaN-safe local background mean & std (sigma ~ 1.5 m cancels range/angle falloff)
-        bg_sigma_px = max(3.0, 1.5 / res_loc)
-        w = valid.astype(np.float64)
-        w_sm = np.maximum(gaussian_filter(w, sigma=bg_sigma_px), 1e-6)
-        local_bg = gaussian_filter(i_grid * w, sigma=bg_sigma_px) / w_sm
-        local_sq = gaussian_filter((i_grid ** 2) * w, sigma=bg_sigma_px) / w_sm
+        # 1. Fill tiny inter-return gaps (<= 0.30 m) so 20-50 pts/m² airborne highway stripes & arrows
+        #    become continuous instead of isolated 1-px dots erased by morphological opening!
+        dist_m, nn_idx = distance_transform_edt(~valid, return_indices=True)
+        near_pts = (dist_m * res_loc) <= max(0.30, res_loc * 2.5)
+        fill_m = (~valid) & near_pts
+        if np.any(fill_m):
+            i_grid[fill_m] = i_grid[nn_idx[0][fill_m], nn_idx[1][fill_m]]
+            z_grid[fill_m] = z_grid[nn_idx[0][fill_m], nn_idx[1][fill_m]]
+            z_var[fill_m] = z_var[nn_idx[0][fill_m], nn_idx[1][fill_m]]
+
+        # 2. Smooth flat-road surface mask: rejects rough/steep alpine terrain (rock, scree, banks)
+        w = near_pts.astype(np.float64)
+        w_z = np.maximum(gaussian_filter(w, sigma=max(2.0, 0.6 / res_loc)), 1e-6)
+        z_sm = gaussian_filter(z_grid * w, sigma=max(2.0, 0.6 / res_loc)) / w_z
+        zy, zx = np.gradient(z_sm, res_loc)
+        slope_deg = np.rad2deg(np.arctan(np.hypot(zx, zy)))
+        rough_m = np.sqrt(np.maximum(z_var, (z_grid - z_sm) ** 2))
+        road_like = near_pts & (slope_deg <= 12.0) & (rough_m <= 0.08)
+        if np.count_nonzero(road_like) < 50:
+            return tid, 0, []
+
+        # 3. NaN-safe local asphalt background mean & std over wider 2.5 m window
+        bg_sigma_px = max(5.0, 2.5 / res_loc)
+        w_r = road_like.astype(np.float64)
+        w_sm = np.maximum(gaussian_filter(w_r, sigma=bg_sigma_px), 1e-6)
+        local_bg = gaussian_filter(i_grid * w_r, sigma=bg_sigma_px) / w_sm
+        local_sq = gaussian_filter((i_grid ** 2) * w_r, sigma=bg_sigma_px) / w_sm
         local_std = np.sqrt(np.maximum(local_sq - local_bg ** 2, 1.0))
 
-        bright = valid & (i_grid > local_bg + threshold_sigma * local_std) & (i_grid > local_bg * min_boost_ratio)
+        bright = road_like & (i_grid > local_bg + threshold_sigma * local_std) & (i_grid > local_bg * min_boost_ratio)
         if not np.any(bright):
             return tid, 0, []
 
-        # Morphological cleanup: close 1-px gaps inside paint stripes, remove isolated 1-px noise
+        # Close 1-px gaps inside stripes/arrows without deleting narrow 15 cm lines
         bright = binary_closing(bright, iterations=1)
-        bright = binary_opening(bright, iterations=1)
 
         labeled, n_comp = nd_label(bright)
         if n_comp == 0:

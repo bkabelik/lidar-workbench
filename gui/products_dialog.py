@@ -577,10 +577,10 @@ class ProductsDialog(QDialog):
         self._rm_res = QDoubleSpinBox(); self._rm_res.setRange(0.05, 0.50); self._rm_res.setValue(0.10); self._rm_res.setSingleStep(0.05); self._rm_res.setSuffix(" m")
         form.addRow("Intensity Grid Resolution:", self._rm_res)
 
-        self._rm_sigma = QDoubleSpinBox(); self._rm_sigma.setRange(1.0, 6.0); self._rm_sigma.setValue(2.2); self._rm_sigma.setSingleStep(0.2); self._rm_sigma.setSuffix(" σ")
+        self._rm_sigma = QDoubleSpinBox(); self._rm_sigma.setRange(1.0, 6.0); self._rm_sigma.setValue(1.8); self._rm_sigma.setSingleStep(0.2); self._rm_sigma.setSuffix(" σ")
         form.addRow("Local Contrast Threshold:", self._rm_sigma)
 
-        self._rm_boost = QDoubleSpinBox(); self._rm_boost.setRange(1.05, 3.0); self._rm_boost.setValue(1.35); self._rm_boost.setSingleStep(0.05); self._rm_boost.setSuffix(" ×")
+        self._rm_boost = QDoubleSpinBox(); self._rm_boost.setRange(1.05, 3.0); self._rm_boost.setValue(1.25); self._rm_boost.setSingleStep(0.05); self._rm_boost.setSuffix(" ×")
         form.addRow("Min Reflectance Boost:", self._rm_boost)
 
         self._rm_area = QDoubleSpinBox(); self._rm_area.setRange(0.03, 5.0); self._rm_area.setValue(0.12); self._rm_area.setSingleStep(0.05); self._rm_area.setSuffix(" m²")
