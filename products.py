@@ -3958,12 +3958,23 @@ def extract_road_markings_tiled(
             e2 = float(np.hypot(mc[2, 0] - mc[1, 0], mc[2, 1] - mc[1, 1]))
             length_m = max(e1, e2)
             width_m = min(e1, e2)
-            if length_m >= 6.0 and width_m <= 0.6:
+            if length_m >= 6.0 and width_m <= 0.7:
                 mtype = "solid_line"
-            elif length_m >= 1.2 and width_m <= 0.5:
+            elif length_m >= 1.0 and width_m <= 0.65:
                 mtype = "dashed_line"
             else:
                 mtype = "crosswalk_or_symbol"
+
+            # CAD regularization: replace wavy pixel edges with straight lines!
+            # - Rectangular stripes / dashed lines / crosswalk bars (high rectangularity) -> crisp MRR rectangle
+            # - Curved solid lines & arrows -> clean Douglas-Peucker simplification
+            rect_ratio = float(poly.area) / max(float(mrr.area), 1e-6)
+            if width_m <= 0.70 and rect_ratio >= 0.55:
+                poly = mrr
+            else:
+                simp_p = poly.simplify(max(0.18, res_loc * 1.8), preserve_topology=True)
+                if not simp_p.is_empty and simp_p.is_valid and simp_p.geom_type == "Polygon":
+                    poly = simp_p
 
             ring = np.asarray(poly.exterior.coords, dtype=np.float64)
             # Sample elevation from local Z grid
