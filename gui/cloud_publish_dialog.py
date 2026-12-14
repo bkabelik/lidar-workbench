@@ -452,6 +452,53 @@ class CloudPublishDialog(QDialog):
 
         return None
 
+    def _resolve_exported_tile_path(self, tile: dict) -> Optional[Path]:
+        """Prefer already-exported non-overlapping LAS/LAZ tile from exports/ if present."""
+        tid = tile.get("id", "")
+        proj_dir = getattr(self._pm, "project_dir", None)
+        if not tid or not proj_dir:
+            return None
+        exp_root = proj_dir / "exports"
+        if not exp_root.is_dir():
+            return None
+        for sub in (exp_root / "las", exp_root / "laz", exp_root / "tiles", exp_root):
+            if not sub.is_dir():
+                continue
+            for ext in (".laz", ".las"):
+                cand = sub / f"{tid}{ext}"
+                if cand.is_file():
+                    return cand.resolve()
+        return None
+
+    def _compute_tile_core_bboxes(self, tiles: List[dict]) -> dict[str, tuple[float, float, float, float]]:
+        """Compute non-overlapping core bboxes for project tiles when overlap_m > 0."""
+        proj_meta = getattr(self._pm, "metadata", {}) or {}
+        overlap_m = float(proj_meta.get("overlap_m", 0.0) or 0.0)
+        tile_size_m = float(proj_meta.get("tile_size_m", 0.0) or 0.0) or None
+        if overlap_m <= 0.0 or not tiles:
+            return {}
+        try:
+            from ..export_manager import compute_core_bbox
+        except Exception:
+            return {}
+        raw_boxes = {}
+        for t in tiles:
+            tid = t.get("id")
+            if tid and all(k in t and t[k] is not None for k in ("min_x", "min_y", "max_x", "max_y")):
+                raw_boxes[tid] = (float(t["min_x"]), float(t["min_y"]), float(t["max_x"]), float(t["max_y"]))
+        if not raw_boxes:
+            return {}
+        gb = (
+            min(b[0] for b in raw_boxes.values()),
+            min(b[1] for b in raw_boxes.values()),
+            max(b[2] for b in raw_boxes.values()),
+            max(b[3] for b in raw_boxes.values()),
+        )
+        return {
+            tid: compute_core_bbox(rb, gb, overlap_m, tile_size_m=tile_size_m)
+            for tid, rb in raw_boxes.items()
+        }
+
     def _get_target_tiles(self) -> List[dict]:
         all_tiles = self._pm.db.get_all_tiles() if self._pm.db else []
         tiles = [t for t in all_tiles if "_noise" not in t.get("id", "") and t.get("status") != "NOISE"]
@@ -826,14 +873,25 @@ class CloudPublishDialog(QDialog):
             if self._chk_las.isChecked() and tiles:
                 is_ent = (self._lic.plan in ("enterprise", "pro")) or getattr(self._lic, "is_admin", False)
                 max_allowed_bytes = (50 * 1024 * 1024 * 1024) if is_ent else (500 * 1024 * 1024)
-                las_paths = []
+                core_bboxes = self._compute_tile_core_bboxes(tiles)
+                seen_las = set()
                 for t in tiles:
+                    tid = t.get("id", "")
+                    # 1. Prefer pre-exported non-overlapping tile from exports/
+                    exp_p = self._resolve_exported_tile_path(t)
+                    if exp_p and str(exp_p) not in seen_las:
+                        seen_las.add(str(exp_p))
+                        if exp_p.stat().st_size <= max_allowed_bytes:
+                            upload_tasks.append((f"LAS {exp_p.name}", "pointcloud", exp_p.name, exp_p, "application/octet-stream", 600, False))
+                        continue
+                    # 2. Otherwise fall back to internal tile and strip overlap on-the-fly if overlap_m > 0
                     p = self._resolve_tile_path(t)
-                    if p and p.is_file() and p not in las_paths:
-                        las_paths.append(p)
-                for las_path in las_paths:
-                    if las_path.stat().st_size <= max_allowed_bytes:
-                        upload_tasks.append((f"LAS {las_path.name}", "pointcloud", las_path.name, las_path, "application/octet-stream", 600, False))
+                    if p and p.is_file() and str(p) not in seen_las:
+                        seen_las.add(str(p))
+                        if p.stat().st_size <= max_allowed_bytes:
+                            cb = core_bboxes.get(tid)
+                            payload = ("__clip_las__", p, cb) if cb is not None else p
+                            upload_tasks.append((f"LAS {p.name}", "pointcloud", p.name, payload, "application/octet-stream", 600, False))
 
             # Persistent resume checkpoint on disk so crashes / internet drops never lose uploaded files
             import threading
@@ -852,6 +910,12 @@ class CloudPublishDialog(QDialog):
                 key = f"{atype}::{fname}"
                 if isinstance(src, (bytes, bytearray)):
                     sig = f"bytes:{len(src)}"
+                elif isinstance(src, tuple) and len(src) == 3 and src[0] == "__clip_las__":
+                    try:
+                        st = Path(src[1]).stat()
+                        sig = f"clipped:{st.st_size}:{int(st.st_mtime)}"
+                    except Exception:
+                        sig = "clipped:0:0"
                 else:
                     try:
                         st = Path(src).stat()
@@ -884,44 +948,85 @@ class CloudPublishDialog(QDialog):
                 if ckpt_done.get(ck_key) == ck_sig:
                     return ("skipped", label, 0)
 
-                last_exc: Exception | None = None
-                for attempt in range(len(RETRY_DELAYS) + 1):
+                # If tile needs on-the-fly overlap clipping, write clean non-overlapping temp file once
+                tmp_clip_path: Optional[Path] = None
+                upload_src = src
+                if isinstance(src, tuple) and len(src) == 3 and src[0] == "__clip_las__":
+                    import math
+                    import tempfile
+                    orig_p, cb = Path(src[1]), src[2]
                     try:
-                        if isinstance(src, (bytes, bytearray)):
-                            nbytes = len(src)
-                            r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, src, mime)}, timeout=tout)
+                        with open(orig_p, "rb", buffering=8 * 1024 * 1024) as fin:
+                            with laspy.open(fin) as reader:
+                                las = reader.read()
+                        sx, sy = float(las.header.scales[0]), float(las.header.scales[1])
+                        ox, oy = float(las.header.offsets[0]), float(las.header.offsets[1])
+                        ix0 = int(math.floor((cb[0] - ox) / sx))
+                        ix1 = int(math.ceil((cb[2] - ox) / sx))
+                        iy0 = int(math.floor((cb[1] - oy) / sy))
+                        iy1 = int(math.ceil((cb[3] - oy) / sy))
+                        X, Y = las.X, las.Y
+                        mask = (X >= ix0) & (X <= ix1) & (Y >= iy0) & (Y <= iy1)
+                        if not np.all(mask):
+                            out_las = laspy.LasData(las.header.copy())
+                            out_las.points = las.points[mask]
+                            fd_t, tmp_name = tempfile.mkstemp(prefix="lw_clip_", suffix=orig_p.suffix)
+                            os.close(fd_t)
+                            tmp_clip_path = Path(tmp_name)
+                            with open(tmp_clip_path, "wb", buffering=8 * 1024 * 1024) as fout:
+                                out_las.write(fout)
+                            upload_src = tmp_clip_path
                         else:
-                            nbytes = Path(src).stat().st_size if Path(src).is_file() else 0
-                            with open(src, "rb", buffering=8 * 1024 * 1024) as fh:
-                                r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
-                        if r.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
-                            wait_s = RETRY_DELAYS[attempt]
-                            logger.warning("Transient HTTP %d uploading %s — retrying in %ds (%d/%d)", r.status_code, label, wait_s, attempt + 1, len(RETRY_DELAYS))
-                            time.sleep(wait_s)
-                            continue
-                        r.raise_for_status()
-                        _save_checkpoint_entry(ck_key, ck_sig)
-                        return ("uploaded", label, nbytes)
-                    except requests.exceptions.HTTPError as he:
-                        last_exc = he
-                        status = getattr(getattr(he, "response", None), "status_code", 0)
-                        if status in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
-                            wait_s = RETRY_DELAYS[attempt]
-                            logger.warning("HTTP %d uploading %s — retrying in %ds (%d/%d)", status, label, wait_s, attempt + 1, len(RETRY_DELAYS))
-                            time.sleep(wait_s)
-                            continue
-                        raise
-                    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError, OSError) as ne:
-                        last_exc = ne
-                        if attempt < len(RETRY_DELAYS):
-                            wait_s = RETRY_DELAYS[attempt]
-                            logger.warning("Network error uploading %s (%s) — retrying in %ds (%d/%d)", label, ne, wait_s, attempt + 1, len(RETRY_DELAYS))
-                            time.sleep(wait_s)
-                            continue
-                        raise
-                if last_exc:
-                    raise last_exc
-                return ("uploaded", label, 0)
+                            upload_src = orig_p
+                    except Exception as clip_exc:
+                        logger.warning("On-the-fly overlap clip failed for %s (%s); uploading raw tile", orig_p.name, clip_exc)
+                        upload_src = orig_p
+
+                last_exc: Exception | None = None
+                try:
+                    for attempt in range(len(RETRY_DELAYS) + 1):
+                        try:
+                            if isinstance(upload_src, (bytes, bytearray)):
+                                nbytes = len(upload_src)
+                                r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, upload_src, mime)}, timeout=tout)
+                            else:
+                                nbytes = Path(upload_src).stat().st_size if Path(upload_src).is_file() else 0
+                                with open(upload_src, "rb", buffering=8 * 1024 * 1024) as fh:
+                                    r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
+                            if r.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
+                                wait_s = RETRY_DELAYS[attempt]
+                                logger.warning("Transient HTTP %d uploading %s — retrying in %ds (%d/%d)", r.status_code, label, wait_s, attempt + 1, len(RETRY_DELAYS))
+                                time.sleep(wait_s)
+                                continue
+                            r.raise_for_status()
+                            _save_checkpoint_entry(ck_key, ck_sig)
+                            return ("uploaded", label, nbytes)
+                        except requests.exceptions.HTTPError as he:
+                            last_exc = he
+                            status = getattr(getattr(he, "response", None), "status_code", 0)
+                            if status in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
+                                wait_s = RETRY_DELAYS[attempt]
+                                logger.warning("HTTP %d uploading %s — retrying in %ds (%d/%d)", status, label, wait_s, attempt + 1, len(RETRY_DELAYS))
+                                time.sleep(wait_s)
+                                continue
+                            raise
+                        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError, OSError) as ne:
+                            last_exc = ne
+                            if attempt < len(RETRY_DELAYS):
+                                wait_s = RETRY_DELAYS[attempt]
+                                logger.warning("Network error uploading %s (%s) — retrying in %ds (%d/%d)", label, ne, wait_s, attempt + 1, len(RETRY_DELAYS))
+                                time.sleep(wait_s)
+                                continue
+                            raise
+                    if last_exc:
+                        raise last_exc
+                    return ("uploaded", label, 0)
+                finally:
+                    if tmp_clip_path is not None:
+                        try:
+                            tmp_clip_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
             failed_uploads: list[tuple[str, str]] = []
             skipped_uploads = 0
