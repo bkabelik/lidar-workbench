@@ -556,16 +556,18 @@ class PointQCWindow(QMainWindow):
         self._active_raster_layer: Optional[RasterLayer] = None
         self._3d_synced_keys: set = set()
 
-        # Web Basemap worker & layer (Google Satellite, Austria basemap.at Ortho, ESRI, OSM)
+        # Web Basemap worker & individual selectable layers (Google Satellite, Austria basemap.at Ortho, Hybrid, ESRI, OSM)
         self._basemap_provider: str = "google_satellite"
         self._osm_worker = OSMBasemapWorker(self)
         self._osm_worker.mosaic_ready.connect(self._on_osm_mosaic_ready)
-        self._osm_layer = OSMBasemapLayer(
-            BASEMAP_PROVIDERS[self._basemap_provider]["label"],
-            crs=self._detect_project_crs(),
-            visible=False,
-        )
-        self.groups[-1].add_layer(self._osm_layer)
+        self._basemap_layers: Dict[str, OSMBasemapLayer] = {}
+        init_crs = self._detect_project_crs()
+        for pid, spec in BASEMAP_PROVIDERS.items():
+            bl = OSMBasemapLayer(spec["label"], crs=init_crs, visible=False)
+            bl._provider_id = pid  # type: ignore[attr-defined]
+            self._basemap_layers[pid] = bl
+            self.groups[-1].add_layer(bl)
+        self._osm_layer = self._basemap_layers[self._basemap_provider]
 
         # Graphics item caches
         self._raster_items: Dict[str, pg.ImageItem] = {}
@@ -1649,27 +1651,58 @@ class PointQCWindow(QMainWindow):
             if isinstance(data, RasterLayer) and data == self._active_raster_layer:
                 self._update_legends(data if is_checked else None)
         elif isinstance(data, OSMBasemapLayer):
-            data.visible = is_checked
-            self._osm_action.setChecked(is_checked)
+            pid = getattr(data, "_provider_id", self._basemap_provider)
+            if is_checked:
+                # Radio-style exclusivity across basemap providers
+                for other_pid, bl in getattr(self, "_basemap_layers", {}).items():
+                    bl.visible = (other_pid == pid)
+                self._basemap_provider = pid
+                self._osm_layer = data
+                self._last_osm_raw_rgba = None
+                if hasattr(self, "_basemap_combo"):
+                    self._basemap_combo.blockSignals(True)
+                    idx = self._basemap_combo.findData(pid)
+                    if idx >= 0:
+                        self._basemap_combo.setCurrentIndex(idx)
+                    self._basemap_combo.blockSignals(False)
+            else:
+                data.visible = False
+            any_vis = any(bl.visible for bl in getattr(self, "_basemap_layers", {}).values())
+            self._osm_action.setChecked(any_vis)
             grp = self._get_osm_group()
+            self._tree.blockSignals(True)
             if is_checked and grp and not grp.visible:
                 grp.visible = True
-                self._tree.blockSignals(True)
-                for i in range(self._tree.topLevelItemCount()):
-                    grp_item = self._tree.topLevelItem(i)
-                    if grp_item.data(0, Qt.UserRole) is grp:
+            for i in range(self._tree.topLevelItemCount()):
+                grp_item = self._tree.topLevelItem(i)
+                if grp_item.data(0, Qt.UserRole) is grp:
+                    if is_checked:
                         grp_item.setCheckState(0, Qt.Checked)
-                self._tree.blockSignals(False)
+                    for j in range(grp_item.childCount()):
+                        c_item = grp_item.child(j)
+                        c_data = c_item.data(0, Qt.UserRole)
+                        if isinstance(c_data, OSMBasemapLayer):
+                            c_item.setCheckState(0, Qt.Checked if c_data.visible else Qt.Unchecked)
+            self._tree.blockSignals(False)
             self._render_osm_basemap()
         elif isinstance(data, LayerGroup):
             data.visible = is_checked
+            is_basemap_grp = hasattr(self, "_osm_layer") and data is self._get_osm_group()
+            self._tree.blockSignals(True)
             for i in range(item.childCount()):
                 child_item = item.child(i)
-                child_item.setCheckState(0, Qt.Checked if is_checked else Qt.Unchecked)
                 child_data = child_item.data(0, Qt.UserRole)
-                if hasattr(child_data, "visible"):
-                    child_data.visible = is_checked
-            if hasattr(self, "_osm_layer") and data is self._get_osm_group():
+                if is_basemap_grp and isinstance(child_data, OSMBasemapLayer):
+                    # When toggling Basemaps folder ON, enable only the active provider
+                    ch_vis = bool(is_checked and child_data is self._osm_layer)
+                    child_data.visible = ch_vis
+                    child_item.setCheckState(0, Qt.Checked if ch_vis else Qt.Unchecked)
+                else:
+                    child_item.setCheckState(0, Qt.Checked if is_checked else Qt.Unchecked)
+                    if hasattr(child_data, "visible"):
+                        child_data.visible = is_checked
+            self._tree.blockSignals(False)
+            if is_basemap_grp:
                 self._osm_action.setChecked(is_checked and self._osm_layer.visible)
             self._render_all_layers()
             self._sync_3d_layers()
@@ -2096,18 +2129,17 @@ class PointQCWindow(QMainWindow):
 
     def _on_basemap_provider_changed(self, _idx: int) -> None:
         pid = self._basemap_combo.currentData()
-        if not pid or pid == self._basemap_provider:
+        if not pid or pid not in getattr(self, "_basemap_layers", {}):
             return
         self._basemap_provider = str(pid)
-        self._osm_layer.name = BASEMAP_PROVIDERS[self._basemap_provider]["label"]
+        for other_pid, bl in self._basemap_layers.items():
+            bl.visible = (other_pid == self._basemap_provider)
+        self._osm_layer = self._basemap_layers[self._basemap_provider]
         self._last_osm_raw_rgba = None
-        # Auto-enable basemap when user explicitly picks a new provider
-        if not self._osm_layer.visible:
-            self._osm_layer.visible = True
-            self._osm_action.setChecked(True)
-            grp = self._get_osm_group()
-            if grp:
-                grp.visible = True
+        self._osm_action.setChecked(True)
+        grp = self._get_osm_group()
+        if grp:
+            grp.visible = True
         self._populate_tree()
         self._render_osm_basemap()
 
