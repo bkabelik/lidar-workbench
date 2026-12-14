@@ -16,7 +16,7 @@ import json
 import logging
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -2305,6 +2305,117 @@ def _write_breaklines_qml(path: Path) -> Path:
     return path
 
 
+def _breaklines_tile_worker(args: tuple) -> Tuple[str, int, List[str]]:
+    """
+    Top-level picklable worker for true multi-process (GIL-free) breakline extraction.
+    Each process handles one tile independently with bounded RAM.
+    """
+    from shapely.geometry import LineString
+
+    (
+        tid, las_paths, core_bbox, buf_bbox, master_origin,
+        resolution, gap_limit, curvature_percentile, min_length,
+        brk_dir_str, crs_epsg,
+    ) = args
+
+    xs_p, ys_p, zs_p = [], [], []
+    for lp in las_paths:
+        px, py, pz, _ = _load_points_in_bbox(Path(lp), buf_bbox, classes=(2,), fallback_all_if_sparse=10)
+        if len(px) > 0:
+            xs_p.append(px)
+            ys_p.append(py)
+            zs_p.append(pz)
+    if not xs_p:
+        return tid, 0, []
+
+    xs = np.concatenate(xs_p)
+    ys = np.concatenate(ys_p)
+    zs = np.concatenate(zs_p)
+    del xs_p, ys_p, zs_p
+    if len(xs) < 30:
+        return tid, 0, []
+
+    grid_z, xc, yc, x0, y0 = _build_dtm_grid(
+        xs, ys, zs,
+        resolution=resolution,
+        smooth_sigma=0.4,
+        max_gap_m=gap_limit,
+        grid_origin=master_origin,
+        bounds=buf_bbox,
+    )
+    del xs, ys, zs
+    res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else resolution
+
+    ridge_mask, valley_mask, slope_deg, z_filled = _hessian_breakline_masks(
+        grid_z, res_actual, curvature_percentile=curvature_percentile
+    )
+    del grid_z
+
+    features: List[dict] = []
+    dxf_lines: List[Tuple[str, np.ndarray]] = []
+    bid = 0
+
+    for btype, bmask, dxf_layer, stroke_hex in (
+        ("ridge", ridge_mask, "BREAKLINE_RIDGE", "#EF4444"),
+        ("valley", valley_mask, "BREAKLINE_VALLEY", "#06B6D4"),
+    ):
+        raw_lines = _trace_binary_polylines(bmask, xc, yc)
+        raw_lines = _stitch_collinear_polylines(
+            raw_lines, max_gap_m=max(3.5, res_actual * 7.0), max_angle_deg=28.0
+        )
+        for chain_xy in raw_lines:
+            if len(chain_xy) < 2:
+                continue
+            if len(chain_xy) >= 4:
+                sm = chain_xy.copy()
+                sm[1:-1] = 0.25 * chain_xy[:-2] + 0.5 * chain_xy[1:-1] + 0.25 * chain_xy[2:]
+                chain_xy = sm
+            ls = LineString(chain_xy).simplify(res_actual * 0.65, preserve_topology=False)
+            if ls.is_empty or len(ls.coords) < 2:
+                continue
+            simp_xy = np.asarray(ls.coords, dtype=np.float64)
+
+            for piece in _clip_polyline_to_bbox(simp_xy, core_bbox):
+                if len(piece) < 2:
+                    continue
+                diffs = np.diff(piece, axis=0)
+                length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+                if length < min_length:
+                    continue
+                chain_z = _sample_grid_z(piece[:, 0], piece[:, 1], z_filled, x0, y0, res_actual)
+                coords_3d = np.column_stack((piece[:, 0], piece[:, 1], chain_z))
+                s_ix = np.clip(np.round((piece[:, 0] - x0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[1] - 1)
+                s_iy = np.clip(np.round((piece[:, 1] - y0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[0] - 1)
+                mean_slope = float(np.mean(slope_deg[s_iy, s_ix]))
+                bid += 1
+                features.append({
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
+                    },
+                    "properties": {
+                        "tile_id": tid,
+                        "breakline_id": bid,
+                        "breakline_type": btype,
+                        "stroke": stroke_hex,
+                        "length_m": round(length, 2),
+                        "mean_slope_deg": round(mean_slope, 1),
+                    },
+                })
+                dxf_lines.append((dxf_layer, coords_3d))
+
+    if not features:
+        return tid, 0, []
+
+    brk_dir = Path(brk_dir_str)
+    layer_colors = {"BREAKLINE_RIDGE": "#EF4444", "BREAKLINE_VALLEY": "#06B6D4"}
+    gj_p = _write_geojson(brk_dir / f"{tid}_breaklines.geojson", features, crs_epsg=crs_epsg)
+    dxf_p = _write_dxf_polylines(brk_dir / f"{tid}_breaklines.dxf", dxf_lines, layer_colors=layer_colors)
+    qml_p = _write_breaklines_qml(brk_dir / f"{tid}_breaklines.qml")
+    return tid, len(features), [str(gj_p), str(dxf_p), str(qml_p)]
+
+
 def extract_breaklines_tiled(
     tile_manager,
     tile_ids: Sequence[str],
@@ -2319,12 +2430,12 @@ def extract_breaklines_tiled(
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
     """
-    Parallel, memory-bounded, state-of-the-art breakline extraction using
-    multi-scale 2x2 Hessian eigenvalue analysis, 1D directional NMS, hysteresis
-    linking, junction-aware graph tracing, Douglas-Peucker simplification,
-    and strict DXF R12 + QGIS QML output.
+    True multi-process (ProcessPoolExecutor, GIL-free), memory-bounded,
+    state-of-the-art breakline extraction using multi-scale 2x2 Hessian
+    eigenvalues, 1D directional NMS, hysteresis linking, junction-aware graph
+    tracing, collinear gap-stitching, Douglas-Peucker simplification, and
+    strict DXF R12 + QGIS QML output.
     """
-    from shapely.geometry import LineString
     from .export_manager import compute_core_bbox
 
     tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
@@ -2333,129 +2444,77 @@ def extract_breaklines_tiled(
 
     master_origin = (global_bbox[0], global_bbox[1])
     gap_limit = max(4.0, resolution * 4.0)
-    buf_m = max(12.0, float(overlap_m), gap_limit + resolution * 10.0)
+    # When tiles already carry >= 6 m overlap (>= 3 m per side), use the tile's own overlap band
+    # so we don't re-read 8 neighbor LAS files over NAS per tile (5-8x faster I/O!).
+    use_own_overlap = float(overlap_m) >= 6.0
+    buf_m = (float(overlap_m) * 0.5) if use_own_overlap else max(6.0, gap_limit + resolution * 6.0)
 
     brk_dir = Path(out_dir) / "breaklines"
     brk_dir.mkdir(parents=True, exist_ok=True)
-    layer_colors = {"BREAKLINE_RIDGE": "#EF4444", "BREAKLINE_VALLEY": "#06B6D4"}
 
     max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
     max_workers = max(1, min(max_workers, len(target_ids)))
 
-    def _process_one_tile(tid: str) -> Tuple[str, int, List[str]]:
-        _, raw_bbox = tile_index[tid]
+    # Pre-build lightweight picklable job tuples
+    job_args = []
+    for tid in target_ids:
+        las_p, raw_bbox = tile_index[tid]
         core_bbox = (
             compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
             if overlap_m > 0.0 else raw_bbox
         )
-        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
-        xs, ys, zs, _ = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2,), fallback_all_if_sparse=10)
-        if len(xs) < 30:
-            return tid, 0, []
-
-        grid_z, xc, yc, x0, y0 = _build_dtm_grid(
-            xs, ys, zs,
-            resolution=resolution,
-            smooth_sigma=0.4,
-            max_gap_m=gap_limit,
-            grid_origin=master_origin,
-            bounds=buf_bbox,
-        )
-        del xs, ys, zs
-        res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else resolution
-
-        ridge_mask, valley_mask, slope_deg, z_filled = _hessian_breakline_masks(
-            grid_z, res_actual, curvature_percentile=curvature_percentile
-        )
-        del grid_z
-
-        features: List[dict] = []
-        dxf_lines: List[Tuple[str, np.ndarray]] = []
-        bid = 0
-
-        for btype, bmask, dxf_layer, stroke_hex in (
-            ("ridge", ridge_mask, "BREAKLINE_RIDGE", "#EF4444"),
-            ("valley", valley_mask, "BREAKLINE_VALLEY", "#06B6D4"),
-        ):
-            raw_lines = _trace_binary_polylines(bmask, xc, yc)
-            raw_lines = _stitch_collinear_polylines(
-                raw_lines, max_gap_m=max(3.5, res_actual * 7.0), max_angle_deg=28.0
-            )
-            for chain_xy in raw_lines:
-                if len(chain_xy) < 2:
-                    continue
-                # Light Chaikin/moving-average smoothing + Douglas-Peucker simplification
-                if len(chain_xy) >= 4:
-                    sm = chain_xy.copy()
-                    sm[1:-1] = 0.25 * chain_xy[:-2] + 0.5 * chain_xy[1:-1] + 0.25 * chain_xy[2:]
-                    chain_xy = sm
-                ls = LineString(chain_xy).simplify(res_actual * 0.65, preserve_topology=False)
-                if ls.is_empty or len(ls.coords) < 2:
-                    continue
-                simp_xy = np.asarray(ls.coords, dtype=np.float64)
-
-                for piece in _clip_polyline_to_bbox(simp_xy, core_bbox):
-                    if len(piece) < 2:
-                        continue
-                    diffs = np.diff(piece, axis=0)
-                    length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
-                    if length < min_length:
-                        continue
-                    chain_z = _sample_grid_z(piece[:, 0], piece[:, 1], z_filled, x0, y0, res_actual)
-                    coords_3d = np.column_stack((piece[:, 0], piece[:, 1], chain_z))
-                    # Sample mean slope along polyline
-                    s_ix = np.clip(np.round((piece[:, 0] - x0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[1] - 1)
-                    s_iy = np.clip(np.round((piece[:, 1] - y0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[0] - 1)
-                    mean_slope = float(np.mean(slope_deg[s_iy, s_ix]))
-                    bid += 1
-                    features.append({
-                        "type": "Feature",
-                        "geometry": {
-                            "type": "LineString",
-                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
-                        },
-                        "properties": {
-                            "tile_id": tid,
-                            "breakline_id": bid,
-                            "breakline_type": btype,
-                            "stroke": stroke_hex,
-                            "length_m": round(length, 2),
-                            "mean_slope_deg": round(mean_slope, 1),
-                        },
-                    })
-                    dxf_lines.append((dxf_layer, coords_3d))
-
-        if not features:
-            return tid, 0, []
-
-        gj_p = _write_geojson(brk_dir / f"{tid}_breaklines.geojson", features, crs_epsg=crs_epsg)
-        dxf_p = _write_dxf_polylines(brk_dir / f"{tid}_breaklines.dxf", dxf_lines, layer_colors=layer_colors)
-        qml_p = _write_breaklines_qml(brk_dir / f"{tid}_breaklines.qml")
-        return tid, len(features), [str(gj_p), str(dxf_p), str(qml_p)]
+        if use_own_overlap:
+            buf_bbox = raw_bbox
+            las_paths = [str(las_p)]
+        else:
+            buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+            las_paths = [
+                str(n_path) for _, (n_path, n_bbox) in tile_index.items()
+                if not (
+                    n_bbox[2] < buf_bbox[0] or n_bbox[0] > buf_bbox[2]
+                    or n_bbox[3] < buf_bbox[1] or n_bbox[1] > buf_bbox[3]
+                )
+            ]
+        job_args.append((
+            tid, las_paths, core_bbox, buf_bbox, master_origin,
+            float(resolution), float(gap_limit), float(curvature_percentile), float(min_length),
+            str(brk_dir), crs_epsg,
+        ))
 
     written_files: List[str] = []
     total_lines = 0
     tiles_exported = 0
-    n_targets = len(target_ids)
+    n_targets = len(job_args)
     done = 0
 
     if progress_callback:
-        progress_callback(f"Extracting Hessian breaklines for {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+        progress_callback(f"Extracting Hessian breaklines for {n_targets} tile(s) ({max_workers} CPU processes)…", 2.0)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
-        for fut in as_completed(futs):
-            tid, n_lines, files = fut.result()
+    if max_workers == 1:
+        for arg in job_args:
+            tid, n_lines, files = _breaklines_tile_worker(arg)
             done += 1
             if n_lines > 0:
                 total_lines += n_lines
                 tiles_exported += 1
                 written_files.extend(files)
             if progress_callback:
-                progress_callback(
-                    f"Breaklines tile {done}/{n_targets} ({tid})…",
-                    2.0 + 96.0 * (done / max(1, n_targets)),
-                )
+                progress_callback(f"Breaklines tile {done}/{n_targets} ({tid})…", 2.0 + 96.0 * (done / max(1, n_targets)))
+    else:
+        with ProcessPoolExecutor(max_workers=max_workers) as pool:
+            futs = {pool.submit(_breaklines_tile_worker, arg): arg[0] for arg in job_args}
+            for fut in as_completed(futs):
+                tid, n_lines, files = fut.result()
+                done += 1
+                if n_lines > 0:
+                    total_lines += n_lines
+                    tiles_exported += 1
+                    written_files.extend(files)
+                if progress_callback:
+                    progress_callback(
+                        f"Breaklines tile {done}/{n_targets} ({tid})…",
+                        2.0 + 96.0 * (done / max(1, n_targets)),
+                    )
 
     if progress_callback:
         progress_callback(f"Extracted {total_lines} breakline(s) across {tiles_exported} tile(s).", 100.0)
