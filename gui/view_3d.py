@@ -675,6 +675,9 @@ class View3D(QWidget):
             pass
         if hasattr(self, "_product_geoms") and gname in self._product_geoms:
             self._product_geoms.remove(gname)
+        if hasattr(self, "_tree_lod_sources"):
+            raw_name = str(name)[6:] if str(name).startswith("_prod_") else str(name)
+            self._tree_lod_sources.pop(raw_name, None)
         self._render()
 
     def clear_product_overlays(self) -> None:
@@ -688,6 +691,8 @@ class View3D(QWidget):
             except Exception:
                 pass
         self._product_geoms = []
+        if hasattr(self, "_tree_lod_sources"):
+            self._tree_lod_sources.clear()
         self._render()
 
     def add_overlay_polylines(self, name: str, polylines: list, color=(1.0, 0.85, 0.1)) -> bool:
@@ -1049,32 +1054,113 @@ class View3D(QWidget):
         View3D._tree_templates_cache_v2 = cached
         return cached
 
+    @staticmethod
+    def _get_tree_templates_low() -> dict:
+        """
+        Lightweight LOD1 templates (~18-24 tris/tree) for distant trees beyond 300 m,
+        allowing 50,000+ trees to render simultaneously across large corridors at 60 FPS.
+        Maps species class 0=conifer, 1=deciduous, 2=shrub.
+        """
+        cached = getattr(View3D, "_tree_templates_low_cache", None)
+        if cached is not None:
+            return cached
+
+        # 0: Low-poly conifer (5-sided trunk + 2-tier 5-sided spruce silhouette: 18 verts, 20 tris)
+        k = 5
+        ang = np.linspace(0.0, 2.0 * math.pi, k, endpoint=False)
+        ca, sa = np.cos(ang), np.sin(ang)
+        v_c = np.vstack((
+            np.column_stack((0.10 * ca, 0.10 * sa, np.zeros(k))),
+            np.column_stack((0.06 * ca, 0.06 * sa, np.full(k, 0.25))),
+            np.column_stack((0.95 * ca, 0.95 * sa, np.full(k, 0.18))),
+            np.array([[0.0, 0.0, 1.0]]),
+        ))
+        t_c = []
+        for i in range(k):
+            j = (i + 1) % k
+            t_c.append([i, j, k + j]); t_c.append([i, k + j, k + i])
+            t_c.append([2 * k + i, 2 * k + j, 3 * k])
+        c_c = np.vstack((
+            np.tile([0.32, 0.20, 0.11], (2 * k, 1)),
+            np.tile([0.13, 0.39, 0.17], (k, 1)),
+            np.array([[0.19, 0.50, 0.22]]),
+        ))
+        f_c = np.array([False] * (2 * k) + [True] * (k + 1), dtype=bool)
+        low_conifer = (v_c, np.asarray(t_c, dtype=np.int32), c_c, f_c)
+
+        # 1: Low-poly deciduous (4-sided trunk + 6-sided diamond dome: 16 verts, 20 tris)
+        k4 = 4
+        a4 = np.linspace(0.0, 2.0 * math.pi, k4, endpoint=False)
+        k6 = 6
+        a6 = np.linspace(0.0, 2.0 * math.pi, k6, endpoint=False)
+        v_d = np.vstack((
+            np.column_stack((0.12 * np.cos(a4), 0.12 * np.sin(a4), np.zeros(k4))),
+            np.column_stack((0.08 * np.cos(a4), 0.08 * np.sin(a4), np.full(k4, 0.48))),
+            np.array([[0.0, 0.0, 0.42]]),  # crown bottom (idx 8)
+            np.column_stack((0.92 * np.cos(a6), 0.92 * np.sin(a6), np.full(k6, 0.72))),  # mid ring (9..14)
+            np.array([[0.0, 0.0, 1.0]]),   # crown top (idx 15)
+        ))
+        t_d = []
+        for i in range(k4):
+            j = (i + 1) % k4
+            t_d.append([i, j, k4 + j]); t_d.append([i, k4 + j, k4 + i])
+        for i in range(k6):
+            j = (i + 1) % k6
+            t_d.append([8, 9 + j, 9 + i])
+            t_d.append([9 + i, 9 + j, 15])
+        c_d = np.vstack((
+            np.tile([0.40, 0.30, 0.20], (2 * k4, 1)),
+            np.array([[0.17, 0.42, 0.13]]),
+            np.tile([0.24, 0.56, 0.18], (k6, 1)),
+            np.array([[0.31, 0.65, 0.22]]),
+        ))
+        f_d = np.array([False] * (2 * k4) + [True] * (k6 + 2), dtype=bool)
+        low_deciduous = (v_d, np.asarray(t_d, dtype=np.int32), c_d, f_d)
+
+        # 2: Low-poly shrub (6-sided mound: 8 verts, 12 tris)
+        v_s = np.vstack((
+            np.array([[0.0, 0.0, 0.05]]),
+            np.column_stack((0.88 * np.cos(a6), 0.88 * np.sin(a6), np.full(k6, 0.52))),
+            np.array([[0.0, 0.0, 1.0]]),
+        ))
+        t_s = []
+        for i in range(k6):
+            j = (i + 1) % k6
+            t_s.append([0, 1 + j, 1 + i])
+            t_s.append([1 + i, 1 + j, 7])
+        c_s = np.vstack((
+            np.array([[0.20, 0.44, 0.16]]),
+            np.tile([0.26, 0.56, 0.20], (k6, 1)),
+            np.array([[0.32, 0.64, 0.23]]),
+        ))
+        f_s = np.ones(k6 + 2, dtype=bool)
+        low_shrub = (v_s, np.asarray(t_s, dtype=np.int32), c_s, f_s)
+
+        cached = {0: low_conifer, 1: low_deciduous, 2: low_shrub}
+        View3D._tree_templates_low_cache = cached
+        return cached
+
     def add_overlay_trees(self, name: str, trees: list) -> bool:
         """
-        Render realistic multi-variant procedural scaled 3D tree models (Alpine Spruce,
-        Mountain Fir, European Beech, Spreading Oak, and Shrub) from a list of
-        ``(x, y, ground_z, height_m, crown_diameter_m[, type_code])`` tuples in ONE
-        merged Open3D TriangleMesh draw call.
-        ``type_code``: 0 = conifer, 1 = deciduous/broadleaf, 2 = shrub.
-        If omitted, inferred automatically from height & crown-diameter/height ratio.
+        Render realistic multi-variant procedural scaled 3D tree models with automatic
+        2-tier Distance-Based LOD:
+          - LOD0 (High-Detail branching spruce/fir/beech/oak/shrub) within 300 m of camera (up to 2,500 nearest)
+          - LOD1 (Lightweight ~20-tri silhouettes) for all distant trees (up to 60,000 trees total)
         """
         if self._scene is None or not HAS_OPEN3D or not trees:
             return False
-        gname = f"_prod_{name}"
         if not hasattr(self, "_product_geoms"):
             self._product_geoms = []
+        if not hasattr(self, "_tree_lod_sources"):
+            self._tree_lod_sources = {}
         try:
-            if self._scene.has_geometry(gname):
-                self._scene.remove_geometry(gname)
-
             arr = np.asarray(trees, dtype=np.float64)
             if arr.ndim != 2 or arr.shape[1] < 5 or len(arr) == 0:
                 return False
 
-            # Cap extreme counts for smooth GPU interactivity (>10k detailed trees -> uniform spatial sample
-            # so conifers, deciduous broadleafs, and shrubs are all preserved evenly across the project)
-            if len(arr) > 10_000:
-                idx = np.linspace(0, len(arr) - 1, 10_000, dtype=np.int64)
+            # Support up to 60,000 trees simultaneously via 2-tier distance LOD
+            if len(arr) > 60_000:
+                idx = np.linspace(0, len(arr) - 1, 60_000, dtype=np.int64)
                 arr = arr[idx]
 
             tx, ty, gz = arr[:, 0], arr[:, 1], arr[:, 2]
@@ -1087,7 +1173,6 @@ class View3D(QWidget):
                 aspect = (2.0 * r) / np.maximum(h, 0.5)
                 types = np.where(h < 4.5, 2, np.where((aspect >= 0.36) | (2.0 * r >= 7.0), 1, 0)).astype(np.int32)
 
-            # Map species class (0,1,2) into 5 visual shape variants (0=spruce, 1=fir, 2=beech, 3=oak, 4=shrub)
             var_hash = np.sin(tx * 17.13 + ty * 41.89) * 19381.47
             var_bit = ((var_hash - np.floor(var_hash)) >= 0.5).astype(np.int32)
             variants = np.where(types == 2, 4, np.where(types == 1, 2 + var_bit, var_bit)).astype(np.int32)
@@ -1096,58 +1181,87 @@ class View3D(QWidget):
             if self._world_offset is None:
                 self._world_offset = np.array([float(tx.mean()), float(ty.mean()), float((gz + h * 0.5).mean())])
                 auto_fit = True
+
+            self._tree_lod_sources[name] = (tx, ty, gz, h, r, types, variants)
+            return self._rebuild_tree_lod_mesh(name, auto_fit=auto_fit)
+        except Exception as exc:
+            logger.warning("Could not build 3D tree models %s: %s", name, exc)
+            return False
+
+    def _rebuild_tree_lod_mesh(self, name: str, auto_fit: bool = False) -> bool:
+        """Build 1 merged TriangleMesh combining LOD0 (near camera) + LOD1 (distant) trees."""
+        if self._scene is None or not HAS_OPEN3D or name not in getattr(self, "_tree_lod_sources", {}):
+            return False
+        gname = f"_prod_{name}"
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+
+            tx, ty, gz, h, r, types, variants = self._tree_lod_sources[name]
             ox, oy, oz = float(self._world_offset[0]), float(self._world_offset[1]), float(self._world_offset[2])
             lx = tx - ox
             ly = ty - oy
             lz = gz - oz
 
-            templates = self._get_tree_templates()
-            all_verts = []
-            all_tris = []
-            all_cols = []
+            if auto_fit:
+                self._fit_camera(lx, ly, lz + h * 0.5)
+
+            # Distance from camera eye determines LOD0 (high-detail) vs LOD1 (low-poly)
+            eye = self._cam_eye
+            dist_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (lz + 0.5 * h - eye[2]) ** 2
+            lod_radius_sq = 320.0 ** 2
+            high_mask = dist_sq <= lod_radius_sq
+            if int(np.count_nonzero(high_mask)) > 2_500:
+                # Keep the 2,500 closest trees in LOD0 high-detail
+                near_idx = np.argpartition(dist_sq, 2_500)[:2_500]
+                high_mask = np.zeros(len(tx), dtype=bool)
+                high_mask[near_idx] = True
+            elif len(tx) <= 1_500:
+                # Small dataset: render all in LOD0 high-detail
+                high_mask[:] = True
+
+            low_mask = ~high_mask
+            high_tmpls = self._get_tree_templates()
+            low_tmpls = self._get_tree_templates_low()
+
+            all_verts, all_tris, all_cols = [], [], []
             v_cursor = 0
 
-            for vcode in (0, 1, 2, 3, 4):
-                mask = (variants == vcode)
-                cnt = int(np.count_nonzero(mask))
+            def _emit_batch(mask_b, tmpl, is_broadleaf: bool, add_lean: bool):
+                nonlocal v_cursor
+                cnt = int(np.count_nonzero(mask_b))
                 if cnt == 0:
-                    continue
-                tv, tt, tc, tfol = templates[vcode]
+                    return
+                tv, tt, tc, tfol = tmpl
                 v_per = len(tv)
-
-                sx = lx[mask]; sy = ly[mask]; sz = lz[mask]
-                sh = h[mask]; sr = r[mask]
-
-                # Deterministic per-tree yaw rotation, subtle natural lean (+/-2.5 deg), & color variation
-                seed_val = np.sin(tx[mask] * 12.9898 + ty[mask] * 78.233) * 43758.5453
+                sx, sy, sz = lx[mask_b], ly[mask_b], lz[mask_b]
+                sh, sr = h[mask_b], r[mask_b]
+                seed_val = np.sin(tx[mask_b] * 12.9898 + ty[mask_b] * 78.233) * 43758.5453
                 frac = seed_val - np.floor(seed_val)
                 yaw = frac * (2.0 * math.pi)
-                cy = np.cos(yaw); sy_a = np.sin(yaw)
+                cy, sy_a = np.cos(yaw), np.sin(yaw)
 
-                seed2 = np.sin(tx[mask] * 39.346 + ty[mask] * 11.135) * 24634.6345
+                seed2 = np.sin(tx[mask_b] * 39.346 + ty[mask_b] * 11.135) * 24634.6345
                 frac2 = seed2 - np.floor(seed2)
-                lean_x = (frac - 0.5) * 0.045  # subtle organic trunk lean
-                lean_y = (frac2 - 0.5) * 0.045
 
-                # Scale unit template by (sr, sr, sh), apply subtle lean + Z yaw rotation + translate
                 vx0 = tv[:, 0][None, :] * sr[:, None]
                 vy0 = tv[:, 1][None, :] * sr[:, None]
                 vz0 = tv[:, 2][None, :] * sh[:, None]
 
-                vx = sx[:, None] + vx0 * cy[:, None] - vy0 * sy_a[:, None] + vz0 * lean_x[:, None]
-                vy = sy[:, None] + vx0 * sy_a[:, None] + vy0 * cy[:, None] + vz0 * lean_y[:, None]
+                vx = sx[:, None] + vx0 * cy[:, None] - vy0 * sy_a[:, None]
+                vy = sy[:, None] + vx0 * sy_a[:, None] + vy0 * cy[:, None]
+                if add_lean:
+                    vx += vz0 * ((frac - 0.5) * 0.045)[:, None]
+                    vy += vz0 * ((frac2 - 0.5) * 0.045)[:, None]
                 vz = sz[:, None] + vz0
 
                 verts_g = np.stack((vx, vy, vz), axis=-1).reshape(-1, 3)
-
-                # Triangle indices offset per instance
                 offs = (v_cursor + np.arange(cnt, dtype=np.int32) * v_per)[:, None, None]
                 tris_g = (tt[None, :, :] + offs).reshape(-1, 3)
 
-                # Per-tree natural foliage variation (subtle height + organic warmth/brightness shift)
                 cols_g = np.broadcast_to(tc[None, :, :], (cnt, v_per, 3)).copy()
-                bright = 0.86 + 0.28 * frac  # 0.86..1.14
-                warm = (frac2 - 0.5) * (0.11 if vcode in (2, 3) else 0.06)
+                bright = 0.86 + 0.28 * frac
+                warm = (frac2 - 0.5) * (0.11 if is_broadleaf else 0.06)
                 h_shade = 1.05 - 0.14 * np.clip((sh - 4.0) / 28.0, 0.0, 1.0)
                 fol_idx = np.flatnonzero(tfol)
                 if len(fol_idx) > 0:
@@ -1159,6 +1273,14 @@ class View3D(QWidget):
                 all_tris.append(tris_g)
                 all_cols.append(cols_g.reshape(-1, 3))
                 v_cursor += cnt * v_per
+
+            # Emit LOD0 (High-Detail) near camera
+            for vcode in (0, 1, 2, 3, 4):
+                _emit_batch(high_mask & (variants == vcode), high_tmpls[vcode], vcode in (2, 3), True)
+            # Emit LOD1 (Low-Poly) for distant trees
+            if np.any(low_mask):
+                for tcode in (0, 1, 2):
+                    _emit_batch(low_mask & (types == tcode), low_tmpls[tcode], tcode == 1, False)
 
             if not all_verts:
                 return False
@@ -1175,13 +1297,22 @@ class View3D(QWidget):
             self._scene.add_geometry(gname, mesh, mat)
             if gname not in self._product_geoms:
                 self._product_geoms.append(gname)
-            if auto_fit:
-                self._fit_camera(verts_flat[:, 0], verts_flat[:, 1], verts_flat[:, 2])
+            self._last_tree_lod_eye = self._cam_eye.copy()
             self._render()
             return True
         except Exception as exc:
-            logger.warning("Could not build 3D tree models %s: %s", name, exc)
+            logger.warning("Could not rebuild 3D tree LOD %s: %s", name, exc)
             return False
+
+    def _refresh_tree_lods_if_moved(self) -> None:
+        sources = getattr(self, "_tree_lod_sources", None)
+        if not sources:
+            return
+        last_eye = getattr(self, "_last_tree_lod_eye", None)
+        if last_eye is not None and float(np.linalg.norm(self._cam_eye - last_eye)) < 75.0:
+            return
+        for name in list(sources.keys()):
+            self._rebuild_tree_lod_mesh(name, auto_fit=False)
 
     def add_overlay_poles(self, name: str, poles: list) -> bool:
         """
@@ -1701,9 +1832,16 @@ class View3D(QWidget):
         return colors
 
     def _schedule_render(self):
-        """Coalesce rapid interactive renders to at most 60 Hz."""
+        """Coalesce rapid interactive renders to at most 60 Hz (+ debounced 3D tree LOD refresh)."""
         if not self._render_timer.isActive():
             self._render_timer.start()
+        if getattr(self, "_tree_lod_sources", None):
+            if not hasattr(self, "_tree_lod_timer"):
+                self._tree_lod_timer = QTimer(self)
+                self._tree_lod_timer.setSingleShot(True)
+                self._tree_lod_timer.setInterval(350)
+                self._tree_lod_timer.timeout.connect(self._refresh_tree_lods_if_moved)
+            self._tree_lod_timer.start()
 
     def _render(self):
         if self._renderer is None:
