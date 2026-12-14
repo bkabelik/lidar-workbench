@@ -680,7 +680,10 @@ class CloudPublishDialog(QDialog):
                     except Exception as e:
                         logger.warning("Error reading product vector %s: %s", fp.name, e)
                 if prod_feats:
-                    fc_bytes = json.dumps({"type": "FeatureCollection", "features": prod_feats}).encode("utf-8")
+                    fc_bytes = json.dumps(
+                        {"type": "FeatureCollection", "features": prod_feats},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
                     per_product_wgs84_layers.append((out_fname, fc_bytes))
 
         vectors_geojson_bytes = b""
@@ -689,7 +692,7 @@ class CloudPublishDialog(QDialog):
                 "type": "FeatureCollection",
                 "features": all_vector_features,
             }
-            vectors_geojson_bytes = json.dumps(combined_geojson).encode("utf-8")
+            vectors_geojson_bytes = json.dumps(combined_geojson, separators=(",", ":")).encode("utf-8")
 
         # 3. Build QC & metadata summary
         total_pts = sum(t.get("point_count", 0) for t in tiles)
@@ -728,7 +731,7 @@ class CloudPublishDialog(QDialog):
             import time
 
             sess = requests.Session()
-            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
 
@@ -879,15 +882,17 @@ class CloudPublishDialog(QDialog):
                 label, atype, fname, src, mime, tout, _crit = task
                 ck_key, ck_sig = _task_fingerprint(atype, fname, src)
                 if ckpt_done.get(ck_key) == ck_sig:
-                    return ("skipped", label)
+                    return ("skipped", label, 0)
 
                 last_exc: Exception | None = None
                 for attempt in range(len(RETRY_DELAYS) + 1):
                     try:
                         if isinstance(src, (bytes, bytearray)):
+                            nbytes = len(src)
                             r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, src, mime)}, timeout=tout)
                         else:
-                            with open(src, "rb") as fh:
+                            nbytes = Path(src).stat().st_size if Path(src).is_file() else 0
+                            with open(src, "rb", buffering=8 * 1024 * 1024) as fh:
                                 r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
                         if r.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
                             wait_s = RETRY_DELAYS[attempt]
@@ -896,7 +901,7 @@ class CloudPublishDialog(QDialog):
                             continue
                         r.raise_for_status()
                         _save_checkpoint_entry(ck_key, ck_sig)
-                        return ("uploaded", label)
+                        return ("uploaded", label, nbytes)
                     except requests.exceptions.HTTPError as he:
                         last_exc = he
                         status = getattr(getattr(he, "response", None), "status_code", 0)
@@ -916,16 +921,19 @@ class CloudPublishDialog(QDialog):
                         raise
                 if last_exc:
                     raise last_exc
-                return ("uploaded", label)
+                return ("uploaded", label, 0)
 
             failed_uploads: list[tuple[str, str]] = []
             skipped_uploads = 0
+            uploaded_bytes = 0
+            t_up_start = time.monotonic()
             if upload_tasks:
                 total_tasks = len(upload_tasks)
+                n_workers = min(8, total_tasks)
                 self._prog_bar.setValue(35)
-                self._status_lbl.setText(f"Uploading {total_tasks} deliverables (auto-retry & resume enabled)...")
+                self._status_lbl.setText(f"Uploading {total_tasks} deliverables ({n_workers} parallel streams, auto-retry & resume)...")
                 QApplication.processEvents()
-                with ThreadPoolExecutor(max_workers=min(4, total_tasks)) as pool:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
                     fut_map = {pool.submit(_do_upload, t): t for t in upload_tasks}
                     done_count = 0
                     pending = set(fut_map.keys())
@@ -941,7 +949,8 @@ class CloudPublishDialog(QDialog):
                             t = fut_map[fut]
                             status_tag = "Uploaded"
                             try:
-                                res_kind, _ = fut.result()
+                                res_kind, _, nb = fut.result()
+                                uploaded_bytes += int(nb)
                                 if res_kind == "skipped":
                                     skipped_uploads += 1
                                     status_tag = "Resumed/Skipped"
@@ -951,7 +960,11 @@ class CloudPublishDialog(QDialog):
                                 status_tag = "Failed"
                             pct = 35 + int((done_count / total_tasks) * 64)
                             self._prog_bar.setValue(min(pct, 99))
-                            self._status_lbl.setText(f"{status_tag} {done_count}/{total_tasks}: {t[0]}")
+                            elapsed = max(0.1, time.monotonic() - t_up_start)
+                            mb_s = (uploaded_bytes / (1024 * 1024)) / elapsed
+                            self._status_lbl.setText(
+                                f"{status_tag} {done_count}/{total_tasks} ({mb_s:.1f} MB/s): {t[0]}"
+                            )
                             QApplication.processEvents()
 
             sess.close()
