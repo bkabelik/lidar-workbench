@@ -70,6 +70,7 @@ class _ProductsWorker(QThread):
         self._crs_epsg = crs_epsg
         self._overlap_m = float(overlap_m)
         self._tile_size_m = float(tile_size_m) if tile_size_m is not None else None
+        self._merge_geojson = bool(tasks.pop("_merge_geojson", True))
 
     def run(self):
         try:
@@ -231,6 +232,28 @@ class _ProductsWorker(QThread):
                         progress_callback=_cb,
                     )
 
+            # Optional streaming single-file GeoJSON (+ QGIS QML) per product for 1-click QGIS overview
+            if self._merge_geojson:
+                _merge_specs = {
+                    "contours": ("contours", "*_contours.geojson", "all_contours"),
+                    "breaklines": ("breaklines", "*_breaklines.geojson", "all_breaklines"),
+                    "powerlines": ("powerlines", "*_powerlines.geojson", "all_powerlines"),
+                    "buildings": ("buildings", "*_building_footprints.geojson", "all_building_footprints"),
+                    "clearance": ("powerline_clearance", "*_clearance.geojson", "all_clearance"),
+                    "road_markings": ("road_markings", "*_road_markings.geojson", "all_road_markings"),
+                    "forestry": ("forestry", "*_trees.geojson", "all_trees"),
+                    "hydrology": ("hydrology", "*_hydrology.geojson", "all_hydrology"),
+                }
+                for pname, res_dict in results.items():
+                    spec = _merge_specs.get(pname)
+                    if spec and isinstance(res_dict, dict):
+                        sub, pat, stem = spec
+                        merged_p = prod_mod.stream_merge_product_geojsons(
+                            self._out_dir / sub, pat, stem, crs_epsg=self._crs_epsg
+                        )
+                        if merged_p is not None:
+                            res_dict["merged_geojson"] = str(merged_p)
+
             self.progress.emit("All selected products generated.", 100.0)
             self.finished_ok.emit(results)
         except Exception as exc:
@@ -260,6 +283,7 @@ class ProductsDialog(QDialog):
         self._crs_epsg = crs_epsg
         self._overlap_m = float(overlap_m)
         self._tile_size_m = float(tile_size_m) if tile_size_m is not None else None
+        self._merge_geojson = bool(tasks.pop("_merge_geojson", True))
         self._worker: Optional[_ProductsWorker] = None
         self._cnt_major_color: str = "#D97706"
         self._cnt_minor_color: str = "#94A3B8"
@@ -304,6 +328,14 @@ class ProductsDialog(QDialog):
         layout.addWidget(self._log)
 
         btn_row = QHBoxLayout()
+        self._chk_merge_gj = QCheckBox("Also write merged all_<product>.geojson (+ QGIS .qml) for 1-click overview")
+        self._chk_merge_gj.setChecked(True)
+        self._chk_merge_gj.setToolTip(
+            "Streams per-tile GeoJSONs into one combined file per product (zero extra RAM) "
+            "so you can drag a single pre-styled layer into QGIS."
+        )
+        btn_row.addWidget(self._chk_merge_gj)
+        btn_row.addStretch()
         self._run_btn = QPushButton("▶ Generate Selected Products")
         self._run_btn.setStyleSheet("QPushButton { font-weight: bold; padding: 6px 14px; }")
         self._run_btn.clicked.connect(self._on_run)
@@ -677,6 +709,8 @@ class ProductsDialog(QDialog):
         if not any(v["enabled"] for v in tasks.values()):
             QMessageBox.information(self, "No Products Selected", "Check at least one product tab to generate.")
             return
+
+        tasks["_merge_geojson"] = self._chk_merge_gj.isChecked()
 
         self._run_btn.setEnabled(False)
         self._log.clear()

@@ -2114,6 +2114,160 @@ def _trace_binary_polylines(
     return polylines
 
 
+def _stitch_collinear_polylines(
+    polylines: List[np.ndarray],
+    max_gap_m: float = 4.0,
+    max_angle_deg: float = 28.0,
+) -> List[np.ndarray]:
+    """
+    Bridge small collinear breaks between 2D polylines of the same semantic type.
+    Two endpoints are stitched only when they are within *max_gap_m* AND both
+    outward endpoint tangents align with the bridge direction within *max_angle_deg*
+    (preventing false bridges across parallel lines or T-junctions).
+    """
+    if len(polylines) < 2:
+        return polylines
+
+    cos_thresh = math.cos(math.radians(max_angle_deg))
+    chains: List[Optional[np.ndarray]] = [np.asarray(p, dtype=np.float64) for p in polylines if len(p) >= 2]
+
+    def _endpoint_tangent(arr: np.ndarray, at_end: bool) -> np.ndarray:
+        """Unit outward tangent pointing away from the polyline at start (False) or end (True)."""
+        k = min(3, len(arr) - 1)
+        v = (arr[-1] - arr[-1 - k]) if at_end else (arr[0] - arr[k])
+        n = float(math.hypot(v[0], v[1]))
+        return v / n if n > 1e-9 else np.array([0.0, 0.0])
+
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        # Build endpoint list: (chain_idx, is_end, x, y)
+        ep_meta: List[Tuple[int, bool]] = []
+        ep_xy: List[np.ndarray] = []
+        for idx, ch in enumerate(chains):
+            if ch is None or len(ch) < 2:
+                continue
+            ep_meta.append((idx, False))
+            ep_xy.append(ch[0])
+            ep_meta.append((idx, True))
+            ep_xy.append(ch[-1])
+        if len(ep_xy) < 2:
+            break
+
+        pts = np.asarray(ep_xy, dtype=np.float64)
+        tree = cKDTree(pts)
+        pairs = tree.query_pairs(r=max_gap_m, output_type="ndarray")
+        if len(pairs) == 0:
+            break
+
+        # Evaluate valid collinear candidates and sort by shortest gap
+        cands: List[Tuple[float, int, bool, int, bool]] = []
+        for a_i, b_i in pairs:
+            ci, ei = ep_meta[int(a_i)]
+            cj, ej = ep_meta[int(b_i)]
+            if ci == cj:
+                continue
+            pa = pts[int(a_i)]
+            pb = pts[int(b_i)]
+            bridge = pb - pa
+            dist = float(math.hypot(bridge[0], bridge[1]))
+            if dist < 1e-6:
+                cands.append((0.0, ci, ei, cj, ej))
+                continue
+            b_unit = bridge / dist
+            ta = _endpoint_tangent(chains[ci], ei)
+            tb = _endpoint_tangent(chains[cj], ej)
+            # Outward tangent at A must align with A->B, and outward tangent at B must align with B->A
+            if float(np.dot(ta, b_unit)) >= cos_thresh and float(np.dot(tb, -b_unit)) >= cos_thresh:
+                cands.append((dist, ci, ei, cj, ej))
+
+        if not cands:
+            break
+        cands.sort(key=lambda t: t[0])
+
+        used: set = set()
+        for _, ci, ei, cj, ej in cands:
+            if ci in used or cj in used or chains[ci] is None or chains[cj] is None:
+                continue
+            a_arr = chains[ci]
+            b_arr = chains[cj]
+            # Orient so A ends at the bridge and B starts at the bridge
+            if not ei:
+                a_arr = a_arr[::-1]
+            if ej:
+                b_arr = b_arr[::-1]
+            chains[ci] = np.vstack((a_arr, b_arr))
+            chains[cj] = None
+            used.add(ci)
+            used.add(cj)
+            merged_any = True
+
+    return [c for c in chains if c is not None and len(c) >= 2]
+
+
+def stream_merge_product_geojsons(
+    product_dir: str | Path,
+    pattern: str,
+    merged_stem: str,
+    crs_epsg: Optional[int] = None,
+) -> Optional[Path]:
+    """
+    Stream-merge per-tile GeoJSON files in *product_dir* matching *pattern*
+    into a single ``<merged_stem>.geojson`` (plus companion ``<merged_stem>.qml``
+    if a tile QML exists) without ever holding all tiles in RAM at once.
+    """
+    import shutil
+
+    pdir = Path(product_dir)
+    if not pdir.is_dir():
+        return None
+    out_gj = pdir / f"{merged_stem}.geojson"
+    tile_files = sorted(
+        p for p in pdir.glob(pattern)
+        if p.is_file() and p.name != out_gj.name
+    )
+    if not tile_files:
+        return None
+
+    first_feat = True
+    n_written = 0
+    with open(out_gj, "w", encoding="utf-8", buffering=4 * 1024 * 1024) as fout:
+        fout.write('{"type":"FeatureCollection"')
+        if crs_epsg:
+            fout.write(f',"crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::{int(crs_epsg)}"}}}}')
+        fout.write(',"features":[')
+        for fp in tile_files:
+            try:
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+                for feat in doc.get("features", []):
+                    if not first_feat:
+                        fout.write(",")
+                    fout.write(json.dumps(feat, separators=(",", ":")))
+                    first_feat = False
+                    n_written += 1
+            except Exception as exc:
+                logger.warning("Skipping %s during stream-merge: %s", fp.name, exc)
+        fout.write("]}\n")
+
+    if n_written == 0:
+        try:
+            out_gj.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+    # Copy first tile's companion QML style to <merged_stem>.qml so QGIS styles it automatically
+    qml_cands = sorted(p for p in pdir.glob("*.qml") if p.name != f"{merged_stem}.qml")
+    if qml_cands:
+        try:
+            shutil.copyfile(qml_cands[0], pdir / f"{merged_stem}.qml")
+        except OSError:
+            pass
+
+    logger.info("Stream-merged %d feature(s) from %d tile(s) into %s", n_written, len(tile_files), out_gj)
+    return out_gj
+
+
 def _write_breaklines_qml(path: Path) -> Path:
     """Write companion QGIS (.qml) style for Ridge (red-orange) vs Valley (cyan) breaklines."""
     qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
@@ -2224,6 +2378,9 @@ def extract_breaklines_tiled(
             ("valley", valley_mask, "BREAKLINE_VALLEY", "#06B6D4"),
         ):
             raw_lines = _trace_binary_polylines(bmask, xc, yc)
+            raw_lines = _stitch_collinear_polylines(
+                raw_lines, max_gap_m=max(3.5, res_actual * 7.0), max_angle_deg=28.0
+            )
             for chain_xy in raw_lines:
                 if len(chain_xy) < 2:
                     continue
