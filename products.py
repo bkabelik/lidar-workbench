@@ -1967,14 +1967,25 @@ def _hessian_breakline_masks(
     if np.count_nonzero(valid_g) < 36:
         return empty, empty, np.zeros((ny, nx), dtype=np.float64), np.zeros((ny, nx), dtype=np.float64)
 
-    # NaN-safe fill for derivative evaluation; erode valid mask to avoid artificial edge cliffs
+    # NaN-safe fill for derivative evaluation; erode valid mask past 2.5*max_sigma to eliminate edge-cliff artifacts
     z_med = float(np.nanmedian(grid_z))
     z_filled = np.where(valid_g, grid_z, z_med)
-    interior = binary_erosion(valid_g, iterations=3)
+    interior = binary_erosion(valid_g, iterations=6)
+    if not np.any(interior):
+        interior = binary_erosion(valid_g, iterations=2)
     if not np.any(interior):
         return empty, empty, np.zeros((ny, nx), dtype=np.float64), z_filled
 
-    gy0, gx0 = np.gradient(gaussian_filter(z_filled, sigma=0.7), res)
+    w_valid = valid_g.astype(np.float64)
+    z_zero = np.where(valid_g, grid_z, 0.0)
+
+    def _nan_safe_smooth(sig: float) -> np.ndarray:
+        den = gaussian_filter(w_valid, sigma=sig)
+        num = gaussian_filter(z_zero, sigma=sig)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(valid_g & (den > 1e-6), num / den, z_filled)
+
+    gy0, gx0 = np.gradient(_nan_safe_smooth(0.7), res)
     slope_deg = np.rad2deg(np.arctan(np.hypot(gx0, gy0)))
 
     # Multi-scale scale-normalized Hessian: detects both sharp road/bank edges (sigma=1) and alpine ridges/valleys (sigma=2.2)
@@ -1984,7 +1995,7 @@ def _hessian_breakline_masks(
     best_ny = np.zeros((ny, nx), dtype=np.float64)
 
     for sigma in (1.0, 2.2):
-        zs = gaussian_filter(z_filled, sigma=sigma)
+        zs = _nan_safe_smooth(sigma)
         zy, zx = np.gradient(zs, res)
         zxx = np.gradient(zx, res, axis=1)
         zyy = np.gradient(zy, res, axis=0)
@@ -2009,7 +2020,6 @@ def _hessian_breakline_masks(
 
         # Principal eigenvector (nx_v, ny_v) corresponding to lam1 (perpendicular to the breakline)
         theta = 0.5 * np.arctan2(2.0 * zxy, diff)
-        # theta gives eigenvector for l_plus; l_minus is orthogonal (+pi/2)
         ang = np.where(use_plus, theta, theta + 0.5 * math.pi)
         vx = np.cos(ang)
         vy = np.sin(ang)
@@ -2020,11 +2030,11 @@ def _hessian_breakline_masks(
         best_nx = np.where(better, vx, best_nx)
         best_ny = np.where(better, vy, best_ny)
 
-    # 1D Directional Non-Maximum Suppression along principal eigenvector +-1 px ONLY
+    # Strict 1-pixel 1D Directional Non-Maximum Suppression (> on + side, >= on - side prevents 2-px ribbons!)
     yy, xx = np.meshgrid(np.arange(ny, dtype=np.float64), np.arange(nx, dtype=np.float64), indexing="ij")
     p_mag = map_coordinates(best_mag, [yy + best_ny, xx + best_nx], order=1, mode="nearest")
     m_mag = map_coordinates(best_mag, [yy - best_ny, xx - best_nx], order=1, mode="nearest")
-    nms = interior & (best_mag >= p_mag) & (best_mag >= m_mag) & (best_mag > 1e-4)
+    nms = interior & (best_mag > p_mag) & (best_mag >= m_mag) & (best_mag > 1e-4)
 
     # Hysteresis thresholding separately for ridges (-1) and valleys (+1)
     def _hysteresis(sign_val: int) -> np.ndarray:
@@ -2116,24 +2126,39 @@ def _trace_binary_polylines(
 
 def _stitch_collinear_polylines(
     polylines: List[np.ndarray],
-    max_gap_m: float = 4.0,
-    max_angle_deg: float = 28.0,
+    max_gap_m: float = 2.5,
+    max_angle_deg: float = 20.0,
+    min_chain_len_m: float = 1.5,
 ) -> List[np.ndarray]:
     """
     Bridge small collinear breaks between 2D polylines of the same semantic type.
-    Two endpoints are stitched only when they are within *max_gap_m* AND both
-    outward endpoint tangents align with the bridge direction within *max_angle_deg*
-    (preventing false bridges across parallel lines or T-junctions).
+    Only stitches substantial chains (>= min_chain_len_m) whose endpoints are within
+    *max_gap_m* AND whose outward tangents align tightly with both the bridge vector
+    and each other (within *max_angle_deg*) — preventing hairpins or zig-zags.
     """
     if len(polylines) < 2:
         return polylines
 
     cos_thresh = math.cos(math.radians(max_angle_deg))
-    chains: List[Optional[np.ndarray]] = [np.asarray(p, dtype=np.float64) for p in polylines if len(p) >= 2]
+    chains: List[Optional[np.ndarray]] = []
+    short_chains: List[np.ndarray] = []
+    for p in polylines:
+        arr = np.asarray(p, dtype=np.float64)
+        if len(arr) < 2:
+            continue
+        diffs = np.diff(arr, axis=0)
+        plen = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+        if plen >= min_chain_len_m:
+            chains.append(arr)
+        else:
+            short_chains.append(arr)
+
+    if len(chains) < 2:
+        return [c for c in chains if c is not None] + short_chains
 
     def _endpoint_tangent(arr: np.ndarray, at_end: bool) -> np.ndarray:
         """Unit outward tangent pointing away from the polyline at start (False) or end (True)."""
-        k = min(3, len(arr) - 1)
+        k = min(4, len(arr) - 1)
         v = (arr[-1] - arr[-1 - k]) if at_end else (arr[0] - arr[k])
         n = float(math.hypot(v[0], v[1]))
         return v / n if n > 1e-9 else np.array([0.0, 0.0])
@@ -2141,7 +2166,6 @@ def _stitch_collinear_polylines(
     merged_any = True
     while merged_any:
         merged_any = False
-        # Build endpoint list: (chain_idx, is_end, x, y)
         ep_meta: List[Tuple[int, bool]] = []
         ep_xy: List[np.ndarray] = []
         for idx, ch in enumerate(chains):
@@ -2160,7 +2184,6 @@ def _stitch_collinear_polylines(
         if len(pairs) == 0:
             break
 
-        # Evaluate valid collinear candidates and sort by shortest gap
         cands: List[Tuple[float, int, bool, int, bool]] = []
         for a_i, b_i in pairs:
             ci, ei = ep_meta[int(a_i)]
@@ -2171,13 +2194,15 @@ def _stitch_collinear_polylines(
             pb = pts[int(b_i)]
             bridge = pb - pa
             dist = float(math.hypot(bridge[0], bridge[1]))
+            ta = _endpoint_tangent(chains[ci], ei)
+            tb = _endpoint_tangent(chains[cj], ej)
+            # Mutual tangent alignment check (prevents hairpins even when dist ~ 0!)
+            if float(np.dot(ta, -tb)) < cos_thresh:
+                continue
             if dist < 1e-6:
                 cands.append((0.0, ci, ei, cj, ej))
                 continue
             b_unit = bridge / dist
-            ta = _endpoint_tangent(chains[ci], ei)
-            tb = _endpoint_tangent(chains[cj], ej)
-            # Outward tangent at A must align with A->B, and outward tangent at B must align with B->A
             if float(np.dot(ta, b_unit)) >= cos_thresh and float(np.dot(tb, -b_unit)) >= cos_thresh:
                 cands.append((dist, ci, ei, cj, ej))
 
@@ -2191,7 +2216,6 @@ def _stitch_collinear_polylines(
                 continue
             a_arr = chains[ci]
             b_arr = chains[cj]
-            # Orient so A ends at the bridge and B starts at the bridge
             if not ei:
                 a_arr = a_arr[::-1]
             if ej:
@@ -2202,7 +2226,7 @@ def _stitch_collinear_polylines(
             used.add(cj)
             merged_any = True
 
-    return [c for c in chains if c is not None and len(c) >= 2]
+    return [c for c in chains if c is not None and len(c) >= 2] + short_chains
 
 
 def stream_merge_product_geojsons(
@@ -2361,7 +2385,7 @@ def _breaklines_tile_worker(args: tuple) -> Tuple[str, int, List[str]]:
     ):
         raw_lines = _trace_binary_polylines(bmask, xc, yc)
         raw_lines = _stitch_collinear_polylines(
-            raw_lines, max_gap_m=max(3.5, res_actual * 7.0), max_angle_deg=28.0
+            raw_lines, max_gap_m=max(2.0, res_actual * 4.5), max_angle_deg=20.0, min_chain_len_m=1.5
         )
         for chain_xy in raw_lines:
             if len(chain_xy) < 2:

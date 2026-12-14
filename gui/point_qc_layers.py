@@ -340,7 +340,7 @@ class VectorFeature:
 class VectorLayer:
     """High-performance vector layer for GeoJSON and ESRI Shapefiles."""
 
-    def __init__(self, file_path: Path | str, name: Optional[str] = None):
+    def __init__(self, file_path: Path | str, name: Optional[str] = None, defer_load: bool = False):
         self.file_path = Path(file_path).resolve()
         self.name = name or self.file_path.stem
         self.visible: bool = True
@@ -354,8 +354,34 @@ class VectorLayer:
 
         self.features: List[VectorFeature] = []
         self.bounds: Optional[Tuple[float, float, float, float]] = None
+        self._loaded: bool = False
+        self.extra_paths: List[Path] = []  # Optional additional tiled files for merged product layer
 
-        self.open()
+        if not defer_load:
+            self.open()
+
+    def ensure_loaded(self) -> bool:
+        """Lazily load vector features on first visibility enable."""
+        if self._loaded:
+            return True
+        ok = self.open()
+        if self.extra_paths:
+            for ep in self.extra_paths:
+                if ep.resolve() == self.file_path:
+                    continue
+                try:
+                    sub_vl = VectorLayer(ep, defer_load=False)
+                    self.features.extend(sub_vl.features)
+                except Exception as exc:
+                    logger.warning("Failed to load tiled product file %s: %s", ep, exc)
+            if self.features:
+                self.bounds = (
+                    min(f.bbox[0] for f in self.features),
+                    min(f.bbox[1] for f in self.features),
+                    max(f.bbox[2] for f in self.features),
+                    max(f.bbox[3] for f in self.features),
+                )
+        return ok
 
     def open(self) -> bool:
         """Parse vector file (GeoJSON or Shapefile) into features."""
@@ -381,6 +407,7 @@ class VectorLayer:
                 max_x = max(f.bbox[2] for f in self.features)
                 max_y = max(f.bbox[3] for f in self.features)
                 self.bounds = (min_x, min_y, max_x, max_y)
+            self._loaded = True
             return True
         except Exception as exc:
             logger.error("Failed to load vector layer %s: %s", self.file_path, exc)

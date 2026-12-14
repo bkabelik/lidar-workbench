@@ -549,16 +549,18 @@ class PointQCWindow(QMainWindow):
         self.groups: List[LayerGroup] = [
             LayerGroup("QC Rasters"),
             LayerGroup("Vector Grids"),
+            LayerGroup("Products"),
             LayerGroup("Basemaps"),
         ]
         self._tile_grid_layer: Optional[VectorLayer] = None
         self._active_raster_layer: Optional[RasterLayer] = None
+        self._3d_synced_keys: set = set()
 
         # OpenStreetMap basemap worker & layer
         self._osm_worker = OSMBasemapWorker(self)
         self._osm_worker.mosaic_ready.connect(self._on_osm_mosaic_ready)
         self._osm_layer = OSMBasemapLayer("OpenStreetMap", crs=self._detect_project_crs(), visible=False)
-        self.groups[2].add_layer(self._osm_layer)
+        self.groups[-1].add_layer(self._osm_layer)
 
         # Graphics item caches
         self._raster_items: Dict[str, pg.ImageItem] = {}
@@ -796,16 +798,12 @@ class PointQCWindow(QMainWindow):
             self._plot_widget.setVisible(True)
             self._qc_3d_container.setVisible(True)
             self._ensure_qc_view_3d()
-            if not self._qc_view_3d.has_geometry:
-                self._load_3d_qc_scene()
-                self._load_3d_qc_products()
+            self._sync_3d_layers()
         elif mode == "3d":
             self._plot_widget.setVisible(False)
             self._qc_3d_container.setVisible(True)
             self._ensure_qc_view_3d()
-            if not self._qc_view_3d.has_geometry:
-                self._load_3d_qc_scene()
-                self._load_3d_qc_products()
+            self._sync_3d_layers()
 
     def _load_3d_qc_scene(self) -> None:
         """Load up to 6 tiles (selected, visible in 2D viewport, or first project tiles) into 3D QC view."""
@@ -923,93 +921,152 @@ class PointQCWindow(QMainWindow):
         if paths:
             self.load_dropped_files([Path(p) for p in paths])
 
-    def _load_3d_qc_products(self) -> None:
-        """Auto-load generated 3D products (contours, breaklines, powerlines, clearance, hydrology, forestry, road markings, LOD1/LOD2) into 3D QC view."""
-        import json as _json
-        v3 = self._ensure_qc_view_3d()
+    def _sync_3d_layers(self) -> None:
+        """
+        Keep the 3D QC view strictly synchronized with the checked Vector/Product layers
+        in the left Layers panel so 2D and 3D always display the exact same enabled layers.
+        """
+        if self._qc_view_3d is None or not self._qc_3d_container.isVisible():
+            return
+        v3 = self._qc_view_3d
+        desired_keys: set = set()
+
+        for grp in self.groups:
+            for l in grp.get_all_layers():
+                if not isinstance(l, VectorLayer):
+                    continue
+                if "tile_grid" in l.name.lower():
+                    continue
+                key = f"vl_{l.file_path.as_posix()}"
+                if l.visible and grp.visible:
+                    desired_keys.add(key)
+                    if key not in self._3d_synced_keys:
+                        l.ensure_loaded()
+                        pls = []
+                        for feat in l.features:
+                            gt = feat.geom_type
+                            coords = feat.coordinates
+                            if gt == "LineString" and coords:
+                                pls.append(coords)
+                            elif gt == "MultiLineString" and coords:
+                                pls.extend(coords)
+                            elif gt == "Polygon" and coords and coords[0]:
+                                pls.append(coords[0])
+                            elif gt == "MultiPolygon" and coords:
+                                for pr in coords:
+                                    if pr and pr[0]:
+                                        pls.append(pr[0])
+                        if pls:
+                            c = tuple(ch / 255.0 for ch in l.line_color)
+                            v3.add_overlay_polylines(key, pls, color=c)
+                            self._3d_synced_keys.add(key)
+                else:
+                    if key in self._3d_synced_keys:
+                        v3.remove_overlay(key)
+                        self._3d_synced_keys.discard(key)
+
+        for old_k in list(self._3d_synced_keys - desired_keys):
+            v3.remove_overlay(old_k)
+            self._3d_synced_keys.discard(old_k)
+
+    def _discover_product_layers(self, populate_tree: bool = True) -> int:
+        """
+        Scan ``exports/products/`` and register each generated product as a
+        switchable, lazy-loaded layer in the ``Products`` group (unchecked by default
+        so startup stays instant and 2D/3D stay strictly synchronized).
+        """
         prod_dir = self.project_dir / "exports" / "products"
         if not prod_dir.is_dir():
             alt = self.project_dir / "products"
             if alt.is_dir():
                 prod_dir = alt
             else:
-                self.statusBar().showMessage(f"No products folder found at {prod_dir}", 4000)
-                return
+                return 0
 
-        def _find_prod_files(subdir: str, patterns: list[str]) -> list[Path]:
-            found: list[Path] = []
+        prod_grp = next((g for g in self.groups if g.name == "Products"), None)
+        if prod_grp is None:
+            prod_grp = LayerGroup("Products")
+            self.groups.insert(2, prod_grp)
+
+        existing_paths = {l.file_path.as_posix() for l in prod_grp.get_all_layers() if isinstance(l, VectorLayer)}
+
+        specs = [
+            ("Contours", "contours", "all_contours.geojson", "*_contours.geojson", (217, 119, 6)),
+            ("Breaklines", "breaklines", "all_breaklines.geojson", "*_breaklines.geojson", (239, 68, 68)),
+            ("Powerlines", "powerlines", "all_powerlines.geojson", "*_powerlines.geojson", (250, 204, 21)),
+            ("Powerline Clearance", "powerline_clearance", "all_clearance.geojson", "*_clearance.geojson", (249, 115, 22)),
+            ("Building Footprints", "buildings", "all_building_footprints.geojson", "*_building_footprints.geojson", (244, 63, 94)),
+            ("Road Markings", "road_markings", "all_road_markings.geojson", "*_road_markings.geojson", (255, 255, 255)),
+            ("Forestry / CHM", "forestry", "all_trees.geojson", "*_trees.geojson", (34, 197, 94)),
+            ("Hydrology", "hydrology", "all_hydrology.geojson", "*_hydrology.geojson", (14, 165, 233)),
+        ]
+
+        added = 0
+        for label, subdir, merged_name, tile_glob, rgb in specs:
             sub = prod_dir / subdir
-            for pat in patterns:
+            merged_fp = sub / merged_name if sub.is_dir() else prod_dir / merged_name
+            primary_fp: Optional[Path] = None
+            extra_fps: List[Path] = []
+            if merged_fp.is_file():
+                primary_fp = merged_fp
+            else:
+                cands = []
                 if sub.is_dir():
-                    found.extend(sorted(sub.glob(pat)))
-                found.extend(sorted(prod_dir.glob(pat)))
-            seen = set()
-            uniq = []
-            for p in found:
-                if p.is_file() and str(p) not in seen:
-                    seen.add(str(p))
-                    uniq.append(p)
-            return uniq
+                    cands = sorted(p for p in sub.glob(tile_glob) if p.is_file() and not p.name.startswith("all_"))
+                if not cands:
+                    legacy = prod_dir / tile_glob.replace("*_", "")
+                    if legacy.is_file():
+                        cands = [legacy]
+                if cands:
+                    primary_fp = cands[0]
+                    extra_fps = cands[1:]
 
-        loaded_layers = 0
+            if primary_fp is None or primary_fp.resolve().as_posix() in existing_paths:
+                continue
 
-        def _load_geojson_geoms(subdir: str, patterns: list[str], layer_name: str, color):
-            nonlocal loaded_layers
-            files = _find_prod_files(subdir, patterns)
-            if not files:
-                return
-            pls = []
-            for fp in files:
-                try:
-                    fc = _json.loads(fp.read_text(encoding="utf-8"))
-                    for feat in fc.get("features", []):
-                        geom = feat.get("geometry") or {}
-                        gtype = geom.get("type")
-                        coords = geom.get("coordinates") or []
-                        if gtype == "LineString" and coords:
-                            pls.append(coords)
-                        elif gtype == "MultiLineString" and coords:
-                            pls.extend(coords)
-                        elif gtype == "Polygon" and coords and coords[0]:
-                            pls.append(coords[0])
-                        elif gtype == "MultiPolygon" and coords:
-                            for pr in coords:
-                                if pr and pr[0]:
-                                    pls.append(pr[0])
-                except Exception as exc:
-                    logger.warning("Could not overlay %s in 3D QC: %s", fp.name, exc)
-            if pls:
-                v3.add_overlay_polylines(layer_name, pls, color=color)
-                loaded_layers += 1
+            vl = VectorLayer(primary_fp, name=label, defer_load=True)
+            vl.extra_paths = extra_fps
+            vl.visible = False        # Disabled by default on startup for instant load!
+            vl.show_labels = False
+            vl.line_color = rgb
+            vl.line_width = 1.5
+            prod_grp.add_layer(vl)
+            existing_paths.add(vl.file_path.as_posix())
+            added += 1
 
-        _load_geojson_geoms("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
-        _load_geojson_geoms("breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
-        _load_geojson_geoms("powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
-        _load_geojson_geoms("powerline_clearance", ["*_clearance.geojson"], "powerline_clearance", (0.94, 0.27, 0.27))
-        _load_geojson_geoms("hydrology", ["*_hydrology.geojson"], "hydrology", (0.05, 0.65, 0.91))
-        _load_geojson_geoms("road_markings", ["*_road_markings.geojson"], "road_markings", (1.0, 1.0, 1.0))
-        _load_geojson_geoms("forestry", ["*_trees.geojson"], "forestry", (0.13, 0.77, 0.37))
+        if added and populate_tree:
+            self._populate_tree()
+        return added
 
-        # Prefer LOD2 over LOD1 if both exist (supports tiled *_buildings_lod2.obj + legacy root)
-        lod2_files = _find_prod_files("buildings", ["*_buildings_lod2.obj", "buildings_lod2.obj"])
-        lod1_files = _find_prod_files("buildings", ["*_buildings_lod1.obj", "buildings_lod1.obj"])
-        if lod2_files:
-            for obj_p in lod2_files:
+    def _load_3d_qc_products(self) -> None:
+        """Refresh discovered product layers in the Layers panel and load 3D LOD OBJ meshes if present."""
+        added = self._discover_product_layers(populate_tree=True)
+        v3 = self._ensure_qc_view_3d()
+        self._sync_3d_layers()
+
+        prod_dir = self.project_dir / "exports" / "products"
+        if not prod_dir.is_dir():
+            prod_dir = self.project_dir / "products"
+        obj_count = 0
+        if prod_dir.is_dir():
+            bld_sub = prod_dir / "buildings"
+            lod2 = sorted(bld_sub.glob("*_buildings_lod2.obj")) if bld_sub.is_dir() else []
+            lod1 = sorted(bld_sub.glob("*_buildings_lod1.obj")) if bld_sub.is_dir() else []
+            for obj_p in (lod2 or lod1):
                 v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.88, 0.35, 0.25))
-            loaded_layers += 1
-        elif lod1_files:
-            for obj_p in lod1_files:
-                v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.85, 0.45, 0.25))
-            loaded_layers += 1
+                obj_count += 1
 
-        if loaded_layers:
-            self.statusBar().showMessage(f"Loaded {loaded_layers} product overlay group(s) into 3D QC view.", 5000)
-        else:
-            self.statusBar().showMessage(f"No product files found in {prod_dir}", 4000)
+        self.statusBar().showMessage(
+            f"Products refreshed ({added} new layer(s) in Layers panel — check any layer to show in 2D & 3D"
+            + (f", {obj_count} 3D building mesh(es) loaded" if obj_count else "")
+            + ").",
+            6000,
+        )
 
     def _clear_3d_qc_overlays(self) -> None:
         if self._qc_view_3d is not None:
             self._qc_view_3d.clear_product_overlays()
+        self._3d_synced_keys.clear()
 
     def _setup_left_dock(self) -> None:
         dock = QDockWidget("Point QC & Layers", self)
@@ -1441,6 +1498,7 @@ class PointQCWindow(QMainWindow):
         if isinstance(data, (RasterLayer, VectorLayer)):
             data.visible = is_checked
             self._render_all_layers()
+            self._sync_3d_layers()
             if isinstance(data, RasterLayer) and data == self._active_raster_layer:
                 self._update_legends(data if is_checked else None)
         elif isinstance(data, OSMBasemapLayer):
@@ -1467,6 +1525,7 @@ class PointQCWindow(QMainWindow):
             if hasattr(self, "_osm_layer") and data is self._get_osm_group():
                 self._osm_action.setChecked(is_checked and self._osm_layer.visible)
             self._render_all_layers()
+            self._sync_3d_layers()
             self._update_legends()
 
     def _update_presets_for_layer(self, layer: RasterLayer) -> None:
@@ -1998,6 +2057,9 @@ class PointQCWindow(QMainWindow):
                             t.hide()
                         continue
 
+                    # Lazily load features on first enable
+                    l.ensure_loaded()
+
                     # Create path item if not existing
                     empty_key = l.file_path.as_posix() + "_empty"
                     if path_item is None:
@@ -2015,7 +2077,8 @@ class PointQCWindow(QMainWindow):
                                 target_p.moveTo(pts[0][0], pts[0][1])
                                 for pt in pts[1:]:
                                     target_p.lineTo(pt[0], pt[1])
-                                target_p.closeSubpath()
+                                if f.geom_type in ("Polygon", "MultiPolygon"):
+                                    target_p.closeSubpath()
 
                         # Loaded tiles item
                         path_item = QGraphicsPathItem(painter_path_loaded)
@@ -2327,6 +2390,9 @@ class PointQCWindow(QMainWindow):
         grid_file = qc_dir / "vectors" / "tile_grid.geojson"
         if grid_file.exists():
             self.add_vector_layer(grid_file, group_name="Vector Grids")
+
+        # Register generated products in the Products group (unchecked & lazy-loaded for instant startup)
+        self._discover_product_layers(populate_tree=True)
 
         # Discover strips for strip diff combo
         if self.database:

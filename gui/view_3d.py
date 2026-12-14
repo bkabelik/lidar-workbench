@@ -648,6 +648,20 @@ class View3D(QWidget):
         if hasattr(self, "_product_geoms"):
             self._product_geoms.clear()
 
+    def remove_overlay(self, name: str) -> None:
+        """Remove a single named 3D product overlay without affecting other overlays or point cloud."""
+        if self._scene is None:
+            return
+        gname = name if str(name).startswith("_prod_") else f"_prod_{name}"
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+        except Exception:
+            pass
+        if hasattr(self, "_product_geoms") and gname in self._product_geoms:
+            self._product_geoms.remove(gname)
+        self._render()
+
     def clear_product_overlays(self) -> None:
         """Remove all 3D product overlays (breaklines, contours, powerlines, LOD meshes)."""
         if self._scene is None:
