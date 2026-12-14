@@ -957,16 +957,11 @@ class PointQCWindow(QMainWindow):
                 if l.visible and grp.visible:
                     desired_keys.add(key)
                     if key not in self._3d_synced_keys:
-                        # Handle 3D Building LOD OBJ mesh layers directly
+                        # Handle 3D Building LOD OBJ mesh layers as a single merged draw call
                         if getattr(l, "_is_obj_mesh_layer", False):
                             obj_paths = [l.file_path] + list(getattr(l, "extra_paths", []))
                             c = tuple(ch / 255.0 for ch in l.line_color)
-                            loaded_any = False
-                            for op in obj_paths:
-                                if op.is_file():
-                                    if v3.add_overlay_mesh_obj(f"{key}_{op.stem}", op, color=c):
-                                        loaded_any = True
-                            if loaded_any:
+                            if v3.add_overlay_meshes_obj(key, obj_paths, color=c):
                                 self._3d_synced_keys.add(key)
                             continue
                         l.ensure_loaded()
@@ -990,12 +985,7 @@ class PointQCWindow(QMainWindow):
                             self._3d_synced_keys.add(key)
                 else:
                     if key in self._3d_synced_keys:
-                        if getattr(l, "_is_obj_mesh_layer", False):
-                            obj_paths = [l.file_path] + list(getattr(l, "extra_paths", []))
-                            for op in obj_paths:
-                                v3.remove_overlay(f"{key}_{op.stem}")
-                        else:
-                            v3.remove_overlay(key)
+                        v3.remove_overlay(key)
                         self._3d_synced_keys.discard(key)
 
         for old_k in list(self._3d_synced_keys - desired_keys):

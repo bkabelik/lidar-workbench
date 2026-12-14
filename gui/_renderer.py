@@ -98,9 +98,10 @@ class _VisualizerSceneAdapter:
             except Exception:
                 pass
         self._geometries[name] = geom
-        first = len(self._geometries) == 1
         try:
-            self._vis.add_geometry(geom, reset_bounding_box=first)
+            # Always update Visualizer's bounding box so OpenGL near/far clipping
+            # planes expand to cover all added tiles/products (setup_camera restores exact view).
+            self._vis.add_geometry(geom, reset_bounding_box=True)
         except Exception:
             try:
                 self._vis.update_geometry(geom)

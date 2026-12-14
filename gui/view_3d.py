@@ -743,6 +743,69 @@ class View3D(QWidget):
         self._render()
         return True
 
+    def add_overlay_meshes_obj(self, name: str, obj_paths: list, color=(0.88, 0.35, 0.25)) -> bool:
+        """
+        Load and merge multiple 3D OBJ meshes (e.g. tiled LOD1/LOD2 buildings)
+        into a single TriangleMesh draw call with proper world centering & camera framing.
+        """
+        if self._scene is None or not HAS_OPEN3D or not obj_paths:
+            return False
+        from pathlib import Path
+        gname = f"_prod_{name}"
+        if not hasattr(self, "_product_geoms"):
+            self._product_geoms = []
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+
+            all_verts = []
+            all_tris = []
+            v_off = 0
+            for op in obj_paths:
+                p = Path(op)
+                if not p.is_file():
+                    continue
+                m = o3d.io.read_triangle_mesh(str(p))
+                if not m.has_vertices() or not m.has_triangles():
+                    continue
+                va = np.asarray(m.vertices, dtype=np.float64)
+                ta = np.asarray(m.triangles, dtype=np.int32)
+                all_verts.append(va)
+                all_tris.append(ta + v_off)
+                v_off += len(va)
+            if not all_verts:
+                return False
+
+            verts_w = np.vstack(all_verts)
+            tris_all = np.vstack(all_tris)
+            auto_fit = False
+            if self._world_offset is None:
+                self._world_offset = np.array([
+                    float(verts_w[:, 0].mean()), float(verts_w[:, 1].mean()), float(verts_w[:, 2].mean())
+                ])
+                auto_fit = True
+            verts_l = verts_w - self._world_offset
+
+            merged = o3d.geometry.TriangleMesh()
+            merged.vertices = o3d.utility.Vector3dVector(verts_l)
+            merged.triangles = o3d.utility.Vector3iVector(tris_all)
+            merged.compute_vertex_normals()
+            merged.paint_uniform_color(list(color))
+
+            mat = o3d_render.MaterialRecord()
+            mat.shader = "defaultLit"
+            mat.base_color = [float(color[0]), float(color[1]), float(color[2]), 0.88]
+            self._scene.add_geometry(gname, merged, mat)
+            if gname not in self._product_geoms:
+                self._product_geoms.append(gname)
+            if auto_fit:
+                self._fit_camera(verts_l[:, 0], verts_l[:, 1], verts_l[:, 2])
+            self._render()
+            return True
+        except Exception as exc:
+            logger.warning("Could not load merged 3D overlay meshes %s: %s", name, exc)
+            return False
+
     def add_overlay_mesh_obj(self, name: str, obj_path, color=(0.88, 0.35, 0.25)) -> bool:
         """Overlay a 3D OBJ mesh (e.g. LOD1/LOD2 buildings) onto the 3D view."""
         if self._scene is None or not HAS_OPEN3D:
@@ -1131,6 +1194,8 @@ class View3D(QWidget):
                 d = self._point_data
                 self._fit_camera(d["x"], d["y"], d["z"])
                 self._schedule_render()
+            else:
+                self.fit_scene_bounds()
             return True
         pan_step = 40.0
         if key == Qt.Key_Left:
