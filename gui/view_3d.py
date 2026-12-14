@@ -1349,17 +1349,17 @@ class View3D(QWidget):
             if auto_fit:
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
-            # Distance from camera eye determines LOD0 (high-detail CC0 GLB) vs LOD1 (low-poly)
-            eye = self._cam_eye
-            dist_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (lz + 0.5 * h - eye[2]) ** 2
-            lod_radius_sq = 300.0 ** 2
+            # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
+            # Always upgrade up to 1,000 trees closest to what the user is looking at (within 800 m of focus)
+            focus = self._cam_center
+            dist_sq = (lx - focus[0]) ** 2 + (ly - focus[1]) ** 2 + (lz + 0.5 * h - focus[2]) ** 2
+            lod_radius_sq = 800.0 ** 2
             high_mask = dist_sq <= lod_radius_sq
             if int(np.count_nonzero(high_mask)) > 1_000:
-                # Keep the 1,000 closest trees in LOD0 high-detail (~2M tris, super smooth)
                 near_idx = np.argpartition(dist_sq, 1_000)[:1_000]
                 high_mask = np.zeros(len(tx), dtype=bool)
                 high_mask[near_idx] = True
-            elif len(tx) <= 800:
+            elif len(tx) <= 1_000:
                 high_mask[:] = True
 
             low_mask = ~high_mask
@@ -1439,7 +1439,7 @@ class View3D(QWidget):
             self._scene.add_geometry(gname, mesh, mat)
             if gname not in self._product_geoms:
                 self._product_geoms.append(gname)
-            self._last_tree_lod_eye = self._cam_eye.copy()
+            self._last_tree_lod_center = self._cam_center.copy()
             self._render()
             return True
         except Exception as exc:
@@ -1450,8 +1450,8 @@ class View3D(QWidget):
         sources = getattr(self, "_tree_lod_sources", None)
         if not sources:
             return
-        last_eye = getattr(self, "_last_tree_lod_eye", None)
-        if last_eye is not None and float(np.linalg.norm(self._cam_eye - last_eye)) < 75.0:
+        last_ctr = getattr(self, "_last_tree_lod_center", None)
+        if last_ctr is not None and float(np.linalg.norm(self._cam_center - last_ctr)) < 40.0:
             return
         for name in list(sources.keys()):
             self._rebuild_tree_lod_mesh(name, auto_fit=False)
