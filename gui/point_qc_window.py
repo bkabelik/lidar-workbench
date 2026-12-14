@@ -848,35 +848,52 @@ class PointQCWindow(QMainWindow):
         if not prod_dir.is_dir():
             return
 
-        def _load_geojson_lines(fname: str, layer_name: str, color):
-            fp = prod_dir / fname
-            if not fp.is_file():
+        def _find_prod_files(subdir: str, patterns: list[str]) -> list[Path]:
+            found: list[Path] = []
+            sub = prod_dir / subdir
+            for pat in patterns:
+                if sub.is_dir():
+                    found.extend(sorted(sub.glob(pat)))
+                found.extend(sorted(prod_dir.glob(pat)))
+            # Deduplicate preserving order
+            seen = set()
+            uniq = []
+            for p in found:
+                if p.is_file() and str(p) not in seen:
+                    seen.add(str(p))
+                    uniq.append(p)
+            return uniq
+
+        def _load_geojson_lines(subdir: str, patterns: list[str], layer_name: str, color):
+            files = _find_prod_files(subdir, patterns)
+            if not files:
                 return
-            try:
-                fc = _json.loads(fp.read_text(encoding="utf-8"))
-                pls = []
-                for feat in fc.get("features", []):
-                    geom = feat.get("geometry") or {}
-                    if geom.get("type") == "LineString":
-                        pls.append(geom.get("coordinates", []))
-                    elif geom.get("type") == "MultiLineString":
-                        pls.extend(geom.get("coordinates", []))
-                if pls:
-                    v3.add_overlay_polylines(layer_name, pls, color=color)
-            except Exception as exc:
-                logger.warning("Could not overlay %s in 3D QC: %s", fname, exc)
+            pls = []
+            for fp in files:
+                try:
+                    fc = _json.loads(fp.read_text(encoding="utf-8"))
+                    for feat in fc.get("features", []):
+                        geom = feat.get("geometry") or {}
+                        if geom.get("type") == "LineString":
+                            pls.append(geom.get("coordinates", []))
+                        elif geom.get("type") == "MultiLineString":
+                            pls.extend(geom.get("coordinates", []))
+                except Exception as exc:
+                    logger.warning("Could not overlay %s in 3D QC: %s", fp.name, exc)
+            if pls:
+                v3.add_overlay_polylines(layer_name, pls, color=color)
 
-        _load_geojson_lines("contours.geojson", "contours", (0.75, 0.55, 0.25))
-        _load_geojson_lines("breaklines.geojson", "breaklines", (1.0, 0.2, 0.9))
-        _load_geojson_lines("powerlines.geojson", "powerlines", (1.0, 0.9, 0.1))
+        _load_geojson_lines("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
+        _load_geojson_lines("breaklines", ["breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
+        _load_geojson_lines("powerlines", ["powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
 
-        # Prefer LOD2 over LOD1 if both exist
-        lod2_obj = prod_dir / "buildings_lod2.obj"
-        lod1_obj = prod_dir / "buildings_lod1.obj"
-        if lod2_obj.is_file():
-            v3.add_overlay_mesh_obj("buildings_lod2", lod2_obj, color=(0.88, 0.35, 0.25))
-        elif lod1_obj.is_file():
-            v3.add_overlay_mesh_obj("buildings_lod1", lod1_obj, color=(0.85, 0.45, 0.25))
+        # Prefer LOD2 over LOD1 if both exist (check buildings/ subfolder then legacy root)
+        lod2_files = _find_prod_files("buildings", ["buildings_lod2.obj"])
+        lod1_files = _find_prod_files("buildings", ["buildings_lod1.obj"])
+        if lod2_files:
+            v3.add_overlay_mesh_obj("buildings_lod2", lod2_files[0], color=(0.88, 0.35, 0.25))
+        elif lod1_files:
+            v3.add_overlay_mesh_obj("buildings_lod1", lod1_files[0], color=(0.85, 0.45, 0.25))
 
     def _clear_3d_qc_overlays(self) -> None:
         if self._qc_view_3d is not None:

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, maximum_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter
 from scipy.optimize import curve_fit
 from scipy.spatial import cKDTree
 
@@ -36,13 +36,31 @@ def _build_dtm_grid(
     zs: np.ndarray,
     resolution: float = 1.0,
     smooth_sigma: float = 0.8,
+    max_gap_m: Optional[float] = None,
+    grid_origin: Optional[Tuple[float, float]] = None,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """
-    Fast vectorized cell-mean DTM grid with nearest-neighbor hole fill and optional Gaussian smoothing.
-    Returns ``(grid_z, x_centers, y_centers, x0, y0)`` where ``grid_z`` has shape ``(ny, nx)``.
+    Fast vectorized cell-mean DTM grid with bounded hole fill, NaN-safe Gaussian
+    smoothing, and optional master-grid snapping for seamless tiled contours.
+
+    When *max_gap_m* is provided (e.g. ``5.0``), cells farther than *max_gap_m*
+    from any real ground point remain ``NaN`` so contours stop cleanly at the
+    actual data footprint instead of extrapolating long straight lines into
+    empty corners.
     """
-    x0, x1 = float(xs.min()), float(xs.max())
-    y0, y1 = float(ys.min()), float(ys.max())
+    if bounds is not None:
+        x0, y0, x1, y1 = float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])
+    else:
+        x0, x1 = float(xs.min()), float(xs.max())
+        y0, y1 = float(ys.min()), float(ys.max())
+
+    # Snap origin to a global master grid when provided (ensures seamless tile edges)
+    if grid_origin is not None:
+        gx0, gy0 = float(grid_origin[0]), float(grid_origin[1])
+        x0 = gx0 + math.floor((x0 - gx0) / resolution) * resolution
+        y0 = gy0 + math.floor((y0 - gy0) / resolution) * resolution
+
     nx = max(4, int(math.ceil((x1 - x0) / resolution)) + 1)
     ny = max(4, int(math.ceil((y1 - y0) / resolution)) + 1)
     # Guard extreme grid sizes
@@ -52,28 +70,50 @@ def _build_dtm_grid(
         nx = max(4, int(math.ceil((x1 - x0) / resolution)) + 1)
         ny = max(4, int(math.ceil((y1 - y0) / resolution)) + 1)
 
+    in_box = (xs >= x0) & (xs <= x0 + nx * resolution) & (ys >= y0) & (ys <= y0 + ny * resolution)
+    if not np.all(in_box):
+        xs, ys, zs = xs[in_box], ys[in_box], zs[in_box]
+
     ix = np.clip(np.floor((xs - x0) / resolution).astype(np.int64), 0, nx - 1)
     iy = np.clip(np.floor((ys - y0) / resolution).astype(np.int64), 0, ny - 1)
     flat = iy * nx + ix
 
     sums = np.bincount(flat, weights=zs, minlength=nx * ny)
     cnts = np.bincount(flat, minlength=nx * ny)
-    valid = cnts > 0
+    valid_flat = cnts > 0
     grid = np.full(nx * ny, np.nan, dtype=np.float64)
-    grid[valid] = sums[valid] / cnts[valid]
+    grid[valid_flat] = sums[valid_flat] / cnts[valid_flat]
     grid = grid.reshape((ny, nx))
+    valid_2d = valid_flat.reshape((ny, nx))
 
-    # Nearest-neighbor fill for empty cells
-    if not np.all(valid):
-        vy, vx = np.where(~np.isnan(grid))
-        ny_idx, nx_idx = np.where(np.isnan(grid))
-        if len(vy) > 0 and len(ny_idx) > 0:
-            tree = cKDTree(np.column_stack((vx, vy)))
-            _, nn = tree.query(np.column_stack((nx_idx, ny_idx)), workers=-1)
-            grid[ny_idx, nx_idx] = grid[vy[nn], vx[nn]]
+    # Determine which cells are inside the allowed data footprint
+    if max_gap_m is not None and max_gap_m >= 0.0:
+        dist_m = distance_transform_edt(~valid_2d) * resolution
+        footprint = dist_m <= float(max_gap_m)
+    else:
+        footprint = np.ones((ny, nx), dtype=bool)
 
+    # Nearest-neighbor fill ONLY for interior holes within the footprint
+    fill_mask = (~valid_2d) & footprint
+    if np.any(fill_mask) and np.any(valid_2d):
+        vy, vx = np.where(valid_2d)
+        ny_idx, nx_idx = np.where(fill_mask)
+        tree = cKDTree(np.column_stack((vx, vy)))
+        _, nn = tree.query(np.column_stack((nx_idx, ny_idx)), workers=-1)
+        grid[ny_idx, nx_idx] = grid[vy[nn], vx[nn]]
+
+    # NaN-safe normalized Gaussian smoothing (never bleeds NaN or smooths against 0)
     if smooth_sigma > 0:
-        grid = gaussian_filter(grid, sigma=smooth_sigma)
+        if np.all(footprint):
+            grid = gaussian_filter(grid, sigma=smooth_sigma)
+        else:
+            w = footprint.astype(np.float64)
+            z_zero = np.where(footprint, grid, 0.0)
+            num = gaussian_filter(z_zero, sigma=smooth_sigma)
+            den = gaussian_filter(w, sigma=smooth_sigma)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                smoothed = np.where(footprint & (den > 1e-6), num / den, np.nan)
+            grid = smoothed
 
     x_centers = x0 + (np.arange(nx) + 0.5) * resolution
     y_centers = y0 + (np.arange(ny) + 0.5) * resolution
@@ -178,8 +218,405 @@ def _write_dxf_polylines(path: Path, polylines: Sequence[Tuple[str, np.ndarray]]
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# 1. Contour Lines
+# 1. Contour Lines (Masked DTM, Styled DXF/GeoJSON/QML, Tiled & Seamless)
 # ═══════════════════════════════════════════════════════════════════════
+
+def _hex_to_rgb24(hex_color: str) -> int:
+    """Convert '#RRGGBB' to 24-bit integer 0xRRGGBB for DXF group code 420."""
+    s = str(hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return 0xFFFFFF
+    try:
+        return int(s, 16)
+    except ValueError:
+        return 0xFFFFFF
+
+
+def _hex_to_aci(hex_color: str) -> int:
+    """Approximate AutoCAD Color Index (1-7) fallback for older CAD viewers."""
+    rgb = _hex_to_rgb24(hex_color)
+    r, g, b = (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255
+    palette = {
+        1: (255, 0, 0),
+        2: (255, 255, 0),
+        3: (0, 255, 0),
+        4: (0, 255, 255),
+        5: (0, 0, 255),
+        6: (255, 0, 255),
+        7: (255, 255, 255),
+        8: (128, 128, 128),
+        30: (255, 127, 0),
+    }
+    return min(palette, key=lambda k: (r - palette[k][0]) ** 2 + (g - palette[k][1]) ** 2 + (b - palette[k][2]) ** 2)
+
+
+def _mm_to_dxf_lineweight(width_mm: float) -> int:
+    """Snap line width in mm to the nearest valid DXF lineweight (hundredths of mm)."""
+    valid = (5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211)
+    target = int(round(max(0.05, float(width_mm)) * 100.0))
+    return min(valid, key=lambda v: abs(v - target))
+
+
+def _format_elev_label(z_val: float) -> str:
+    """Format contour elevation cleanly ('1250' instead of '1250.0', '1250.5' preserved)."""
+    if abs(z_val - round(z_val)) < 1e-4:
+        return str(int(round(z_val)))
+    return f"{z_val:.2f}".rstrip("0").rstrip(".")
+
+
+def _clip_segment_liang_barsky(
+    x0: float, y0: float, x1: float, y1: float,
+    xmin: float, ymin: float, xmax: float, ymax: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Exact Liang-Barsky 2D segment clipping against [xmin, xmax] x [ymin, ymax]."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - xmin), (dx, xmax - x0), (-dy, y0 - ymin), (dy, ymax - y0)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+
+
+def _clip_polyline_to_bbox(
+    seg: np.ndarray,
+    bbox: Tuple[float, float, float, float],
+) -> List[np.ndarray]:
+    """Clip a 2D polyline (N, 2) to an axis-aligned bbox, splitting cleanly at exits."""
+    xmin, ymin, xmax, ymax = bbox
+    pieces: List[np.ndarray] = []
+    current: List[Tuple[float, float]] = []
+
+    for i in range(len(seg) - 1):
+        x0, y0 = float(seg[i, 0]), float(seg[i, 1])
+        x1, y1 = float(seg[i + 1, 0]), float(seg[i + 1, 1])
+        clipped = _clip_segment_liang_barsky(x0, y0, x1, y1, xmin, ymin, xmax, ymax)
+        if clipped is None:
+            if len(current) >= 2:
+                pieces.append(np.asarray(current, dtype=np.float64))
+            current = []
+            continue
+        cx0, cy0, cx1, cy1 = clipped
+        if not current:
+            current.append((cx0, cy0))
+            current.append((cx1, cy1))
+        else:
+            px, py = current[-1]
+            if abs(px - cx0) > 1e-6 or abs(py - cy0) > 1e-6:
+                if len(current) >= 2:
+                    pieces.append(np.asarray(current, dtype=np.float64))
+                current = [(cx0, cy0), (cx1, cy1)]
+            else:
+                current.append((cx1, cy1))
+        # If the segment exited the box early, close this piece
+        if abs(cx1 - x1) > 1e-6 or abs(cy1 - y1) > 1e-6:
+            if len(current) >= 2:
+                pieces.append(np.asarray(current, dtype=np.float64))
+            current = []
+
+    if len(current) >= 2:
+        pieces.append(np.asarray(current, dtype=np.float64))
+    return pieces
+
+
+def _sample_label_placements(
+    coords_3d: np.ndarray,
+    spacing_m: float = 50.0,
+) -> List[Tuple[float, float, float, float]]:
+    """
+    Compute (x, y, z, angle_deg) label anchor points along a 3D polyline.
+    Places a label at the midpoint for short contours, or every *spacing_m*
+    along longer contours, always keeping text upright (-90 < angle <= +90).
+    """
+    if len(coords_3d) < 2:
+        return []
+    diffs = np.diff(coords_3d[:, :2], axis=0)
+    seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+    cum = np.concatenate(([0.0], np.cumsum(seg_lens)))
+    total_len = float(cum[-1])
+    if total_len < 1e-3:
+        return []
+
+    if total_len < spacing_m:
+        sample_ds = [total_len * 0.5]
+    else:
+        n_labels = max(1, int(total_len // spacing_m))
+        step = total_len / (n_labels + 1)
+        sample_ds = [step * (k + 1) for k in range(n_labels)]
+
+    out: List[Tuple[float, float, float, float]] = []
+    for d in sample_ds:
+        idx = int(np.searchsorted(cum, d, side="right")) - 1
+        idx = max(0, min(idx, len(seg_lens) - 1))
+        slen = float(seg_lens[idx])
+        frac = (d - float(cum[idx])) / slen if slen > 1e-9 else 0.0
+        p0 = coords_3d[idx]
+        p1 = coords_3d[idx + 1]
+        x = float(p0[0] + frac * (p1[0] - p0[0]))
+        y = float(p0[1] + frac * (p1[1] - p0[1]))
+        z = float(p0[2])
+        ang = math.degrees(math.atan2(float(p1[1] - p0[1]), float(p1[0] - p0[0])))
+        if ang > 90.0:
+            ang -= 180.0
+        elif ang <= -90.0:
+            ang += 180.0
+        out.append((x, y, z, ang))
+    return out
+
+
+def _write_dxf_contours(
+    path: Path,
+    polylines: Sequence[Tuple[str, np.ndarray, bool]],
+    major_color: str = "#D97706",
+    minor_color: str = "#94A3B8",
+    major_width_mm: float = 0.60,
+    minor_width_mm: float = 0.25,
+    label_major: bool = True,
+    label_minor: bool = False,
+    label_height_m: float = 1.5,
+    label_spacing_m: float = 50.0,
+) -> Path:
+    """
+    Write CAD-compliant DXF with styled Major/Minor layers (24-bit TrueColor +
+    lineweights) and optional upright tangent-aligned elevation TEXT labels.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    maj_rgb = _hex_to_rgb24(major_color)
+    min_rgb = _hex_to_rgb24(minor_color)
+    maj_aci = _hex_to_aci(major_color)
+    min_aci = _hex_to_aci(minor_color)
+    maj_lw = _mm_to_dxf_lineweight(major_width_mm)
+    min_lw = _mm_to_dxf_lineweight(minor_width_mm)
+
+    lines = [
+        "0", "SECTION", "2", "HEADER",
+        "9", "$ACADVER", "1", "AC1015",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "TABLES",
+        "0", "TABLE", "2", "LAYER", "70", "4",
+        # Major contour layer
+        "0", "LAYER", "2", "CONTOUR_MAJOR", "70", "0",
+        "62", str(maj_aci), "420", str(maj_rgb), "370", str(maj_lw), "6", "CONTINUOUS",
+        # Minor contour layer
+        "0", "LAYER", "2", "CONTOUR_MINOR", "70", "0",
+        "62", str(min_aci), "420", str(min_rgb), "370", str(min_lw), "6", "CONTINUOUS",
+        # Label layers
+        "0", "LAYER", "2", "CONTOUR_MAJOR_LABEL", "70", "0",
+        "62", str(maj_aci), "420", str(maj_rgb), "370", str(min_lw), "6", "CONTINUOUS",
+        "0", "LAYER", "2", "CONTOUR_MINOR_LABEL", "70", "0",
+        "62", str(min_aci), "420", str(min_rgb), "370", str(min_lw), "6", "CONTINUOUS",
+        "0", "ENDTAB",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "ENTITIES",
+    ]
+
+    for layer, coords, is_major in polylines:
+        if len(coords) < 2:
+            continue
+        rgb = maj_rgb if is_major else min_rgb
+        aci = maj_aci if is_major else min_aci
+        lw = maj_lw if is_major else min_lw
+        lines += [
+            "0", "POLYLINE", "8", str(layer),
+            "62", str(aci), "420", str(rgb), "370", str(lw),
+            "66", "1", "70", "8",
+        ]
+        for pt in coords:
+            z = float(pt[2]) if len(pt) >= 3 else 0.0
+            lines += [
+                "0", "VERTEX", "8", str(layer), "70", "32",
+                "10", f"{float(pt[0]):.4f}",
+                "20", f"{float(pt[1]):.4f}",
+                "30", f"{z:.4f}",
+            ]
+        lines += ["0", "SEQEND", "8", str(layer)]
+
+        if (is_major and label_major) or ((not is_major) and label_minor):
+            lbl_layer = "CONTOUR_MAJOR_LABEL" if is_major else "CONTOUR_MINOR_LABEL"
+            lbl_text = _format_elev_label(float(coords[0, 2]))
+            for lx, ly, lz, ang in _sample_label_placements(coords, spacing_m=label_spacing_m):
+                lines += [
+                    "0", "TEXT", "8", lbl_layer,
+                    "62", str(aci), "420", str(rgb),
+                    "10", f"{lx:.4f}", "20", f"{ly:.4f}", "30", f"{lz:.4f}",
+                    "40", f"{float(label_height_m):.3f}",
+                    "1", lbl_text,
+                    "50", f"{ang:.2f}",
+                    "72", "1", "73", "2",
+                    "11", f"{lx:.4f}", "21", f"{ly:.4f}", "31", f"{lz:.4f}",
+                ]
+
+    lines += ["0", "ENDSEC", "0", "EOF"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_contour_qml(
+    path: Path,
+    major_color: str = "#D97706",
+    minor_color: str = "#94A3B8",
+    major_width_mm: float = 0.60,
+    minor_width_mm: float = 0.25,
+    label_major: bool = True,
+    label_minor: bool = False,
+) -> Path:
+    """Write a companion QGIS (.qml) style with Major/Minor colors, widths, and curved labels."""
+    def _rgb_csv(hex_c: str) -> str:
+        v = _hex_to_rgb24(hex_c)
+        return f"{(v >> 16) & 255},{(v >> 8) & 255},{v & 255},255"
+
+    maj_rgba = _rgb_csv(major_color)
+    min_rgba = _rgb_csv(minor_color)
+    labeling_enabled = "1" if (label_major or label_minor) else "0"
+    if label_major and label_minor:
+        lbl_filter = "1"
+    elif label_major:
+        lbl_filter = "&quot;is_major&quot; = true"
+    elif label_minor:
+        lbl_filter = "&quot;is_major&quot; = false"
+    else:
+        lbl_filter = "0"
+
+    qml = f"""<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology|Labeling" labelsEnabled="{labeling_enabled}">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{{contour-rules}}">
+      <rule filter="&quot;is_major&quot; = true" key="{{major}}" symbol="0" label="Major Contour"/>
+      <rule filter="&quot;is_major&quot; = false" key="{{minor}}" symbol="1" label="Minor Contour"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="{maj_rgba}"/>
+            <Option name="line_width" type="QString" value="{major_width_mm:.2f}"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="{min_rgba}"/>
+            <Option name="line_width" type="QString" value="{minor_width_mm:.2f}"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+  <labeling type="rule-based">
+    <rules key="{{contour-label-rules}}">
+      <rule filter="{lbl_filter}" key="{{lbl-active}}" description="Contour Elevation">
+        <settings calloutType="simple">
+          <text-style fieldName="label" fontSize="9" fontFamily="Sans Serif" textColor="{maj_rgba}" isExpression="0">
+            <text-buffer bufferDraw="1" bufferSize="0.8" bufferColor="255,255,255,230"/>
+          </text-style>
+          <placement placement="3" repeatDistance="80" repeatDistanceUnits="MM"/>
+        </settings>
+      </rule>
+    </rules>
+  </labeling>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
+def _trace_contours_from_grid(
+    grid_z: np.ndarray,
+    xc: np.ndarray,
+    yc: np.ndarray,
+    interval: float,
+    major_every: int,
+    min_length: float,
+    major_color: str,
+    minor_color: str,
+    major_width_mm: float,
+    minor_width_mm: float,
+    label_major: bool,
+    label_minor: bool,
+    clip_bbox: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[List[dict], List[Tuple[str, np.ndarray, bool]], int]:
+    """Trace contour features + DXF polylines from a (possibly NaN-masked) DTM grid."""
+    if not np.any(np.isfinite(grid_z)):
+        return [], [], 0
+
+    z_min = math.floor(float(np.nanmin(grid_z)) / interval) * interval
+    z_max = math.ceil(float(np.nanmax(grid_z)) / interval) * interval
+    levels = np.arange(z_min, z_max + interval * 0.5, interval)
+    if len(levels) == 0:
+        return [], [], 0
+
+    import contourpy
+    cg = contourpy.contour_generator(x=xc, y=yc, z=grid_z)
+
+    features: List[dict] = []
+    dxf_lines: List[Tuple[str, np.ndarray, bool]] = []
+    major_step = interval * max(1, int(major_every))
+
+    for lvl_val in levels:
+        lvl_f = float(lvl_val)
+        segs = cg.lines(lvl_f)
+        is_major = abs((lvl_f / major_step) - round(lvl_f / major_step)) < 1e-4
+        layer = "CONTOUR_MAJOR" if is_major else "CONTOUR_MINOR"
+        color = major_color if is_major else minor_color
+        width_mm = major_width_mm if is_major else minor_width_mm
+        show_lbl = bool(label_major if is_major else label_minor)
+        lbl_str = _format_elev_label(lvl_f)
+
+        for seg in segs:
+            if len(seg) < 2:
+                continue
+            pieces = _clip_polyline_to_bbox(seg, clip_bbox) if clip_bbox is not None else [seg]
+            for piece in pieces:
+                if len(piece) < 2:
+                    continue
+                diffs = np.diff(piece, axis=0)
+                length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+                if length < min_length:
+                    continue
+                coords_3d = np.column_stack((piece[:, 0], piece[:, 1], np.full(len(piece), lvl_f)))
+                features.append({
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [
+                            [round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)]
+                            for p in coords_3d
+                        ],
+                    },
+                    "properties": {
+                        "elevation": round(lvl_f, 3),
+                        "label": lbl_str,
+                        "is_major": bool(is_major),
+                        "show_label": show_lbl,
+                        "stroke": color,
+                        "stroke-width": round(float(width_mm * 3.0), 2),
+                        "line_width_mm": round(float(width_mm), 2),
+                        "length_m": round(length, 2),
+                    },
+                })
+                dxf_lines.append((layer, coords_3d, is_major))
+
+    return features, dxf_lines, len(levels)
+
 
 def extract_contours(
     xs: np.ndarray,
@@ -192,75 +629,326 @@ def extract_contours(
     major_every: int = 5,
     min_length: float = 5.0,
     smooth_sigma: float = 0.8,
+    max_gap_m: Optional[float] = None,
+    major_color: str = "#D97706",
+    minor_color: str = "#94A3B8",
+    major_width_mm: float = 0.60,
+    minor_width_mm: float = 0.25,
+    label_major: bool = True,
+    label_minor: bool = False,
+    label_height_m: float = 1.5,
+    label_spacing_m: float = 50.0,
     crs_epsg: Optional[int] = None,
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
-    """Extract smoothed 3D contour lines from ground points (or all points)."""
+    """Extract smoothed, footprint-masked 3D contour lines (GeoJSON + styled DXF + QGIS QML)."""
     if progress_callback:
-        progress_callback("Building DTM grid for contours…", 15.0)
+        progress_callback("Building masked DTM grid for contours…", 15.0)
 
     if classifications is not None:
         gmask = (classifications == 2)
         if np.count_nonzero(gmask) >= 50:
             xs, ys, zs = xs[gmask], ys[gmask], zs[gmask]
 
-    grid_z, xc, yc, x0, y0 = _build_dtm_grid(xs, ys, zs, resolution=resolution, smooth_sigma=smooth_sigma)
-    z_min = math.floor(float(np.nanmin(grid_z)) / interval) * interval
-    z_max = math.ceil(float(np.nanmax(grid_z)) / interval) * interval
-    levels = np.arange(z_min, z_max + interval * 0.5, interval)
-    if len(levels) == 0:
-        return {"count": 0, "files": []}
+    gap_limit = float(max_gap_m) if max_gap_m is not None else max(4.0, resolution * 4.0)
+    grid_z, xc, yc, x0, y0 = _build_dtm_grid(
+        xs, ys, zs,
+        resolution=resolution,
+        smooth_sigma=smooth_sigma,
+        max_gap_m=gap_limit,
+    )
 
     if progress_callback:
-        progress_callback(f"Tracing {len(levels)} contour elevation levels…", 45.0)
+        progress_callback("Tracing contour elevation levels…", 45.0)
 
-    import contourpy
-    cg = contourpy.contour_generator(x=xc, y=yc, z=grid_z)
-
-    features: List[dict] = []
-    dxf_lines: List[Tuple[str, np.ndarray]] = []
-    major_step = interval * max(1, int(major_every))
-
-    for lvl_val in levels:
-        segs = cg.lines(float(lvl_val))
-        is_major = abs((lvl_val / major_step) - round(lvl_val / major_step)) < 1e-4
-        layer = "CONTOUR_MAJOR" if is_major else "CONTOUR_MINOR"
-        for seg in segs:
-            if len(seg) < 2:
-                continue
-            diffs = np.diff(seg, axis=0)
-            length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
-            if length < min_length:
-                continue
-            coords_3d = np.column_stack((seg[:, 0], seg[:, 1], np.full(len(seg), float(lvl_val))))
-            features.append({
-                "type": "Feature",
-                "geometry": {
-                    "type": "LineString",
-                    "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
-                },
-                "properties": {
-                    "elevation": round(float(lvl_val), 3),
-                    "is_major": bool(is_major),
-                    "length_m": round(length, 2),
-                },
-            })
-            dxf_lines.append((layer, coords_3d))
+    features, dxf_lines, n_levels = _trace_contours_from_grid(
+        grid_z, xc, yc,
+        interval=interval,
+        major_every=major_every,
+        min_length=min_length,
+        major_color=major_color,
+        minor_color=minor_color,
+        major_width_mm=major_width_mm,
+        minor_width_mm=minor_width_mm,
+        label_major=label_major,
+        label_minor=label_minor,
+    )
+    if not features:
+        return {"count": 0, "levels": n_levels, "files": []}
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     gj_path = _write_geojson(out_path / "contours.geojson", features, crs_epsg=crs_epsg)
-    dxf_path = _write_dxf_polylines(out_path / "contours.dxf", dxf_lines)
+    dxf_path = _write_dxf_contours(
+        out_path / "contours.dxf",
+        dxf_lines,
+        major_color=major_color,
+        minor_color=minor_color,
+        major_width_mm=major_width_mm,
+        minor_width_mm=minor_width_mm,
+        label_major=label_major,
+        label_minor=label_minor,
+        label_height_m=label_height_m,
+        label_spacing_m=label_spacing_m,
+    )
+    qml_path = _write_contour_qml(
+        out_path / "contours.qml",
+        major_color=major_color,
+        minor_color=minor_color,
+        major_width_mm=major_width_mm,
+        minor_width_mm=minor_width_mm,
+        label_major=label_major,
+        label_minor=label_minor,
+    )
 
     if progress_callback:
         progress_callback(f"Generated {len(features)} contour lines.", 100.0)
 
     return {
         "count": len(features),
-        "levels": len(levels),
+        "levels": n_levels,
         "geojson": str(gj_path),
         "dxf": str(dxf_path),
-        "files": [str(gj_path), str(dxf_path)],
+        "qml": str(qml_path),
+        "files": [str(gj_path), str(dxf_path), str(qml_path)],
+    }
+
+
+def _load_ground_points_in_bbox(
+    las_path: Path,
+    bbox: Tuple[float, float, float, float],
+    ground_only: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Memory-efficient buffered reader that extracts ONLY (x, y, z) inside *bbox*
+    (and optionally ASPRS class 2 ground points) from a single LAS/LAZ file.
+    """
+    import laspy
+
+    xmin, ymin, xmax, ymax = bbox
+    with open(las_path, "rb", buffering=8 * 1024 * 1024) as fin:
+        with laspy.open(fin) as reader:
+            las = reader.read()
+
+    if len(las.points) == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty
+
+    x_scale, y_scale = float(las.header.scales[0]), float(las.header.scales[1])
+    x_off, y_off = float(las.header.offsets[0]), float(las.header.offsets[1])
+    ix_lo = int(math.floor((xmin - x_off) / x_scale))
+    ix_hi = int(math.ceil((xmax - x_off) / x_scale))
+    iy_lo = int(math.floor((ymin - y_off) / y_scale))
+    iy_hi = int(math.ceil((ymax - y_off) / y_scale))
+
+    mask = (las.X >= ix_lo) & (las.X <= ix_hi) & (las.Y >= iy_lo) & (las.Y <= iy_hi)
+    if ground_only and hasattr(las, "classification"):
+        gmask = mask & (np.asarray(las.classification, dtype=np.uint8) == 2)
+        if np.count_nonzero(gmask) >= 10:
+            mask = gmask
+
+    if not np.any(mask):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty
+
+    xs = las.X[mask].astype(np.float64) * x_scale + x_off
+    ys = las.Y[mask].astype(np.float64) * y_scale + y_off
+    zs = las.Z[mask].astype(np.float64) * float(las.header.scales[2]) + float(las.header.offsets[2])
+    return xs, ys, zs
+
+
+def extract_contours_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 1.0,
+    interval: float = 1.0,
+    major_every: int = 5,
+    min_length: float = 5.0,
+    smooth_sigma: float = 0.8,
+    max_gap_m: Optional[float] = None,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    major_color: str = "#D97706",
+    minor_color: str = "#94A3B8",
+    major_width_mm: float = 0.60,
+    minor_width_mm: float = 0.25,
+    label_major: bool = True,
+    label_minor: bool = False,
+    label_height_m: float = 1.5,
+    label_spacing_m: float = 50.0,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Memory-bounded, tile-by-tile seamless contour generator.
+
+    For each tile:
+      1. Loads ground points from the tile + only the thin neighbor border strips
+         intersecting its buffered bbox (never loads the whole project into RAM).
+      2. Builds a master-grid-aligned, NaN-masked DTM so contours stop cleanly at
+         the real data boundary and align seamlessly across tile edges.
+      3. Clips contours to the tile's non-overlapping core bbox.
+      4. Exports per-tile ``{tile_id}_contours.geojson``, ``{tile_id}_contours.dxf``,
+         and ``{tile_id}_contours.qml`` into ``<out_dir>/contours/``.
+    """
+    from .export_manager import compute_core_bbox
+
+    tiles_dir = tile_manager._pm.tiles_dir
+    if tiles_dir is None:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    # Collect spatial index of ALL non-noise project tiles (so neighbors are found even if only 1 tile is selected)
+    all_tiles = tile_manager._db.get_all_tiles()
+    tile_index: Dict[str, Tuple[Path, Tuple[float, float, float, float]]] = {}
+    for t in all_tiles:
+        tid = str(t["id"])
+        if str(t.get("status", "")).upper() == "NOISE" or "_noise" in tid.lower():
+            continue
+        las_p = tiles_dir / t["filename"]
+        if not las_p.is_file():
+            continue
+        b = (
+            float(t["bbox_min_x"]), float(t["bbox_min_y"]),
+            float(t["bbox_max_x"]), float(t["bbox_max_y"]),
+        )
+        tile_index[tid] = (las_p, b)
+
+    target_ids = [str(tid) for tid in tile_ids if str(tid) in tile_index]
+    if not target_ids:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    global_bbox = (
+        min(b[0] for _, b in tile_index.values()),
+        min(b[1] for _, b in tile_index.values()),
+        max(b[2] for _, b in tile_index.values()),
+        max(b[3] for _, b in tile_index.values()),
+    )
+    master_origin = (global_bbox[0], global_bbox[1])
+
+    gap_limit = float(max_gap_m) if max_gap_m is not None else max(4.0, resolution * 4.0)
+    # Buffer around core bbox so smoothing & hole fill see identical context on both sides of a tile edge
+    buf_m = max(10.0, float(overlap_m), gap_limit + resolution * (4.0 * max(1.0, smooth_sigma) + 2.0))
+
+    contours_dir = Path(out_dir) / "contours"
+    contours_dir.mkdir(parents=True, exist_ok=True)
+
+    written_files: List[str] = []
+    total_lines = 0
+    tiles_exported = 0
+    n_targets = len(target_ids)
+
+    for idx, tid in enumerate(target_ids):
+        if progress_callback:
+            progress_callback(
+                f"Contours tile {idx + 1}/{n_targets} ({tid})…",
+                5.0 + 92.0 * (idx / max(1, n_targets)),
+            )
+
+        las_p, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0
+            else raw_bbox
+        )
+        buf_bbox = (
+            core_bbox[0] - buf_m,
+            core_bbox[1] - buf_m,
+            core_bbox[2] + buf_m,
+            core_bbox[3] + buf_m,
+        )
+
+        # Gather ground points from this tile + only neighbor strips intersecting buf_bbox
+        xs_parts: List[np.ndarray] = []
+        ys_parts: List[np.ndarray] = []
+        zs_parts: List[np.ndarray] = []
+        for n_tid, (n_path, n_bbox) in tile_index.items():
+            if (
+                n_bbox[2] < buf_bbox[0] or n_bbox[0] > buf_bbox[2]
+                or n_bbox[3] < buf_bbox[1] or n_bbox[1] > buf_bbox[3]
+            ):
+                continue
+            px, py, pz = _load_ground_points_in_bbox(n_path, buf_bbox, ground_only=True)
+            if len(px) > 0:
+                xs_parts.append(px)
+                ys_parts.append(py)
+                zs_parts.append(pz)
+
+        if not xs_parts:
+            continue
+
+        xs = np.concatenate(xs_parts)
+        ys = np.concatenate(ys_parts)
+        zs = np.concatenate(zs_parts)
+        if len(xs) < 10:
+            continue
+
+        grid_z, xc, yc, _, _ = _build_dtm_grid(
+            xs, ys, zs,
+            resolution=resolution,
+            smooth_sigma=smooth_sigma,
+            max_gap_m=gap_limit,
+            grid_origin=master_origin,
+            bounds=buf_bbox,
+        )
+        # Immediately release point arrays before tracing/writing
+        del xs, ys, zs, xs_parts, ys_parts, zs_parts
+
+        features, dxf_lines, _ = _trace_contours_from_grid(
+            grid_z, xc, yc,
+            interval=interval,
+            major_every=major_every,
+            min_length=min_length,
+            major_color=major_color,
+            minor_color=minor_color,
+            major_width_mm=major_width_mm,
+            minor_width_mm=minor_width_mm,
+            label_major=label_major,
+            label_minor=label_minor,
+            clip_bbox=core_bbox,
+        )
+        del grid_z
+
+        if not features:
+            continue
+
+        gj_p = _write_geojson(contours_dir / f"{tid}_contours.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_contours(
+            contours_dir / f"{tid}_contours.dxf",
+            dxf_lines,
+            major_color=major_color,
+            minor_color=minor_color,
+            major_width_mm=major_width_mm,
+            minor_width_mm=minor_width_mm,
+            label_major=label_major,
+            label_minor=label_minor,
+            label_height_m=label_height_m,
+            label_spacing_m=label_spacing_m,
+        )
+        qml_p = _write_contour_qml(
+            contours_dir / f"{tid}_contours.qml",
+            major_color=major_color,
+            minor_color=minor_color,
+            major_width_mm=major_width_mm,
+            minor_width_mm=minor_width_mm,
+            label_major=label_major,
+            label_minor=label_minor,
+        )
+        written_files.extend([str(gj_p), str(dxf_p), str(qml_p)])
+        total_lines += len(features)
+        tiles_exported += 1
+
+    if progress_callback:
+        progress_callback(
+            f"Generated {total_lines} contour lines across {tiles_exported} tile(s).",
+            100.0,
+        )
+
+    return {
+        "count": total_lines,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(contours_dir),
+        "files": written_files,
     }
 
 

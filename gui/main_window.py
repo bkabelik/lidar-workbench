@@ -1772,8 +1772,18 @@ class MainWindow(QMainWindow):
             return
         out_dir = self._pm.exports_dir / "products"
         crs_epsg = self._pm.metadata.get("crs_epsg")
+        overlap_m = float(self._pm.metadata.get("tile_overlap_m", 0.0) or 0.0)
+        tile_size_m = float(self._pm.metadata.get("tile_size_m", 200.0) or 200.0)
         from .products_dialog import ProductsDialog
-        dlg = ProductsDialog(self._tm, tile_ids, out_dir, crs_epsg=crs_epsg, parent=self)
+        dlg = ProductsDialog(
+            self._tm,
+            tile_ids,
+            out_dir,
+            crs_epsg=crs_epsg,
+            overlap_m=overlap_m,
+            tile_size_m=tile_size_m,
+            parent=self,
+        )
         dlg.exec()
 
     def _on_processing_analysis(self) -> None:

@@ -189,21 +189,43 @@ class CloudPublishDialog(QDialog):
         prod_layout = QVBoxLayout(prod_group)
         prod_dir = (self._pm.exports_dir / "products") if (self._pm and self._pm.exports_dir) else None
 
-        def _make_prod_chk(label: str, files: list[str]) -> QCheckBox:
-            found = [f for f in files if prod_dir is not None and (prod_dir / f).is_file()]
-            suffix = f" ({', '.join(found)})" if found else " — not generated yet"
+        def _discover_prod_files(subdir: str, patterns: list[str]) -> list[Path]:
+            if prod_dir is None or not prod_dir.is_dir():
+                return []
+            found: list[Path] = []
+            sub = prod_dir / subdir
+            for pat in patterns:
+                if sub.is_dir():
+                    found.extend(sorted(sub.glob(pat)))
+                found.extend(sorted(prod_dir.glob(pat)))
+            seen = set()
+            uniq: list[Path] = []
+            for p in found:
+                if p.is_file() and str(p) not in seen:
+                    seen.add(str(p))
+                    uniq.append(p)
+            return uniq
+
+        def _make_prod_chk(label: str, subdir: str, patterns: list[str]) -> QCheckBox:
+            found = _discover_prod_files(subdir, patterns)
+            if len(found) > 4:
+                suffix = f" ({len(found)} files in {subdir}/)"
+            elif found:
+                suffix = f" ({', '.join(p.name for p in found)})"
+            else:
+                suffix = " — not generated yet"
             chk = QCheckBox(f"{label}{suffix}")
             chk.setChecked(bool(found))
             chk.setEnabled(bool(found))
             prod_layout.addWidget(chk)
             return chk
 
-        self._chk_prod_contours = _make_prod_chk("Contour Lines", ["contours.geojson", "contours.dxf"])
-        self._chk_prod_breaklines = _make_prod_chk("Breaklines (3D)", ["breaklines.geojson", "breaklines.dxf"])
-        self._chk_prod_footprints = _make_prod_chk("Building Footprints", ["building_footprints.geojson"])
-        self._chk_prod_lods = _make_prod_chk("3D Buildings (LOD1 / LOD2)", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"])
-        self._chk_prod_powerlines = _make_prod_chk("Powerlines & Poles (3D Catenary)", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"])
-        self._chk_prod_volume = _make_prod_chk("Volume Calculation Report", ["volume_report.json", "volume_report.csv"])
+        self._chk_prod_contours = _make_prod_chk("Contour Lines", "contours", ["*_contours.geojson", "*_contours.dxf", "*_contours.qml", "contours.geojson", "contours.dxf", "contours.qml"])
+        self._chk_prod_breaklines = _make_prod_chk("Breaklines (3D)", "breaklines", ["breaklines.geojson", "breaklines.dxf"])
+        self._chk_prod_footprints = _make_prod_chk("Building Footprints", "buildings", ["building_footprints.geojson"])
+        self._chk_prod_lods = _make_prod_chk("3D Buildings (LOD1 / LOD2)", "buildings", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"])
+        self._chk_prod_powerlines = _make_prod_chk("Powerlines & Poles (3D Catenary)", "powerlines", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"])
+        self._chk_prod_volume = _make_prod_chk("Volume Calculation Report", "volume", ["volume_report.json", "volume_report.csv"])
         layout.addWidget(prod_group)
 
         # ── QGIS & External GIS Assets Group ─────────────────────────
@@ -617,19 +639,30 @@ class CloudPublishDialog(QDialog):
         )
         if prod_dir and prod_dir.is_dir() and read_vector_to_wgs84_geojson:
             _prod_vec_specs = [
-                (self._chk_prod_contours, "contours.geojson", "Contours", {"stroke": "#b45309", "stroke-width": 1.5}),
-                (self._chk_prod_breaklines, "breaklines.geojson", "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
-                (self._chk_prod_footprints, "building_footprints.geojson", "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
-                (self._chk_prod_powerlines, "powerlines.geojson", "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
+                (self._chk_prod_contours, "contours", ["*_contours.geojson", "contours.geojson"], "Contours", {"stroke": "#d97706", "stroke-width": 1.5}),
+                (self._chk_prod_breaklines, "breaklines", ["breaklines.geojson"], "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
+                (self._chk_prod_footprints, "buildings", ["building_footprints.geojson"], "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
+                (self._chk_prod_powerlines, "powerlines", ["powerlines.geojson"], "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
             ]
-            for chk, fname, lname, style in _prod_vec_specs:
-                fp = prod_dir / fname
-                if chk.isChecked() and fp.is_file():
+            for chk, subdir, pats, lname, style in _prod_vec_specs:
+                if not chk.isChecked():
+                    continue
+                sub = prod_dir / subdir
+                fps = []
+                for pat in pats:
+                    if sub.is_dir():
+                        fps.extend(sorted(sub.glob(pat)))
+                    fps.extend(sorted(prod_dir.glob(pat)))
+                seen_fp = set()
+                for fp in fps:
+                    if not fp.is_file() or str(fp) in seen_fp:
+                        continue
+                    seen_fp.add(str(fp))
                     try:
                         fc = read_vector_to_wgs84_geojson(fp, source_crs=src_crs_str, style=style, layer_name=lname)
                         all_vector_features.extend(fc.get("features", []))
                     except Exception as e:
-                        logger.warning("Error reading product vector %s: %s", fname, e)
+                        logger.warning("Error reading product vector %s: %s", fp.name, e)
 
         vectors_geojson_bytes = b""
         if all_vector_features:
@@ -734,23 +767,32 @@ class CloudPublishDialog(QDialog):
             # Selected derived products (uploaded to server products/ folder)
             if prod_dir and prod_dir.is_dir():
                 _prod_uploads = [
-                    (self._chk_prod_contours, "contours", ["contours.geojson", "contours.dxf"]),
-                    (self._chk_prod_breaklines, "breaklines", ["breaklines.geojson", "breaklines.dxf"]),
-                    (self._chk_prod_footprints, "buildings_footprints", ["building_footprints.geojson"]),
-                    (self._chk_prod_lods, "buildings_lod", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
-                    (self._chk_prod_powerlines, "powerlines", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
-                    (self._chk_prod_volume, "volume_report", ["volume_report.json", "volume_report.csv"]),
+                    (self._chk_prod_contours, "contours", "contours", ["*_contours.geojson", "*_contours.dxf", "*_contours.qml", "contours.geojson", "contours.dxf", "contours.qml"]),
+                    (self._chk_prod_breaklines, "breaklines", "breaklines", ["breaklines.geojson", "breaklines.dxf"]),
+                    (self._chk_prod_footprints, "buildings_footprints", "buildings", ["building_footprints.geojson"]),
+                    (self._chk_prod_lods, "buildings_lod", "buildings", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
+                    (self._chk_prod_powerlines, "powerlines", "powerlines", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
+                    (self._chk_prod_volume, "volume_report", "volume", ["volume_report.json", "volume_report.csv"]),
                 ]
-                for chk, atype, fnames in _prod_uploads:
+                for chk, atype, subdir, pats in _prod_uploads:
                     if not chk.isChecked():
                         continue
-                    for fn in fnames:
-                        fp = prod_dir / fn
-                        if fp.is_file():
-                            mime = "application/geo+json" if fn.endswith(".geojson") else (
-                                "application/json" if fn.endswith(".json") else "application/octet-stream"
-                            )
-                            upload_tasks.append((f"Product {fn}", atype, fn, fp, mime, 180, False))
+                    sub = prod_dir / subdir
+                    fps = []
+                    for pat in pats:
+                        if sub.is_dir():
+                            fps.extend(sorted(sub.glob(pat)))
+                        fps.extend(sorted(prod_dir.glob(pat)))
+                    seen_u = set()
+                    for fp in fps:
+                        if not fp.is_file() or str(fp) in seen_u:
+                            continue
+                        seen_u.add(str(fp))
+                        fn = fp.name
+                        mime = "application/geo+json" if fn.endswith(".geojson") else (
+                            "application/json" if fn.endswith(".json") else "application/octet-stream"
+                        )
+                        upload_tasks.append((f"Product {fn}", atype, fn, fp, mime, 180, False))
 
             if self._chk_las.isChecked() and tiles:
                 is_ent = (self._lic.plan in ("enterprise", "pro")) or getattr(self._lic, "is_admin", False)

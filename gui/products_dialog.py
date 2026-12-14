@@ -17,8 +17,10 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -54,6 +56,8 @@ class _ProductsWorker(QThread):
         out_dir: Path,
         tasks: Dict[str, dict],
         crs_epsg: Optional[int] = None,
+        overlap_m: float = 0.0,
+        tile_size_m: Optional[float] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -62,61 +66,81 @@ class _ProductsWorker(QThread):
         self._out_dir = out_dir
         self._tasks = tasks
         self._crs_epsg = crs_epsg
+        self._overlap_m = float(overlap_m)
+        self._tile_size_m = float(tile_size_m) if tile_size_m is not None else None
 
     def run(self):
         try:
-            self.progress.emit(f"Loading points from {len(self._tile_ids)} tile(s)…", 5.0)
-            xs_list, ys_list, zs_list, cls_list = [], [], [], []
-            for idx, tid in enumerate(self._tile_ids):
-                d = self._tm.load_tile_points_full(tid)
-                if not d or len(d.get("x", [])) == 0:
-                    continue
-                xs_list.append(d["x"])
-                ys_list.append(d["y"])
-                zs_list.append(d["z"])
-                cls_list.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
-                self.progress.emit(
-                    f"Loaded tile {idx + 1}/{len(self._tile_ids)} ({tid})…",
-                    5.0 + 20.0 * ((idx + 1) / max(1, len(self._tile_ids))),
-                )
-
-            if not xs_list:
-                self.failed.emit("No points found in the selected tiles.")
-                return
-
-            xs = np.concatenate(xs_list)
-            ys = np.concatenate(ys_list)
-            zs = np.concatenate(zs_list)
-            cls = np.concatenate(cls_list)
-
-            results: Dict[str, Any] = {}
             enabled = [(k, v) for k, v in self._tasks.items() if v.get("enabled")]
             if not enabled:
                 self.failed.emit("Please enable at least one product to generate.")
                 return
 
+            results: Dict[str, Any] = {}
+            need_full_points = any(k != "contours" for k, _ in enabled)
+
+            xs = ys = zs = cls = None
+            if need_full_points:
+                self.progress.emit(f"Loading points from {len(self._tile_ids)} tile(s)…", 5.0)
+                xs_list, ys_list, zs_list, cls_list = [], [], [], []
+                for idx, tid in enumerate(self._tile_ids):
+                    d = self._tm.load_tile_points_full(tid)
+                    if not d or len(d.get("x", [])) == 0:
+                        continue
+                    xs_list.append(d["x"])
+                    ys_list.append(d["y"])
+                    zs_list.append(d["z"])
+                    cls_list.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
+                    self.progress.emit(
+                        f"Loaded tile {idx + 1}/{len(self._tile_ids)} ({tid})…",
+                        5.0 + 20.0 * ((idx + 1) / max(1, len(self._tile_ids))),
+                    )
+                if not xs_list:
+                    self.failed.emit("No points found in the selected tiles.")
+                    return
+                xs = np.concatenate(xs_list)
+                ys = np.concatenate(ys_list)
+                zs = np.concatenate(zs_list)
+                cls = np.concatenate(cls_list)
+
             n_tasks = len(enabled)
+            start_pct = 25.0 if need_full_points else 0.0
+            total_span = 100.0 - start_pct
+
             for t_idx, (name, params) in enumerate(enabled):
-                base_pct = 25.0 + (t_idx / n_tasks) * 70.0
-                span_pct = 70.0 / n_tasks
+                base_pct = start_pct + (t_idx / n_tasks) * total_span
+                span_pct = total_span / n_tasks
 
                 def _cb(msg, pct, bp=base_pct, sp=span_pct):
                     self.progress.emit(msg, bp + (pct / 100.0) * sp)
 
                 if name == "contours":
-                    results["contours"] = prod_mod.extract_contours(
-                        xs, ys, zs, self._out_dir, classifications=cls,
+                    results["contours"] = prod_mod.extract_contours_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
                         resolution=params["resolution"],
                         interval=params["interval"],
                         major_every=params["major_every"],
                         min_length=params["min_length"],
                         smooth_sigma=params["smooth_sigma"],
+                        max_gap_m=params["max_gap_m"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
+                        major_color=params["major_color"],
+                        minor_color=params["minor_color"],
+                        major_width_mm=params["major_width_mm"],
+                        minor_width_mm=params["minor_width_mm"],
+                        label_major=params["label_major"],
+                        label_minor=params["label_minor"],
+                        label_height_m=params["label_height_m"],
+                        label_spacing_m=params["label_spacing_m"],
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
                 elif name == "breaklines":
                     results["breaklines"] = prod_mod.extract_breaklines(
-                        xs, ys, zs, self._out_dir, classifications=cls,
+                        xs, ys, zs, self._out_dir / "breaklines", classifications=cls,
                         resolution=params["resolution"],
                         curvature_percentile=params["curvature_percentile"],
                         min_length=params["min_length"],
@@ -125,14 +149,14 @@ class _ProductsWorker(QThread):
                     )
                 elif name == "volume":
                     results["volume"] = prod_mod.calculate_volume(
-                        xs, ys, zs, self._out_dir, classifications=cls,
+                        xs, ys, zs, self._out_dir / "volume", classifications=cls,
                         resolution=params["resolution"],
                         ref_z=params.get("ref_z"),
                         progress_callback=_cb,
                     )
                 elif name == "powerlines":
                     results["powerlines"] = prod_mod.extract_powerlines(
-                        xs, ys, zs, cls, self._out_dir,
+                        xs, ys, zs, cls, self._out_dir / "powerlines",
                         wire_cluster_eps=params["wire_eps"],
                         pole_cluster_eps=params["pole_eps"],
                         crs_epsg=self._crs_epsg,
@@ -140,7 +164,7 @@ class _ProductsWorker(QThread):
                     )
                 elif name == "buildings":
                     results["buildings"] = prod_mod.extract_buildings_and_lods(
-                        xs, ys, zs, cls, self._out_dir,
+                        xs, ys, zs, cls, self._out_dir / "buildings",
                         cluster_eps=params["cluster_eps"],
                         min_area_m2=params["min_area"],
                         build_lod1=params["lod1"],
@@ -167,6 +191,8 @@ class ProductsDialog(QDialog):
         tile_ids: List[str],
         output_dir: Path,
         crs_epsg: Optional[int] = None,
+        overlap_m: float = 0.0,
+        tile_size_m: Optional[float] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -174,10 +200,14 @@ class ProductsDialog(QDialog):
         self._tile_ids = list(tile_ids)
         self._out_dir = Path(output_dir)
         self._crs_epsg = crs_epsg
+        self._overlap_m = float(overlap_m)
+        self._tile_size_m = float(tile_size_m) if tile_size_m is not None else None
         self._worker: Optional[_ProductsWorker] = None
+        self._cnt_major_color: str = "#D97706"
+        self._cnt_minor_color: str = "#94A3B8"
 
         self.setWindowTitle("Products & Feature Extraction")
-        self.setMinimumSize(640, 560)
+        self.setMinimumSize(660, 620)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -222,10 +252,32 @@ class ProductsDialog(QDialog):
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
 
+    def _update_color_button(self, btn: QPushButton, hex_color: str) -> None:
+        c = QColor(hex_color)
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#000000" if lum > 140 else "#FFFFFF"
+        btn.setText(hex_color.upper())
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {hex_color}; color: {fg}; "
+            f"font-weight: bold; border: 1px solid #475569; padding: 3px 10px; border-radius: 3px; }}"
+        )
+
+    def _pick_contour_color(self, which: str) -> None:
+        cur = self._cnt_major_color if which == "major" else self._cnt_minor_color
+        picked = QColorDialog.getColor(QColor(cur), self, f"Select {which.title()} Contour Color")
+        if picked.isValid():
+            hx = picked.name()
+            if which == "major":
+                self._cnt_major_color = hx
+                self._update_color_button(self._btn_cnt_major_col, hx)
+            else:
+                self._cnt_minor_color = hx
+                self._update_color_button(self._btn_cnt_minor_col, hx)
+
     def _build_contours_tab(self) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
-        self._chk_contours = QCheckBox("Generate Contour Lines (3D GeoJSON + DXF)")
+        self._chk_contours = QCheckBox("Generate Tiled Contour Lines (GeoJSON + Styled DXF + QGIS QML → contours/)")
         self._chk_contours.setChecked(True)
         form.addRow(self._chk_contours)
 
@@ -243,6 +295,62 @@ class ProductsDialog(QDialog):
 
         self._cnt_smooth = QDoubleSpinBox(); self._cnt_smooth.setRange(0.0, 5.0); self._cnt_smooth.setValue(0.8); self._cnt_smooth.setSingleStep(0.2)
         form.addRow("Smoothing Sigma:", self._cnt_smooth)
+
+        self._cnt_maxgap = QDoubleSpinBox(); self._cnt_maxgap.setRange(0.5, 50.0); self._cnt_maxgap.setValue(5.0); self._cnt_maxgap.setSuffix(" m")
+        self._cnt_maxgap.setToolTip("Cells farther than this distance from real ground points are masked out (prevents contours outside data).")
+        form.addRow("Max Data Gap Mask:", self._cnt_maxgap)
+
+        # Colors (Major & Minor)
+        col_row = QHBoxLayout()
+        col_row.addWidget(QLabel("Major:"))
+        self._btn_cnt_major_col = QPushButton()
+        self._update_color_button(self._btn_cnt_major_col, self._cnt_major_color)
+        self._btn_cnt_major_col.clicked.connect(lambda: self._pick_contour_color("major"))
+        col_row.addWidget(self._btn_cnt_major_col)
+        col_row.addSpacing(12)
+        col_row.addWidget(QLabel("Minor:"))
+        self._btn_cnt_minor_col = QPushButton()
+        self._update_color_button(self._btn_cnt_minor_col, self._cnt_minor_color)
+        self._btn_cnt_minor_col.clicked.connect(lambda: self._pick_contour_color("minor"))
+        col_row.addWidget(self._btn_cnt_minor_col)
+        col_row.addStretch()
+        form.addRow("Line Colors:", col_row)
+
+        # Line thicknesses (Major & Minor)
+        lw_row = QHBoxLayout()
+        lw_row.addWidget(QLabel("Major:"))
+        self._cnt_maj_w = QDoubleSpinBox(); self._cnt_maj_w.setRange(0.10, 5.00); self._cnt_maj_w.setValue(0.60); self._cnt_maj_w.setSingleStep(0.05); self._cnt_maj_w.setSuffix(" mm")
+        lw_row.addWidget(self._cnt_maj_w)
+        lw_row.addSpacing(12)
+        lw_row.addWidget(QLabel("Minor:"))
+        self._cnt_min_w = QDoubleSpinBox(); self._cnt_min_w.setRange(0.05, 3.00); self._cnt_min_w.setValue(0.25); self._cnt_min_w.setSingleStep(0.05); self._cnt_min_w.setSuffix(" mm")
+        lw_row.addWidget(self._cnt_min_w)
+        lw_row.addStretch()
+        form.addRow("Line Thickness:", lw_row)
+
+        # Elevation Labels
+        lbl_row = QHBoxLayout()
+        self._cnt_lbl_maj = QCheckBox("Label Major")
+        self._cnt_lbl_maj.setChecked(True)
+        self._cnt_lbl_min = QCheckBox("Label Minor")
+        self._cnt_lbl_min.setChecked(False)
+        lbl_row.addWidget(self._cnt_lbl_maj)
+        lbl_row.addSpacing(12)
+        lbl_row.addWidget(self._cnt_lbl_min)
+        lbl_row.addStretch()
+        form.addRow("Elevation Labels:", lbl_row)
+
+        lparam_row = QHBoxLayout()
+        lparam_row.addWidget(QLabel("Text Height:"))
+        self._cnt_lbl_h = QDoubleSpinBox(); self._cnt_lbl_h.setRange(0.2, 20.0); self._cnt_lbl_h.setValue(1.5); self._cnt_lbl_h.setSingleStep(0.25); self._cnt_lbl_h.setSuffix(" m")
+        lparam_row.addWidget(self._cnt_lbl_h)
+        lparam_row.addSpacing(12)
+        lparam_row.addWidget(QLabel("Spacing:"))
+        self._cnt_lbl_sp = QDoubleSpinBox(); self._cnt_lbl_sp.setRange(10.0, 500.0); self._cnt_lbl_sp.setValue(50.0); self._cnt_lbl_sp.setSingleStep(10.0); self._cnt_lbl_sp.setSuffix(" m")
+        lparam_row.addWidget(self._cnt_lbl_sp)
+        lparam_row.addStretch()
+        form.addRow("DXF Label Layout:", lparam_row)
+
         return w
 
     def _build_breaklines_tab(self) -> QWidget:
@@ -327,6 +435,15 @@ class ProductsDialog(QDialog):
                 "major_every": self._cnt_maj.value(),
                 "min_length": self._cnt_minlen.value(),
                 "smooth_sigma": self._cnt_smooth.value(),
+                "max_gap_m": self._cnt_maxgap.value(),
+                "major_color": self._cnt_major_color,
+                "minor_color": self._cnt_minor_color,
+                "major_width_mm": self._cnt_maj_w.value(),
+                "minor_width_mm": self._cnt_min_w.value(),
+                "label_major": self._cnt_lbl_maj.isChecked(),
+                "label_minor": self._cnt_lbl_min.isChecked(),
+                "label_height_m": self._cnt_lbl_h.value(),
+                "label_spacing_m": self._cnt_lbl_sp.value(),
             },
             "breaklines": {
                 "enabled": self._chk_breaklines.isChecked(),
@@ -358,7 +475,16 @@ class ProductsDialog(QDialog):
 
         self._run_btn.setEnabled(False)
         self._log.clear()
-        self._worker = _ProductsWorker(self._tm, self._tile_ids, self._out_dir, tasks, crs_epsg=self._crs_epsg, parent=self)
+        self._worker = _ProductsWorker(
+            self._tm,
+            self._tile_ids,
+            self._out_dir,
+            tasks,
+            crs_epsg=self._crs_epsg,
+            overlap_m=self._overlap_m,
+            tile_size_m=self._tile_size_m,
+            parent=self,
+        )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
@@ -373,7 +499,10 @@ class ProductsDialog(QDialog):
         lines = ["<b>Generation Complete:</b>"]
         for k, v in results.items():
             if k == "contours":
-                lines.append(f"• Contours: {v.get('count', 0)} lines ({v.get('levels', 0)} levels)")
+                lines.append(
+                    f"• Contours: {v.get('count', 0)} lines across {v.get('tiles_exported', 0)} tile(s) "
+                    f"→ <code>contours/</code>"
+                )
             elif k == "breaklines":
                 lines.append(f"• Breaklines: {v.get('count', 0)} 3D lines")
             elif k == "volume":
