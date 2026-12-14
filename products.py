@@ -3011,3 +3011,1189 @@ def extract_buildings_and_lods_tiled(
         "output_dir": str(bld_dir),
         "files": written_files,
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. Powerline Clearance & Vegetation Encroachment (Danger-Tree Analysis)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _write_clearance_qml(path: Path) -> Path:
+    """Write companion QGIS (.qml) style for Powerline Clearance risk levels."""
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{clearance-rules}">
+      <rule filter="&quot;risk_level&quot; = 'critical'" key="{crit}" symbol="0" label="Critical Encroachment"/>
+      <rule filter="&quot;risk_level&quot; = 'warning'" key="{warn}" symbol="1" label="Warning Encroachment"/>
+      <rule filter="&quot;risk_level&quot; = 'fall_in'" key="{fall}" symbol="2" label="Fall-In Danger Tree"/>
+      <rule filter="&quot;risk_level&quot; = 'low_ground'" key="{gnd}" symbol="3" label="Low Ground Clearance"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="239,68,68,255"/>
+            <Option name="line_width" type="QString" value="0.70"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="249,115,22,255"/>
+            <Option name="line_width" type="QString" value="0.55"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="2" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="234,179,8,255"/>
+            <Option name="line_width" type="QString" value="0.45"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="3" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="168,85,247,255"/>
+            <Option name="line_width" type="QString" value="0.60"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
+def extract_powerline_clearance_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    crit_dist_m: float = 3.0,
+    warn_dist_m: float = 5.0,
+    min_ground_clearance_m: float = 6.0,
+    check_fall_in: bool = True,
+    fall_in_corridor_m: float = 15.0,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    workers: int = 0,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Parallel, memory-bounded 3D Powerline Clearance & Danger-Tree Analysis:
+      - 3D wire-to-vegetation encroachment (Critical <= crit_dist_m, Warning <= warn_dist_m)
+      - Fall-in danger trees (vegetation HAG > horizontal distance to conductor within corridor)
+      - Low wire-to-ground clearance (< min_ground_clearance_m)
+      - Exports 3D clearance vectors (GeoJSON + strict DXF R12 + QGIS QML + CSV risk report)
+        into ``<out_dir>/powerline_clearance/``.
+    """
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"encroachments": 0, "critical": 0, "warning": 0, "fall_in": 0, "low_ground": 0, "tiles_exported": 0, "files": []}
+
+    buf_m = max(float(overlap_m), float(fall_in_corridor_m if check_fall_in else warn_dist_m) + 4.0)
+    clr_dir = Path(out_dir) / "powerline_clearance"
+    clr_dir.mkdir(parents=True, exist_ok=True)
+    layer_colors = {
+        "CLEARANCE_CRITICAL": "#EF4444",
+        "CLEARANCE_WARNING": "#F97316",
+        "CLEARANCE_FALLIN": "#EAB308",
+        "CLEARANCE_LOW_GROUND": "#A855F7",
+    }
+
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
+
+    def _process_one_tile(tid: str) -> Tuple[str, Dict[str, int], List[str]]:
+        counts = {"critical": 0, "warning": 0, "fall_in": 0, "low_ground": 0}
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2, 3, 4, 5, 13, 14))
+        w_mask = (cls == 13) | (cls == 14)
+        if np.count_nonzero(w_mask) < 5:
+            return tid, counts, []
+
+        w_pts = np.column_stack((xs[w_mask], ys[w_mask], zs[w_mask]))
+        w_tree_3d = cKDTree(w_pts)
+        w_tree_2d = cKDTree(w_pts[:, :2])
+
+        g_mask = (cls == 2)
+        g_tree_2d = cKDTree(np.column_stack((xs[g_mask], ys[g_mask]))) if np.count_nonzero(g_mask) >= 5 else None
+        g_zs = zs[g_mask] if g_tree_2d is not None else None
+
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        rows: List[dict] = []
+        item_id = 0
+
+        # 1. Vegetation encroachment + Fall-in danger trees (evaluated on veg points strictly in core_bbox)
+        v_mask = ((cls == 3) | (cls == 4) | (cls == 5)) & (
+            (xs >= core_bbox[0]) & (xs < core_bbox[2]) & (ys >= core_bbox[1]) & (ys < core_bbox[3])
+        )
+        if np.count_nonzero(v_mask) > 0:
+            v_pts = np.column_stack((xs[v_mask], ys[v_mask], zs[v_mask]))
+            d3, idx3 = w_tree_3d.query(v_pts, distance_upper_bound=max(warn_dist_m, 0.5))
+            enc_mask = np.isfinite(d3) & (d3 <= warn_dist_m)
+
+            # Fall-in candidates (outside warn_dist_m, inside fall_in_corridor_m)
+            fall_mask = np.zeros(len(v_pts), dtype=bool)
+            d2_all = None
+            idx2_all = None
+            hag_all = None
+            if check_fall_in and g_tree_2d is not None and g_zs is not None:
+                d2_all, idx2_all = w_tree_2d.query(v_pts[:, :2], distance_upper_bound=fall_in_corridor_m)
+                in_corr = np.isfinite(d2_all) & (~enc_mask) & (d2_all > 0.5)
+                if np.any(in_corr):
+                    _, g_nn = g_tree_2d.query(v_pts[in_corr, :2], k=1)
+                    hag = v_pts[in_corr, 2] - g_zs[g_nn]
+                    fall_hits = hag > (d2_all[in_corr] * 1.05)
+                    if np.any(fall_hits):
+                        corr_indices = np.flatnonzero(in_corr)
+                        fall_mask[corr_indices[fall_hits]] = True
+                        hag_all = np.zeros(len(v_pts), dtype=np.float64)
+                        hag_all[corr_indices[fall_hits]] = hag[fall_hits]
+
+            # Cluster direct encroachments (critical/warning) into discrete danger zones
+            if np.any(enc_mask):
+                e_idx = np.flatnonzero(enc_mask)
+                e_pts = v_pts[e_idx]
+                e_labels = _cluster_points_radius(e_pts[:, :2], eps=2.2, min_pts=2)
+                for cid in [l for l in np.unique(e_labels) if l >= 0]:
+                    sub_i = e_idx[e_labels == cid]
+                    best_k = sub_i[int(np.argmin(d3[sub_i]))]
+                    dist_3d = float(d3[best_k])
+                    vp = v_pts[best_k]
+                    wp = w_pts[int(idx3[best_k])]
+                    dist_xy = float(math.hypot(vp[0] - wp[0], vp[1] - wp[1]))
+                    tree_h = 0.0
+                    if g_tree_2d is not None and g_zs is not None:
+                        _, gn = g_tree_2d.query(vp[:2], k=1)
+                        tree_h = max(0.0, float(v_pts[sub_i, 2].max() - g_zs[gn]))
+
+                    if dist_3d <= crit_dist_m:
+                        rlvl, dxf_l, col = "critical", "CLEARANCE_CRITICAL", "#EF4444"
+                        counts["critical"] += 1
+                    else:
+                        rlvl, dxf_l, col = "warning", "CLEARANCE_WARNING", "#F97316"
+                        counts["warning"] += 1
+
+                    item_id += 1
+                    vec = np.array([vp, wp], dtype=np.float64)
+                    features.append({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in vec],
+                        },
+                        "properties": {
+                            "tile_id": tid, "risk_id": item_id, "risk_level": rlvl,
+                            "stroke": col, "dist_3d_m": round(dist_3d, 2), "dist_xy_m": round(dist_xy, 2),
+                            "tree_height_m": round(tree_h, 2), "veg_z": round(float(vp[2]), 2), "wire_z": round(float(wp[2]), 2),
+                        },
+                    })
+                    dxf_lines.append((dxf_l, vec))
+                    rows.append({
+                        "tile_id": tid, "risk_id": item_id, "risk_level": rlvl,
+                        "x": round(float(vp[0]), 3), "y": round(float(vp[1]), 3),
+                        "dist_3d_m": round(dist_3d, 2), "dist_xy_m": round(dist_xy, 2),
+                        "tree_height_m": round(tree_h, 2), "wire_z": round(float(wp[2]), 2),
+                    })
+
+            # Cluster fall-in danger trees
+            if np.any(fall_mask) and d2_all is not None and idx2_all is not None and hag_all is not None:
+                f_idx = np.flatnonzero(fall_mask)
+                f_pts = v_pts[f_idx]
+                f_labels = _cluster_points_radius(f_pts[:, :2], eps=3.0, min_pts=3)
+                for cid in [l for l in np.unique(f_labels) if l >= 0]:
+                    sub_i = f_idx[f_labels == cid]
+                    best_k = sub_i[int(np.argmax(hag_all[sub_i] - d2_all[sub_i]))]
+                    vp = v_pts[best_k]
+                    wp = w_pts[int(idx2_all[best_k])]
+                    dist_xy = float(d2_all[best_k])
+                    dist_3d = float(np.linalg.norm(vp - wp))
+                    tree_h = float(hag_all[best_k])
+                    counts["fall_in"] += 1
+                    item_id += 1
+                    vec = np.array([vp, wp], dtype=np.float64)
+                    features.append({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in vec],
+                        },
+                        "properties": {
+                            "tile_id": tid, "risk_id": item_id, "risk_level": "fall_in",
+                            "stroke": "#EAB308", "dist_3d_m": round(dist_3d, 2), "dist_xy_m": round(dist_xy, 2),
+                            "tree_height_m": round(tree_h, 2), "veg_z": round(float(vp[2]), 2), "wire_z": round(float(wp[2]), 2),
+                        },
+                    })
+                    dxf_lines.append(("CLEARANCE_FALLIN", vec))
+                    rows.append({
+                        "tile_id": tid, "risk_id": item_id, "risk_level": "fall_in",
+                        "x": round(float(vp[0]), 3), "y": round(float(vp[1]), 3),
+                        "dist_3d_m": round(dist_3d, 2), "dist_xy_m": round(dist_xy, 2),
+                        "tree_height_m": round(tree_h, 2), "wire_z": round(float(wp[2]), 2),
+                    })
+
+        # 2. Low wire-to-ground clearance check (strictly on wire points inside core_bbox)
+        if g_tree_2d is not None and g_zs is not None and min_ground_clearance_m > 0.0:
+            w_in = (
+                (w_pts[:, 0] >= core_bbox[0]) & (w_pts[:, 0] < core_bbox[2])
+                & (w_pts[:, 1] >= core_bbox[1]) & (w_pts[:, 1] < core_bbox[3])
+            )
+            if np.any(w_in):
+                wc = w_pts[w_in]
+                gd, gn = g_tree_2d.query(wc[:, :2], distance_upper_bound=4.0)
+                ok = np.isfinite(gd)
+                if np.any(ok):
+                    clr_z = wc[ok, 2] - g_zs[gn[ok]]
+                    low_m = (clr_z > 0.5) & (clr_z < min_ground_clearance_m)
+                    if np.any(low_m):
+                        low_pts = wc[ok][low_m]
+                        low_clr = clr_z[low_m]
+                        low_gz = g_zs[gn[ok]][low_m]
+                        l_labels = _cluster_points_radius(low_pts[:, :2], eps=4.0, min_pts=2)
+                        for cid in [l for l in np.unique(l_labels) if l >= 0]:
+                            sub_m = (l_labels == cid)
+                            k = int(np.argmin(low_clr[sub_m]))
+                            wp = low_pts[sub_m][k]
+                            gz = float(low_gz[sub_m][k])
+                            cz = float(low_clr[sub_m][k])
+                            counts["low_ground"] += 1
+                            item_id += 1
+                            vec = np.array([[wp[0], wp[1], gz], wp], dtype=np.float64)
+                            features.append({
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in vec],
+                                },
+                                "properties": {
+                                    "tile_id": tid, "risk_id": item_id, "risk_level": "low_ground",
+                                    "stroke": "#A855F7", "dist_3d_m": round(cz, 2), "dist_xy_m": 0.0,
+                                    "tree_height_m": 0.0, "veg_z": round(gz, 2), "wire_z": round(float(wp[2]), 2),
+                                },
+                            })
+                            dxf_lines.append(("CLEARANCE_LOW_GROUND", vec))
+                            rows.append({
+                                "tile_id": tid, "risk_id": item_id, "risk_level": "low_ground",
+                                "x": round(float(wp[0]), 3), "y": round(float(wp[1]), 3),
+                                "dist_3d_m": round(cz, 2), "dist_xy_m": 0.0,
+                                "tree_height_m": 0.0, "wire_z": round(float(wp[2]), 2),
+                            })
+
+        if not features:
+            return tid, counts, []
+
+        gj_p = _write_geojson(clr_dir / f"{tid}_clearance.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(clr_dir / f"{tid}_clearance.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_clearance_qml(clr_dir / f"{tid}_clearance.qml")
+        csv_p = clr_dir / f"{tid}_clearance_report.csv"
+        sev_order = {"critical": 0, "low_ground": 1, "warning": 2, "fall_in": 3}
+        rows.sort(key=lambda r: (sev_order.get(r["risk_level"], 9), r["dist_3d_m"]))
+        with open(csv_p, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["tile_id", "risk_id", "risk_level", "x", "y", "dist_3d_m", "dist_xy_m", "tree_height_m", "wire_z"])
+            w.writeheader()
+            w.writerows(rows)
+        return tid, counts, [str(gj_p), str(dxf_p), str(qml_p), str(csv_p)]
+
+    written_files: List[str] = []
+    totals = {"critical": 0, "warning": 0, "fall_in": 0, "low_ground": 0}
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Analyzing powerline clearance across {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, c, files = fut.result()
+            done += 1
+            if files:
+                for k in totals:
+                    totals[k] += c[k]
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(f"Clearance tile {done}/{n_targets} ({tid})…", 2.0 + 96.0 * (done / max(1, n_targets)))
+
+    total_all = sum(totals.values())
+    if progress_callback:
+        progress_callback(
+            f"Clearance complete: {totals['critical']} critical, {totals['warning']} warning, "
+            f"{totals['fall_in']} fall-in, {totals['low_ground']} low-ground.",
+            100.0,
+        )
+    return {
+        "encroachments": total_all,
+        **totals,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(clr_dir),
+        "files": written_files,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 7. Intensity Road Markings Extraction (Pure LiDAR)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _load_ground_intensity_in_bbox(
+    las_path: Path,
+    bbox: Tuple[float, float, float, float],
+    prefer_road_class: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """8 MB buffered reader returning (x, y, z, intensity) for road/ground points in *bbox*."""
+    import laspy
+
+    xmin, ymin, xmax, ymax = bbox
+    with open(las_path, "rb", buffering=8 * 1024 * 1024) as fin:
+        with laspy.open(fin) as reader:
+            las = reader.read()
+
+    ef = np.empty(0, dtype=np.float64)
+    if len(las.points) == 0 or not hasattr(las, "intensity"):
+        return ef, ef, ef, ef
+
+    x_scale, y_scale = float(las.header.scales[0]), float(las.header.scales[1])
+    x_off, y_off = float(las.header.offsets[0]), float(las.header.offsets[1])
+    ix_lo = int(math.floor((xmin - x_off) / x_scale))
+    ix_hi = int(math.ceil((xmax - x_off) / x_scale))
+    iy_lo = int(math.floor((ymin - y_off) / y_scale))
+    iy_hi = int(math.ceil((ymax - y_off) / y_scale))
+
+    mask = (las.X >= ix_lo) & (las.X <= ix_hi) & (las.Y >= iy_lo) & (las.Y <= iy_hi)
+    if hasattr(las, "classification"):
+        cls = np.asarray(las.classification, dtype=np.uint8)
+        if prefer_road_class and np.count_nonzero(mask & (cls == 11)) >= 100:
+            mask &= (cls == 11)
+        else:
+            gm = mask & ((cls == 2) | (cls == 11))
+            if np.count_nonzero(gm) >= 50:
+                mask = gm
+
+    if not np.any(mask):
+        return ef, ef, ef, ef
+
+    xs = las.X[mask].astype(np.float64) * x_scale + x_off
+    ys = las.Y[mask].astype(np.float64) * y_scale + y_off
+    zs = las.Z[mask].astype(np.float64) * float(las.header.scales[2]) + float(las.header.offsets[2])
+    inten = np.asarray(las.intensity[mask], dtype=np.float64)
+    return xs, ys, zs, inten
+
+
+def _write_road_markings_qml(path: Path) -> Path:
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="singleSymbol" symbollevels="0" enableorderby="0">
+    <symbols>
+      <symbol name="0" type="fill" alpha="0.9">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="255,255,255,220"/>
+            <Option name="outline_color" type="QString" value="250,204,21,255"/>
+            <Option name="outline_width" type="QString" value="0.25"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
+def extract_road_markings_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 0.10,
+    threshold_sigma: float = 2.2,
+    min_boost_ratio: float = 1.35,
+    min_area_m2: float = 0.12,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    workers: int = 0,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Parallel, memory-bounded Intensity Road Markings extractor (pure LiDAR):
+      - Rasterizes Ground/Road intensity at 5–20 cm resolution
+      - Applies NaN-safe local Gaussian background subtraction (range/angle invariant!)
+      - Adaptive local sigma + relative contrast threshold -> morphological cleanup
+      - Traces 3D marking polygons via contourpy, clips to core bbox, classifies
+        solid_line / dashed_line / crosswalk_or_symbol, exports GeoJSON + DXF R12 + QML.
+    """
+    from scipy.ndimage import binary_closing, binary_opening, label as nd_label
+    from shapely.geometry import Polygon
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    res = float(max(0.05, min(0.50, resolution)))
+    master_origin = (global_bbox[0], global_bbox[1])
+    buf_m = max(4.0, float(overlap_m), res * 25.0)
+
+    rm_dir = Path(out_dir) / "road_markings"
+    rm_dir.mkdir(parents=True, exist_ok=True)
+    layer_colors = {"ROAD_MARKINGS": "#FFFFFF"}
+
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
+
+    def _process_one_tile(tid: str) -> Tuple[str, int, List[str]]:
+        import contourpy
+
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+
+        xs_p, ys_p, zs_p, in_p = [], [], [], []
+        for _, (n_path, n_bbox) in tile_index.items():
+            if (
+                n_bbox[2] < buf_bbox[0] or n_bbox[0] > buf_bbox[2]
+                or n_bbox[3] < buf_bbox[1] or n_bbox[1] > buf_bbox[3]
+            ):
+                continue
+            px, py, pz, pi = _load_ground_intensity_in_bbox(n_path, buf_bbox, prefer_road_class=True)
+            if len(px) > 0:
+                xs_p.append(px); ys_p.append(py); zs_p.append(pz); in_p.append(pi)
+        if not xs_p:
+            return tid, 0, []
+
+        xs = np.concatenate(xs_p); ys = np.concatenate(ys_p)
+        zs = np.concatenate(zs_p); inten = np.concatenate(in_p)
+        del xs_p, ys_p, zs_p, in_p
+        if len(xs) < 100 or float(np.std(inten)) < 1e-3:
+            return tid, 0, []
+
+        # Build fine intensity & Z grids snapped to master origin
+        gx0, gy0 = master_origin
+        x0 = gx0 + math.floor((buf_bbox[0] - gx0) / res) * res
+        y0 = gy0 + math.floor((buf_bbox[1] - gy0) / res) * res
+        nx = max(8, int(math.ceil((buf_bbox[2] - x0) / res)) + 1)
+        ny = max(8, int(math.ceil((buf_bbox[3] - y0) / res)) + 1)
+        if nx * ny > 12_000_000:
+            scale = math.sqrt((nx * ny) / 12_000_000.0)
+            res_loc = res * scale
+            nx = max(8, int(math.ceil((buf_bbox[2] - x0) / res_loc)) + 1)
+            ny = max(8, int(math.ceil((buf_bbox[3] - y0) / res_loc)) + 1)
+        else:
+            res_loc = res
+
+        ix = np.clip(np.floor((xs - x0) / res_loc).astype(np.int64), 0, nx - 1)
+        iy = np.clip(np.floor((ys - y0) / res_loc).astype(np.int64), 0, ny - 1)
+        flat = iy * nx + ix
+        cnts = np.bincount(flat, minlength=nx * ny)
+        valid = (cnts > 0).reshape((ny, nx))
+        if np.count_nonzero(valid) < 50:
+            return tid, 0, []
+
+        i_sum = np.bincount(flat, weights=inten, minlength=nx * ny)
+        z_sum = np.bincount(flat, weights=zs, minlength=nx * ny)
+        del xs, ys, zs, inten, ix, iy, flat
+
+        i_grid = np.zeros((ny, nx), dtype=np.float64)
+        z_grid = np.zeros((ny, nx), dtype=np.float64)
+        vf = valid.ravel()
+        i_grid.ravel()[vf] = i_sum[vf] / cnts[vf]
+        z_grid.ravel()[vf] = z_sum[vf] / cnts[vf]
+
+        # NaN-safe local background mean & std (sigma ~ 1.5 m cancels range/angle falloff)
+        bg_sigma_px = max(3.0, 1.5 / res_loc)
+        w = valid.astype(np.float64)
+        w_sm = np.maximum(gaussian_filter(w, sigma=bg_sigma_px), 1e-6)
+        local_bg = gaussian_filter(i_grid * w, sigma=bg_sigma_px) / w_sm
+        local_sq = gaussian_filter((i_grid ** 2) * w, sigma=bg_sigma_px) / w_sm
+        local_std = np.sqrt(np.maximum(local_sq - local_bg ** 2, 1.0))
+
+        bright = valid & (i_grid > local_bg + threshold_sigma * local_std) & (i_grid > local_bg * min_boost_ratio)
+        if not np.any(bright):
+            return tid, 0, []
+
+        # Morphological cleanup: close 1-px gaps inside paint stripes, remove isolated 1-px noise
+        bright = binary_closing(bright, iterations=1)
+        bright = binary_opening(bright, iterations=1)
+
+        labeled, n_comp = nd_label(bright)
+        if n_comp == 0:
+            return tid, 0, []
+
+        # Filter tiny components by area
+        min_px = max(3, int(round(min_area_m2 / (res_loc * res_loc))))
+        comp_sizes = np.bincount(labeled.ravel())
+        keep_lut = comp_sizes >= min_px
+        keep_lut[0] = False
+        clean_mask = keep_lut[labeled].astype(np.float64)
+        if not np.any(clean_mask):
+            return tid, 0, []
+
+        # Extract smooth polygon outlines via contourpy at 0.5
+        xc = x0 + (np.arange(nx) + 0.5) * res_loc
+        yc = y0 + (np.arange(ny) + 0.5) * res_loc
+        cg = contourpy.contour_generator(x=xc, y=yc, z=clean_mask)
+        segs = cg.lines(0.5)
+
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        mid = 0
+        for seg in segs:
+            if len(seg) < 4:
+                continue
+            poly = Polygon(seg).simplify(res_loc * 0.75, preserve_topology=True)
+            if poly.is_empty or not poly.is_valid or poly.geom_type != "Polygon" or poly.area < min_area_m2:
+                continue
+            c = poly.centroid
+            if not (core_bbox[0] <= c.x < core_bbox[2] and core_bbox[1] <= c.y < core_bbox[3]):
+                continue
+            mrr = poly.minimum_rotated_rectangle
+            mc = np.asarray(mrr.exterior.coords, dtype=np.float64)
+            e1 = float(np.hypot(mc[1, 0] - mc[0, 0], mc[1, 1] - mc[0, 1]))
+            e2 = float(np.hypot(mc[2, 0] - mc[1, 0], mc[2, 1] - mc[1, 1]))
+            length_m = max(e1, e2)
+            width_m = min(e1, e2)
+            if length_m >= 6.0 and width_m <= 0.6:
+                mtype = "solid_line"
+            elif length_m >= 1.2 and width_m <= 0.5:
+                mtype = "dashed_line"
+            else:
+                mtype = "crosswalk_or_symbol"
+
+            ring = np.asarray(poly.exterior.coords, dtype=np.float64)
+            # Sample elevation from local Z grid
+            rx = np.clip(np.round((ring[:, 0] - x0) / res_loc - 0.5).astype(int), 0, nx - 1)
+            ry = np.clip(np.round((ring[:, 1] - y0) / res_loc - 0.5).astype(int), 0, ny - 1)
+            rz = z_grid[ry, rx]
+            valid_rz = rz[rz != 0.0]
+            z_med = float(np.median(valid_rz)) if len(valid_rz) else 0.0
+            rz = np.where(rz != 0.0, rz, z_med)
+            coords_3d = np.column_stack((ring[:, 0], ring[:, 1], rz))
+
+            cx_i = max(0, min(nx - 1, int(round((c.x - x0) / res_loc - 0.5))))
+            cy_i = max(0, min(ny - 1, int(round((c.y - y0) / res_loc - 0.5))))
+            mean_i = float(i_grid[cy_i, cx_i])
+            bg_i = max(float(local_bg[cy_i, cx_i]), 1.0)
+
+            mid += 1
+            features.append({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d]],
+                },
+                "properties": {
+                    "tile_id": tid, "marking_id": mid, "marking_type": mtype,
+                    "area_m2": round(float(poly.area), 3), "length_m": round(length_m, 2),
+                    "width_m": round(width_m, 2), "mean_intensity": round(mean_i, 1),
+                    "contrast_ratio": round(mean_i / bg_i, 2),
+                },
+            })
+            dxf_lines.append(("ROAD_MARKINGS", coords_3d))
+
+        if not features:
+            return tid, 0, []
+
+        gj_p = _write_geojson(rm_dir / f"{tid}_road_markings.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(rm_dir / f"{tid}_road_markings.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_road_markings_qml(rm_dir / f"{tid}_road_markings.qml")
+        return tid, len(features), [str(gj_p), str(dxf_p), str(qml_p)]
+
+    written_files: List[str] = []
+    total_markings = 0
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Extracting intensity road markings across {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_m, files = fut.result()
+            done += 1
+            if files:
+                total_markings += n_m
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(f"Road markings tile {done}/{n_targets} ({tid})…", 2.0 + 96.0 * (done / max(1, n_targets)))
+
+    if progress_callback:
+        progress_callback(f"Extracted {total_markings} road marking(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "count": total_markings,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(rm_dir),
+        "files": written_files,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 8. Single-Tree Forestry Inventory (CHM + Crown Delineation)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _write_forestry_qml(path: Path) -> Path:
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{tree-rules}">
+      <rule filter="&quot;height_m&quot; >= 25" key="{tall}" symbol="0" label="Tall Tree (>= 25 m)"/>
+      <rule filter="&quot;height_m&quot; >= 12 AND &quot;height_m&quot; < 25" key="{med}" symbol="1" label="Medium Tree (12–25 m)"/>
+      <rule filter="&quot;height_m&quot; < 12" key="{low}" symbol="2" label="Young Tree (< 12 m)"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="fill" alpha="0.7">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="21,128,61,180"/>
+            <Option name="outline_color" type="QString" value="20,83,45,255"/>
+            <Option name="outline_width" type="QString" value="0.30"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="fill" alpha="0.7">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="34,197,94,170"/>
+            <Option name="outline_color" type="QString" value="22,101,52,255"/>
+            <Option name="outline_width" type="QString" value="0.25"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="2" type="fill" alpha="0.7">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="134,239,172,160"/>
+            <Option name="outline_color" type="QString" value="22,163,74,255"/>
+            <Option name="outline_width" type="QString" value="0.20"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
+def extract_trees_chm_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 0.5,
+    min_tree_height_m: float = 3.0,
+    min_crown_radius_m: float = 1.8,
+    max_crown_radius_m: float = 8.0,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    workers: int = 0,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Parallel, memory-bounded Single-Tree Forestry Inventory (CHM + Crown Segmentation):
+      - Builds master-grid DTM (Class 2) and Vegetation DSM (max-Z Class 3/4/5)
+      - Computes Canopy Height Model (CHM = max(0, DSM - DTM))
+      - Local-maxima treetop detection + bounded nearest-treetop crown delineation
+      - Deduplicates uniquely by treetop XY inside each tile's core bbox
+      - Exports GeoJSON (crown polygons + treetop points) + DXF R12 + QML + CSV inventory.
+    """
+    import shapely
+    from shapely.geometry import MultiPoint
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    res = float(max(0.25, resolution))
+    master_origin = (global_bbox[0], global_bbox[1])
+    buf_m = max(12.0, float(overlap_m), float(max_crown_radius_m) + 4.0)
+
+    for_dir = Path(out_dir) / "forestry"
+    for_dir.mkdir(parents=True, exist_ok=True)
+    layer_colors = {"TREE_CROWNS": "#22C55E", "TREE_TRUNKS": "#854D0E"}
+
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
+
+    def _process_one_tile(tid: str) -> Tuple[str, int, List[str]]:
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2, 3, 4, 5))
+        g_mask = (cls == 2)
+        v_mask = (cls == 3) | (cls == 4) | (cls == 5)
+        if np.count_nonzero(g_mask) < 20 or np.count_nonzero(v_mask) < 20:
+            return tid, 0, []
+
+        dtm, xc, yc, x0, y0 = _build_dtm_grid(
+            xs[g_mask], ys[g_mask], zs[g_mask],
+            resolution=res, smooth_sigma=0.6, max_gap_m=max(6.0, res * 8.0),
+            grid_origin=master_origin, bounds=buf_bbox,
+        )
+        ny, nx = dtm.shape
+        res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else res
+
+        # Build max-Z vegetation DSM on the exact same grid
+        vx, vy, vz = xs[v_mask], ys[v_mask], zs[v_mask]
+        del xs, ys, zs, cls
+        in_g = (vx >= x0) & (vx <= x0 + nx * res_actual) & (vy >= y0) & (vy <= y0 + ny * res_actual)
+        vx, vy, vz = vx[in_g], vy[in_g], vz[in_g]
+        if len(vx) < 10:
+            return tid, 0, []
+
+        ix = np.clip(np.floor((vx - x0) / res_actual).astype(np.int64), 0, nx - 1)
+        iy = np.clip(np.floor((vy - y0) / res_actual).astype(np.int64), 0, ny - 1)
+        flat = iy * nx + ix
+        veg_dsm = np.full(nx * ny, -np.inf, dtype=np.float64)
+        np.maximum.at(veg_dsm, flat, vz)
+        veg_dsm = veg_dsm.reshape((ny, nx))
+        has_veg = np.isfinite(veg_dsm) & np.isfinite(dtm)
+        chm = np.where(has_veg, np.maximum(0.0, veg_dsm - dtm), 0.0)
+        chm_sm = gaussian_filter(chm, sigma=0.8)
+
+        # Local-maxima treetop detection
+        win = max(3, int(round((2.0 * min_crown_radius_m) / res_actual)) | 1)
+        loc_max = (chm_sm == maximum_filter(chm_sm, size=win)) & (chm_sm >= min_tree_height_m) & has_veg
+        ty, tx = np.where(loc_max)
+        if len(tx) == 0:
+            return tid, 0, []
+
+        top_xy = np.column_stack((xc[tx], yc[ty]))
+        top_h = chm[ty, tx]
+        top_g = dtm[ty, tx]
+        top_z = top_g + top_h
+
+        # Segment canopy pixels to nearest treetop within max_crown_radius_m
+        can_y, can_x = np.where(chm_sm >= max(1.5, min_tree_height_m * 0.45))
+        can_xy = np.column_stack((xc[can_x], yc[can_y]))
+        can_h = chm_sm[can_y, can_x]
+        top_tree = cKDTree(top_xy)
+        dists, owner = top_tree.query(can_xy, distance_upper_bound=max_crown_radius_m)
+        valid_c = np.isfinite(dists) & (can_h >= 0.30 * top_h[np.minimum(owner, len(top_h) - 1)])
+
+        # Group canopy pixels by owner tree index
+        crown_buckets: Dict[int, List[int]] = {}
+        for ci in np.flatnonzero(valid_c):
+            oi = int(owner[ci])
+            crown_buckets.setdefault(oi, []).append(int(ci))
+
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        rows: List[dict] = []
+        tree_id = 0
+        cell_area = res_actual * res_actual
+
+        for oi in range(len(top_xy)):
+            cx, cy = float(top_xy[oi, 0]), float(top_xy[oi, 1])
+            if not (core_bbox[0] <= cx < core_bbox[2] and core_bbox[1] <= cy < core_bbox[3]):
+                continue
+            h_m = float(top_h[oi])
+            gz = float(top_g[oi])
+            tz = float(top_z[oi])
+            c_idxs = crown_buckets.get(oi, [])
+            if len(c_idxs) >= 4:
+                c_pts = can_xy[c_idxs]
+                mp = MultiPoint(c_pts)
+                try:
+                    poly = shapely.concave_hull(mp, ratio=0.4, allow_holes=False)
+                except Exception:
+                    poly = mp.convex_hull
+                if poly.is_empty or poly.geom_type != "Polygon" or poly.area < cell_area * 2.0:
+                    poly = mp.buffer(res_actual * 0.75)
+                poly = poly.simplify(res_actual * 0.6, preserve_topology=True)
+                crown_area = float(poly.area)
+            else:
+                r_est = max(0.8, min(max_crown_radius_m, h_m * 0.14))
+                poly = shapely.Point(cx, cy).buffer(r_est, quad_segs=6)
+                crown_area = float(poly.area)
+
+            if poly.geom_type == "MultiPolygon":
+                poly = max(poly.geoms, key=lambda g: g.area)
+            crown_diam = 2.0 * math.sqrt(crown_area / math.pi)
+            ring = np.asarray(poly.exterior.coords, dtype=np.float64)
+            crown_z = gz + h_m * 0.70
+            coords_3d = np.column_stack((ring[:, 0], ring[:, 1], np.full(len(ring), crown_z)))
+
+            tree_id += 1
+            features.append({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d]],
+                },
+                "properties": {
+                    "tile_id": tid, "tree_id": tree_id, "feature_type": "tree_crown",
+                    "top_x": round(cx, 3), "top_y": round(cy, 3),
+                    "ground_z": round(gz, 2), "top_z": round(tz, 2),
+                    "height_m": round(h_m, 2), "crown_diameter_m": round(crown_diam, 2),
+                    "crown_area_m2": round(crown_area, 2),
+                },
+            })
+            dxf_lines.append(("TREE_CROWNS", coords_3d))
+            dxf_lines.append(("TREE_TRUNKS", np.array([[cx, cy, gz], [cx, cy, tz]], dtype=np.float64)))
+            rows.append({
+                "tile_id": tid, "tree_id": tree_id, "x": round(cx, 3), "y": round(cy, 3),
+                "ground_z": round(gz, 2), "top_z": round(tz, 2),
+                "height_m": round(h_m, 2), "crown_diameter_m": round(crown_diam, 2),
+                "crown_area_m2": round(crown_area, 2),
+            })
+
+        if not features:
+            return tid, 0, []
+
+        gj_p = _write_geojson(for_dir / f"{tid}_trees.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(for_dir / f"{tid}_trees.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_forestry_qml(for_dir / f"{tid}_trees.qml")
+        csv_p = for_dir / f"{tid}_trees_inventory.csv"
+        with open(csv_p, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["tile_id", "tree_id", "x", "y", "ground_z", "top_z", "height_m", "crown_diameter_m", "crown_area_m2"])
+            w.writeheader()
+            w.writerows(rows)
+        return tid, tree_id, [str(gj_p), str(dxf_p), str(qml_p), str(csv_p)]
+
+    written_files: List[str] = []
+    total_trees = 0
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Running Single-Tree CHM inventory across {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_t, files = fut.result()
+            done += 1
+            if files:
+                total_trees += n_t
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(f"Forestry tile {done}/{n_targets} ({tid})…", 2.0 + 96.0 * (done / max(1, n_targets)))
+
+    if progress_callback:
+        progress_callback(f"Inventoried {total_trees} tree(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "count": total_trees,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(for_dir),
+        "files": written_files,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 9. Hydrology: D8 Stream Network & Automated River Cross-Sections
+# ═══════════════════════════════════════════════════════════════════════
+
+def _write_hydrology_qml(path: Path) -> Path:
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{hydro-rules}">
+      <rule filter="&quot;feature_type&quot; = 'stream'" key="{stream}" symbol="0" label="Stream / Channel"/>
+      <rule filter="&quot;feature_type&quot; = 'cross_section'" key="{xs}" symbol="1" label="River Cross-Section"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="14,165,233,255"/>
+            <Option name="line_width" type="QString" value="0.65"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="20,184,166,255"/>
+            <Option name="line_width" type="QString" value="0.40"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
+def _d8_flow_accumulation(grid_z: np.ndarray, res: float) -> np.ndarray:
+    """
+    Fast D8 steepest-descent flow direction + topological O(N) flow accumulation.
+    Includes micro-pit conditioning so drainage channels remain continuous.
+    Returns contributing area in m² for every cell.
+    """
+    ny, nx = grid_z.shape
+    valid = np.isfinite(grid_z)
+    if np.count_nonzero(valid) < 25:
+        return np.zeros((ny, nx), dtype=np.float64)
+
+    # Light Gaussian conditioning reduces micro-pits while preserving true valley thalwegs
+    z = np.where(valid, grid_z, np.inf)
+    # Fill isolated 1-cell sinks to min neighbor + eps
+    from scipy.ndimage import minimum_filter
+    nb_min = minimum_filter(z, size=3, mode="nearest")
+    z = np.where(valid & (z < nb_min), nb_min + 1e-4, z)
+
+    # Steepest descent among 8 neighbors (vectorized)
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    dists = (math.sqrt(2.0), 1.0, math.sqrt(2.0), 1.0, 1.0, math.sqrt(2.0), 1.0, math.sqrt(2.0))
+
+    best_slope = np.zeros((ny, nx), dtype=np.float64)
+    down_flat = np.full((ny, nx), -1, dtype=np.int64)
+
+    rr, cc = np.meshgrid(np.arange(ny, dtype=np.int64), np.arange(nx, dtype=np.int64), indexing="ij")
+    for (dr, dc), d_mult in zip(offsets, dists):
+        nr = np.clip(rr + dr, 0, ny - 1)
+        nc = np.clip(cc + dc, 0, nx - 1)
+        nz = z[nr, nc]
+        with np.errstate(invalid="ignore"):
+            slope = np.where(valid & np.isfinite(nz) & ((nr != rr) | (nc != cc)), (z - nz) / (d_mult * res), -1.0)
+        better = slope > best_slope
+        best_slope = np.where(better, slope, best_slope)
+        down_flat = np.where(better, nr * nx + nc, down_flat)
+
+    # Propagate accumulation in descending elevation order (topological O(N) pass)
+    valid_flat = np.flatnonzero(valid)
+    z_flat = z.ravel()
+    order = valid_flat[np.argsort(z_flat[valid_flat])[::-1]]
+    acc = np.zeros(ny * nx, dtype=np.float64)
+    acc[valid_flat] = 1.0
+    df = down_flat.ravel()
+    for idx in order:
+        nxt = int(df[idx])
+        if nxt >= 0:
+            acc[nxt] += acc[idx]
+
+    return (acc * (res * res)).reshape((ny, nx))
+
+
+def extract_hydrology_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 1.0,
+    min_catchment_m2: float = 2000.0,
+    min_stream_length_m: float = 10.0,
+    generate_cross_sections: bool = True,
+    cross_section_spacing_m: float = 25.0,
+    cross_section_width_m: float = 30.0,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    workers: int = 0,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Parallel, memory-bounded Hydrology extractor (D8 Stream Network + River Cross-Sections):
+      - Master-grid-aligned, NaN-masked DTM -> D8 flow accumulation (contributing area m²)
+      - Extracts continuous 3D stream polylines above *min_catchment_m2*
+      - Optionally generates perpendicular 3D river cross-sections every N meters (HEC-RAS ready)
+      - Exports GeoJSON + strict DXF R12 + QGIS QML into ``<out_dir>/hydrology/``.
+    """
+    from shapely.geometry import LineString
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"streams": 0, "cross_sections": 0, "tiles_exported": 0, "files": []}
+
+    res = float(max(0.5, resolution))
+    master_origin = (global_bbox[0], global_bbox[1])
+    buf_m = max(25.0, float(overlap_m), float(cross_section_width_m) * 0.75)
+
+    hyd_dir = Path(out_dir) / "hydrology"
+    hyd_dir.mkdir(parents=True, exist_ok=True)
+    layer_colors = {"HYDRO_STREAMS": "#0EA5E9", "HYDRO_CROSS_SECTIONS": "#14B8A6"}
+
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
+
+    def _process_one_tile(tid: str) -> Tuple[str, int, int, List[str]]:
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, _ = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2,), fallback_all_if_sparse=10)
+        if len(xs) < 30:
+            return tid, 0, 0, []
+
+        grid_z, xc, yc, x0, y0 = _build_dtm_grid(
+            xs, ys, zs,
+            resolution=res, smooth_sigma=0.8, max_gap_m=max(5.0, res * 5.0),
+            grid_origin=master_origin, bounds=buf_bbox,
+        )
+        del xs, ys, zs
+        res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else res
+        valid_g = np.isfinite(grid_z)
+        if np.count_nonzero(valid_g) < 36:
+            return tid, 0, 0, []
+
+        z_filled = np.where(valid_g, grid_z, float(np.nanmedian(grid_z)))
+        acc_m2 = _d8_flow_accumulation(grid_z, res_actual)
+        stream_mask = valid_g & (acc_m2 >= float(min_catchment_m2))
+        if not np.any(stream_mask):
+            return tid, 0, 0, []
+
+        raw_streams = _trace_binary_polylines(stream_mask, xc, yc)
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        stream_id = 0
+        xs_id = 0
+        half_w = float(cross_section_width_m) * 0.5
+        n_xs_pts = max(11, int(round(cross_section_width_m / max(res_actual * 0.5, 0.5))) | 1)
+
+        for chain_xy in raw_streams:
+            if len(chain_xy) < 2:
+                continue
+            ls = LineString(chain_xy).simplify(res_actual * 0.7, preserve_topology=False)
+            if ls.is_empty or len(ls.coords) < 2:
+                continue
+            simp_xy = np.asarray(ls.coords, dtype=np.float64)
+
+            for piece in _clip_polyline_to_bbox(simp_xy, core_bbox):
+                if len(piece) < 2:
+                    continue
+                diffs = np.diff(piece, axis=0)
+                seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+                total_len = float(np.sum(seg_lens))
+                if total_len < min_stream_length_m:
+                    continue
+
+                pz = _sample_grid_z(piece[:, 0], piece[:, 1], z_filled, x0, y0, res_actual)
+                coords_3d = np.column_stack((piece[:, 0], piece[:, 1], pz))
+                ix_s = np.clip(np.round((piece[:, 0] - x0) / res_actual - 0.5).astype(int), 0, acc_m2.shape[1] - 1)
+                iy_s = np.clip(np.round((piece[:, 1] - y0) / res_actual - 0.5).astype(int), 0, acc_m2.shape[0] - 1)
+                max_acc = float(np.max(acc_m2[iy_s, ix_s]))
+
+                stream_id += 1
+                features.append({
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
+                    },
+                    "properties": {
+                        "tile_id": tid, "feature_type": "stream", "stream_id": stream_id,
+                        "length_m": round(total_len, 2), "max_catchment_m2": round(max_acc, 1),
+                        "min_z": round(float(pz.min()), 2), "max_z": round(float(pz.max()), 2),
+                    },
+                })
+                dxf_lines.append(("HYDRO_STREAMS", coords_3d))
+
+                # Automated perpendicular 3D river cross-sections every cross_section_spacing_m
+                if generate_cross_sections and cross_section_spacing_m > 0.0:
+                    cum = np.concatenate(([0.0], np.cumsum(seg_lens)))
+                    stations = np.arange(cross_section_spacing_m * 0.5, total_len, cross_section_spacing_m)
+                    for st in stations:
+                        si = max(0, min(len(seg_lens) - 1, int(np.searchsorted(cum, st, side="right")) - 1))
+                        slen = float(seg_lens[si])
+                        if slen < 1e-6:
+                            continue
+                        frac = (float(st) - float(cum[si])) / slen
+                        cx = float(piece[si, 0] + frac * diffs[si, 0])
+                        cy = float(piece[si, 1] + frac * diffs[si, 1])
+                        # Unit normal perpendicular to stream tangent
+                        nx_u = -float(diffs[si, 1]) / slen
+                        ny_u = float(diffs[si, 0]) / slen
+                        offsets_w = np.linspace(-half_w, half_w, n_xs_pts)
+                        qx = cx + offsets_w * nx_u
+                        qy = cy + offsets_w * ny_u
+                        qz = _sample_grid_z(qx, qy, z_filled, x0, y0, res_actual)
+                        xs_3d = np.column_stack((qx, qy, qz))
+                        xs_id += 1
+                        features.append({
+                            "type": "Feature",
+                            "geometry": {
+                                "type": "LineString",
+                                "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in xs_3d],
+                            },
+                            "properties": {
+                                "tile_id": tid, "feature_type": "cross_section",
+                                "stream_id": stream_id, "cross_section_id": xs_id,
+                                "station_m": round(float(st), 1), "width_m": round(float(cross_section_width_m), 1),
+                                "thalweg_z": round(float(qz.min()), 2), "bank_max_z": round(float(qz.max()), 2),
+                            },
+                        })
+                        dxf_lines.append(("HYDRO_CROSS_SECTIONS", xs_3d))
+
+        if not features:
+            return tid, 0, 0, []
+
+        gj_p = _write_geojson(hyd_dir / f"{tid}_hydrology.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(hyd_dir / f"{tid}_hydrology.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_hydrology_qml(hyd_dir / f"{tid}_hydrology.qml")
+        return tid, stream_id, xs_id, [str(gj_p), str(dxf_p), str(qml_p)]
+
+    written_files: List[str] = []
+    total_streams = 0
+    total_xs = 0
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Running Hydrology (D8 streams & cross-sections) across {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_s, n_x, files = fut.result()
+            done += 1
+            if files:
+                total_streams += n_s
+                total_xs += n_x
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(f"Hydrology tile {done}/{n_targets} ({tid})…", 2.0 + 96.0 * (done / max(1, n_targets)))
+
+    if progress_callback:
+        progress_callback(f"Extracted {total_streams} stream(s) & {total_xs} cross-section(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "streams": total_streams,
+        "cross_sections": total_xs,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(hyd_dir),
+        "files": written_files,
+    }

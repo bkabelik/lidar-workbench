@@ -167,6 +167,69 @@ class _ProductsWorker(QThread):
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
+                elif name == "clearance":
+                    results["clearance"] = prod_mod.extract_powerline_clearance_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
+                        crit_dist_m=params["crit_dist"],
+                        warn_dist_m=params["warn_dist"],
+                        min_ground_clearance_m=params["min_ground"],
+                        check_fall_in=params["check_fall_in"],
+                        fall_in_corridor_m=params["fall_in_corridor"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "road_markings":
+                    results["road_markings"] = prod_mod.extract_road_markings_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
+                        resolution=params["resolution"],
+                        threshold_sigma=params["threshold_sigma"],
+                        min_boost_ratio=params["min_boost_ratio"],
+                        min_area_m2=params["min_area"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "forestry":
+                    results["forestry"] = prod_mod.extract_trees_chm_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
+                        resolution=params["resolution"],
+                        min_tree_height_m=params["min_height"],
+                        min_crown_radius_m=params["min_crown_r"],
+                        max_crown_radius_m=params["max_crown_r"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
+                elif name == "hydrology":
+                    results["hydrology"] = prod_mod.extract_hydrology_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
+                        resolution=params["resolution"],
+                        min_catchment_m2=params["min_catchment"],
+                        min_stream_length_m=params["min_length"],
+                        generate_cross_sections=params["cross_sections"],
+                        cross_section_spacing_m=params["xs_spacing"],
+                        cross_section_width_m=params["xs_width"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
+                        crs_epsg=self._crs_epsg,
+                        progress_callback=_cb,
+                    )
 
             self.progress.emit("All selected products generated.", 100.0)
             self.finished_ok.emit(results)
@@ -202,7 +265,7 @@ class ProductsDialog(QDialog):
         self._cnt_minor_color: str = "#94A3B8"
 
         self.setWindowTitle("Products & Feature Extraction")
-        self.setMinimumSize(660, 620)
+        self.setMinimumSize(780, 640)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -220,7 +283,11 @@ class ProductsDialog(QDialog):
         tabs.addTab(self._build_breaklines_tab(), "Breaklines")
         tabs.addTab(self._build_volume_tab(), "Volume")
         tabs.addTab(self._build_powerlines_tab(), "Powerlines")
-        tabs.addTab(self._build_buildings_tab(), "Buildings & LODs")
+        tabs.addTab(self._build_clearance_tab(), "Clearance")
+        tabs.addTab(self._build_buildings_tab(), "Buildings")
+        tabs.addTab(self._build_road_markings_tab(), "Road Markings")
+        tabs.addTab(self._build_forestry_tab(), "Forestry / CHM")
+        tabs.addTab(self._build_hydrology_tab(), "Hydrology")
         layout.addWidget(tabs)
 
         # Progress & Log
@@ -433,6 +500,97 @@ class ProductsDialog(QDialog):
         form.addRow(self._bld_lod2)
         return w
 
+    def _build_clearance_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_clearance = QCheckBox("Powerline Clearance & Danger-Tree Analysis (GeoJSON + DXF + CSV → powerline_clearance/)")
+        self._chk_clearance.setChecked(False)
+        form.addRow(self._chk_clearance)
+
+        self._clr_crit = QDoubleSpinBox(); self._clr_crit.setRange(0.5, 20.0); self._clr_crit.setValue(3.0); self._clr_crit.setSuffix(" m")
+        form.addRow("Critical 3D Distance:", self._clr_crit)
+
+        self._clr_warn = QDoubleSpinBox(); self._clr_warn.setRange(1.0, 30.0); self._clr_warn.setValue(5.0); self._clr_warn.setSuffix(" m")
+        form.addRow("Warning 3D Distance:", self._clr_warn)
+
+        self._clr_gnd = QDoubleSpinBox(); self._clr_gnd.setRange(1.0, 30.0); self._clr_gnd.setValue(6.0); self._clr_gnd.setSuffix(" m")
+        form.addRow("Min Ground Clearance:", self._clr_gnd)
+
+        self._clr_fallin = QCheckBox("Check Fall-In Danger Trees (tree height > horizontal distance to wire)")
+        self._clr_fallin.setChecked(True)
+        form.addRow(self._clr_fallin)
+
+        self._clr_corr = QDoubleSpinBox(); self._clr_corr.setRange(5.0, 50.0); self._clr_corr.setValue(15.0); self._clr_corr.setSuffix(" m")
+        form.addRow("Fall-In Corridor Half-Width:", self._clr_corr)
+        return w
+
+    def _build_road_markings_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_road_markings = QCheckBox("Extract Intensity Road Markings (GeoJSON + DXF + QML → road_markings/)")
+        self._chk_road_markings.setChecked(False)
+        form.addRow(self._chk_road_markings)
+
+        self._rm_res = QDoubleSpinBox(); self._rm_res.setRange(0.05, 0.50); self._rm_res.setValue(0.10); self._rm_res.setSingleStep(0.05); self._rm_res.setSuffix(" m")
+        form.addRow("Intensity Grid Resolution:", self._rm_res)
+
+        self._rm_sigma = QDoubleSpinBox(); self._rm_sigma.setRange(1.0, 6.0); self._rm_sigma.setValue(2.2); self._rm_sigma.setSingleStep(0.2); self._rm_sigma.setSuffix(" σ")
+        form.addRow("Local Contrast Threshold:", self._rm_sigma)
+
+        self._rm_boost = QDoubleSpinBox(); self._rm_boost.setRange(1.05, 3.0); self._rm_boost.setValue(1.35); self._rm_boost.setSingleStep(0.05); self._rm_boost.setSuffix(" ×")
+        form.addRow("Min Reflectance Boost:", self._rm_boost)
+
+        self._rm_area = QDoubleSpinBox(); self._rm_area.setRange(0.03, 5.0); self._rm_area.setValue(0.12); self._rm_area.setSingleStep(0.05); self._rm_area.setSuffix(" m²")
+        form.addRow("Min Marking Area:", self._rm_area)
+        return w
+
+    def _build_forestry_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_forestry = QCheckBox("Single-Tree Forestry Inventory / CHM (GeoJSON + DXF + CSV → forestry/)")
+        self._chk_forestry.setChecked(False)
+        form.addRow(self._chk_forestry)
+
+        self._for_res = QDoubleSpinBox(); self._for_res.setRange(0.25, 2.0); self._for_res.setValue(0.5); self._for_res.setSingleStep(0.25); self._for_res.setSuffix(" m")
+        form.addRow("CHM Resolution:", self._for_res)
+
+        self._for_minh = QDoubleSpinBox(); self._for_minh.setRange(1.0, 20.0); self._for_minh.setValue(3.0); self._for_minh.setSuffix(" m")
+        form.addRow("Min Tree Height:", self._for_minh)
+
+        self._for_minr = QDoubleSpinBox(); self._for_minr.setRange(0.5, 6.0); self._for_minr.setValue(1.8); self._for_minr.setSingleStep(0.2); self._for_minr.setSuffix(" m")
+        form.addRow("Min Crown Radius:", self._for_minr)
+
+        self._for_maxr = QDoubleSpinBox(); self._for_maxr.setRange(2.0, 20.0); self._for_maxr.setValue(8.0); self._for_maxr.setSuffix(" m")
+        form.addRow("Max Crown Radius:", self._for_maxr)
+        return w
+
+    def _build_hydrology_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._chk_hydrology = QCheckBox("Hydrology: D8 Stream Network & River Cross-Sections (GeoJSON + DXF → hydrology/)")
+        self._chk_hydrology.setChecked(False)
+        form.addRow(self._chk_hydrology)
+
+        self._hyd_res = QDoubleSpinBox(); self._hyd_res.setRange(0.5, 5.0); self._hyd_res.setValue(1.0); self._hyd_res.setSuffix(" m")
+        form.addRow("DTM Resolution:", self._hyd_res)
+
+        self._hyd_catch = QDoubleSpinBox(); self._hyd_catch.setRange(100.0, 500000.0); self._hyd_catch.setValue(2000.0); self._hyd_catch.setSingleStep(500.0); self._hyd_catch.setSuffix(" m²")
+        form.addRow("Min Catchment Area:", self._hyd_catch)
+
+        self._hyd_minlen = QDoubleSpinBox(); self._hyd_minlen.setRange(2.0, 200.0); self._hyd_minlen.setValue(10.0); self._hyd_minlen.setSuffix(" m")
+        form.addRow("Min Stream Length:", self._hyd_minlen)
+
+        self._hyd_xs = QCheckBox("Generate Perpendicular 3D River Cross-Sections (HEC-RAS ready)")
+        self._hyd_xs.setChecked(True)
+        form.addRow(self._hyd_xs)
+
+        self._hyd_xs_sp = QDoubleSpinBox(); self._hyd_xs_sp.setRange(5.0, 200.0); self._hyd_xs_sp.setValue(25.0); self._hyd_xs_sp.setSuffix(" m")
+        form.addRow("Cross-Section Spacing:", self._hyd_xs_sp)
+
+        self._hyd_xs_w = QDoubleSpinBox(); self._hyd_xs_w.setRange(5.0, 200.0); self._hyd_xs_w.setValue(30.0); self._hyd_xs_w.setSuffix(" m")
+        form.addRow("Cross-Section Width:", self._hyd_xs_w)
+        return w
+
     def _on_run(self):
         tasks = {
             "contours": {
@@ -478,6 +636,41 @@ class ProductsDialog(QDialog):
                 "min_area": self._bld_area.value(),
                 "lod1": self._bld_lod1.isChecked(),
                 "lod2": self._bld_lod2.isChecked(),
+                "workers": self._cnt_workers.value(),
+            },
+            "clearance": {
+                "enabled": self._chk_clearance.isChecked(),
+                "crit_dist": self._clr_crit.value(),
+                "warn_dist": self._clr_warn.value(),
+                "min_ground": self._clr_gnd.value(),
+                "check_fall_in": self._clr_fallin.isChecked(),
+                "fall_in_corridor": self._clr_corr.value(),
+                "workers": self._cnt_workers.value(),
+            },
+            "road_markings": {
+                "enabled": self._chk_road_markings.isChecked(),
+                "resolution": self._rm_res.value(),
+                "threshold_sigma": self._rm_sigma.value(),
+                "min_boost_ratio": self._rm_boost.value(),
+                "min_area": self._rm_area.value(),
+                "workers": self._cnt_workers.value(),
+            },
+            "forestry": {
+                "enabled": self._chk_forestry.isChecked(),
+                "resolution": self._for_res.value(),
+                "min_height": self._for_minh.value(),
+                "min_crown_r": self._for_minr.value(),
+                "max_crown_r": self._for_maxr.value(),
+                "workers": self._cnt_workers.value(),
+            },
+            "hydrology": {
+                "enabled": self._chk_hydrology.isChecked(),
+                "resolution": self._hyd_res.value(),
+                "min_catchment": self._hyd_catch.value(),
+                "min_length": self._hyd_minlen.value(),
+                "cross_sections": self._hyd_xs.isChecked(),
+                "xs_spacing": self._hyd_xs_sp.value(),
+                "xs_width": self._hyd_xs_w.value(),
                 "workers": self._cnt_workers.value(),
             },
         }
@@ -531,6 +724,24 @@ class ProductsDialog(QDialog):
             elif k == "buildings":
                 lines.append(
                     f"• Buildings: {v.get('count', 0)} footprints + LOD1/LOD2 across {v.get('tiles_exported', 0)} tile(s) → <code>buildings/</code>"
+                )
+            elif k == "clearance":
+                lines.append(
+                    f"• Powerline Clearance: {v.get('critical', 0)} critical, {v.get('warning', 0)} warning, "
+                    f"{v.get('fall_in', 0)} fall-in, {v.get('low_ground', 0)} low-ground → <code>powerline_clearance/</code>"
+                )
+            elif k == "road_markings":
+                lines.append(
+                    f"• Road Markings: {v.get('count', 0)} markings across {v.get('tiles_exported', 0)} tile(s) → <code>road_markings/</code>"
+                )
+            elif k == "forestry":
+                lines.append(
+                    f"• Forestry / CHM: {v.get('count', 0)} trees across {v.get('tiles_exported', 0)} tile(s) → <code>forestry/</code>"
+                )
+            elif k == "hydrology":
+                lines.append(
+                    f"• Hydrology: {v.get('streams', 0)} streams, {v.get('cross_sections', 0)} cross-sections "
+                    f"across {v.get('tiles_exported', 0)} tile(s) → <code>hydrology/</code>"
                 )
         lines.append(f"<br>Saved to: <code>{self._out_dir}</code>")
         self._log.setHtml("<br>".join(lines))

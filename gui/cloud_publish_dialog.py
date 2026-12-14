@@ -225,6 +225,10 @@ class CloudPublishDialog(QDialog):
         self._chk_prod_footprints = _make_prod_chk("Building Footprints", "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"])
         self._chk_prod_lods = _make_prod_chk("3D Buildings (LOD1 / LOD2)", "buildings", ["*_buildings_lod2.obj", "*_buildings_lod2.city.json", "*_buildings_lod1.obj", "*_buildings_lod1.city.json", "buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"])
         self._chk_prod_powerlines = _make_prod_chk("Powerlines & Poles (3D Catenary)", "powerlines", ["*_powerlines.geojson", "*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"])
+        self._chk_prod_clearance = _make_prod_chk("Powerline Clearance & Danger Trees", "powerline_clearance", ["*_clearance.geojson", "*_clearance.dxf", "*_clearance_report.csv"])
+        self._chk_prod_road_markings = _make_prod_chk("Intensity Road Markings", "road_markings", ["*_road_markings.geojson", "*_road_markings.dxf"])
+        self._chk_prod_forestry = _make_prod_chk("Single-Tree Forestry / CHM", "forestry", ["*_trees.geojson", "*_trees.dxf", "*_trees_inventory.csv"])
+        self._chk_prod_hydrology = _make_prod_chk("Hydrology (Streams & Cross-Sections)", "hydrology", ["*_hydrology.geojson", "*_hydrology.dxf"])
         self._chk_prod_volume = _make_prod_chk("Volume Calculation Report", "volume", ["volume_report.json", "volume_report.csv"])
         layout.addWidget(prod_group)
 
@@ -643,6 +647,10 @@ class CloudPublishDialog(QDialog):
                 (self._chk_prod_breaklines, "breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
                 (self._chk_prod_footprints, "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"], "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
                 (self._chk_prod_powerlines, "powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
+                (self._chk_prod_clearance, "powerline_clearance", ["*_clearance.geojson"], "Powerline Clearance", {"stroke": "#ef4444", "stroke-width": 2.5}),
+                (self._chk_prod_road_markings, "road_markings", ["*_road_markings.geojson"], "Road Markings", {"stroke": "#ffffff", "fill": "#ffffff", "fill-opacity": 0.7}),
+                (self._chk_prod_forestry, "forestry", ["*_trees.geojson"], "Forestry Trees", {"stroke": "#16a34a", "fill": "#22c55e", "fill-opacity": 0.35}),
+                (self._chk_prod_hydrology, "hydrology", ["*_hydrology.geojson"], "Hydrology", {"stroke": "#0ea5e9", "stroke-width": 2.0}),
             ]
             for chk, subdir, pats, lname, style in _prod_vec_specs:
                 if not chk.isChecked():
@@ -772,6 +780,10 @@ class CloudPublishDialog(QDialog):
                     (self._chk_prod_footprints, "buildings_footprints", "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"]),
                     (self._chk_prod_lods, "buildings_lod", "buildings", ["*_buildings_lod2.obj", "*_buildings_lod2.city.json", "*_buildings_lod1.obj", "*_buildings_lod1.city.json", "buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
                     (self._chk_prod_powerlines, "powerlines", "powerlines", ["*_powerlines.geojson", "*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
+                    (self._chk_prod_clearance, "powerline_clearance", "powerline_clearance", ["*_clearance.geojson", "*_clearance.dxf", "*_clearance.qml", "*_clearance_report.csv"]),
+                    (self._chk_prod_road_markings, "road_markings", "road_markings", ["*_road_markings.geojson", "*_road_markings.dxf", "*_road_markings.qml"]),
+                    (self._chk_prod_forestry, "forestry", "forestry", ["*_trees.geojson", "*_trees.dxf", "*_trees.qml", "*_trees_inventory.csv"]),
+                    (self._chk_prod_hydrology, "hydrology", "hydrology", ["*_hydrology.geojson", "*_hydrology.dxf", "*_hydrology.qml"]),
                     (self._chk_prod_volume, "volume_report", "volume", ["volume_report.json", "volume_report.csv"]),
                 ]
                 for chk, atype, subdir, pats in _prod_uploads:

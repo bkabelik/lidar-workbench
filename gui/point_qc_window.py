@@ -886,6 +886,8 @@ class PointQCWindow(QMainWindow):
         _load_geojson_lines("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
         _load_geojson_lines("breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
         _load_geojson_lines("powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
+        _load_geojson_lines("powerline_clearance", ["*_clearance.geojson"], "powerline_clearance", (0.94, 0.27, 0.27))
+        _load_geojson_lines("hydrology", ["*_hydrology.geojson"], "hydrology", (0.05, 0.65, 0.91))
 
         # Prefer LOD2 over LOD1 if both exist (supports tiled *_buildings_lod2.obj + legacy root)
         lod2_files = _find_prod_files("buildings", ["*_buildings_lod2.obj", "buildings_lod2.obj"])
