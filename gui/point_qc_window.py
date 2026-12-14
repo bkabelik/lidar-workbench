@@ -785,7 +785,7 @@ class PointQCWindow(QMainWindow):
     def _ensure_qc_view_3d(self):
         if self._qc_view_3d is None:
             from .view_3d import View3D
-            self._qc_view_3d = View3D(self._qc_3d_container)
+            self._qc_view_3d = View3D(self._qc_3d_container, dedicated_renderer=True)
             lay = self._qc_3d_container.layout()
             if self._qc_3d_placeholder is not None:
                 self._qc_3d_placeholder.hide()

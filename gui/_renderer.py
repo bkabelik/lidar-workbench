@@ -126,6 +126,27 @@ class _VisualizerSceneAdapter:
     def has_geometry(self, name: str) -> bool:
         return name in self._geometries
 
+    @property
+    def bounding_box(self):
+        """Return combined AxisAlignedBoundingBox across all geometries in this scene."""
+        import open3d as o3d
+        import numpy as np
+        mins, maxs = [], []
+        for g in self._geometries.values():
+            try:
+                bb = g.get_axis_aligned_bounding_box()
+                if not bb.is_empty():
+                    mins.append(np.asarray(bb.min_bound, dtype=np.float64))
+                    maxs.append(np.asarray(bb.max_bound, dtype=np.float64))
+            except Exception:
+                pass
+        if not mins:
+            return o3d.geometry.AxisAlignedBoundingBox()
+        return o3d.geometry.AxisAlignedBoundingBox(
+            np.min(np.vstack(mins), axis=0),
+            np.max(np.vstack(maxs), axis=0),
+        )
+
     def set_background(self, color):
         import numpy as np
         try:
@@ -269,3 +290,27 @@ def get_shared_offscreen_renderer(width: int = 800, height: int = 600):
             _shared_offscreen_renderer = None
 
     return _shared_offscreen_renderer
+
+
+def create_dedicated_offscreen_renderer(width: int = 800, height: int = 600):
+    """
+    Create an independent offscreen renderer (separate scene & OpenGL context)
+    for secondary 3D windows such as PointQC so they never overwrite or conflict
+    with the Main Window's 3D point cloud scene.
+    """
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            r = VisualizerOffscreenAdapter(width, height)
+            logger.info("Created dedicated Windows OpenGL offscreen renderer (%dx%d)", width, height)
+            return r
+        except Exception as exc:
+            logger.warning("Failed to create dedicated VisualizerOffscreenAdapter: %s", exc)
+
+    try:
+        r = VisualizerOffscreenAdapter(width, height)
+        logger.info("Created dedicated OpenGL offscreen renderer (%dx%d)", width, height)
+        return r
+    except Exception:
+        return get_shared_offscreen_renderer(width, height)

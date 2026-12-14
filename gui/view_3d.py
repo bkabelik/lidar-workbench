@@ -228,8 +228,9 @@ class View3D(QWidget):
     point_picked = Signal(int, float, float, float, int, int)
     # (index, x, y, z, classification, intensity)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, dedicated_renderer: bool = False):
         super().__init__(parent)
+        self._dedicated_renderer = bool(dedicated_renderer)
         self._point_data = None
         self._colour_mode = "class"
         self._has_geometry = False
@@ -313,11 +314,18 @@ class View3D(QWidget):
         # Cleanup is done explicitly via MultiViewWidget.cleanup().
 
     def _cleanup_renderer(self):
-        """Safely release geometries without destroying the shared Filament engine."""
+        """Safely release geometries (and close renderer if dedicated to this widget)."""
         self._safe_clear_scene()
         self._picked_geom = None
         self._highlight_geom = None
         self._marker_geom = None
+        if self._dedicated_renderer and self._renderer is not None and hasattr(self._renderer, "close"):
+            try:
+                self._renderer.close()
+            except Exception:
+                pass
+            self._renderer = None
+            self._scene = None
 
     # ── public API ─────────────────────────────────────────────────
 
@@ -780,8 +788,12 @@ class View3D(QWidget):
     def _init_renderer(self):
         if self._renderer is not None:
             return
-        from ._renderer import get_shared_offscreen_renderer
-        self._renderer = get_shared_offscreen_renderer(800, 600)
+        if self._dedicated_renderer:
+            from ._renderer import create_dedicated_offscreen_renderer
+            self._renderer = create_dedicated_offscreen_renderer(800, 600)
+        else:
+            from ._renderer import get_shared_offscreen_renderer
+            self._renderer = get_shared_offscreen_renderer(800, 600)
         if self._renderer is not None:
             self._scene = self._renderer.scene
         else:
