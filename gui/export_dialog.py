@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -41,22 +42,9 @@ from ..export_manager import (
 
 logger = logging.getLogger("lidar_workbench.gui.export_dialog")
 
-# ── common ASPRS classes the user is likely to select for DSM ───────────
-DSM_CLASS_OPTIONS: List[Tuple[int, str]] = [
-    (1, "Unassigned"),
-    (2, "Ground"),
-    (3, "Low Vegetation"),
-    (4, "Medium Vegetation"),
-    (5, "High Vegetation"),
-    (6, "Building"),
-    (7, "Low Point (Noise)"),
-    (9, "Water"),
-    (10, "Rail"),
-    (11, "Road Surface"),
-    (15, "Transmission Tower"),
-    (17, "Bridge Deck"),
-    (20, "Ignored Ground"),
-]
+# ── Full ASPRS class list (0–18) matching the side panel ───────────────
+DSM_CLASS_OPTIONS: List[Tuple[int, str]] = sorted(ASPRS_CLASS_NAMES.items())
+DSM_DEFAULT_UNCHECKED: frozenset[int] = frozenset({0, 1, 7, 18})
 
 
 class _ExportWorker(QThread):
@@ -200,12 +188,19 @@ class ExportDialog(QDialog):
         dsm_layout = QVBoxLayout(self._dsm_class_group)
 
         self._dsm_class_checks: Dict[int, QCheckBox] = {}
-        for code, name in DSM_CLASS_OPTIONS:
+        class_grid = QGridLayout()
+        class_grid.setHorizontalSpacing(16)
+        class_grid.setVerticalSpacing(4)
+        half = (len(DSM_CLASS_OPTIONS) + 1) // 2
+        for idx, (code, name) in enumerate(DSM_CLASS_OPTIONS):
             cb = QCheckBox(f"Class {code} — {name}")
-            # Default: include surface points, structures, bridge decks, roads, and water
-            cb.setChecked(code in {1, 2, 3, 4, 5, 6, 9, 10, 11, 17, 20})
+            # Default: all surface/feature classes checked; 0, 1, 7 (Low Point), 18 (High Noise) unchecked
+            cb.setChecked(code not in DSM_DEFAULT_UNCHECKED)
             self._dsm_class_checks[code] = cb
-            dsm_layout.addWidget(cb)
+            row = idx % half
+            col = idx // half
+            class_grid.addWidget(cb, row, col)
+        dsm_layout.addLayout(class_grid)
 
         # Select all / none buttons
         btn_row = QHBoxLayout()

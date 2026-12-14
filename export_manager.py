@@ -54,7 +54,9 @@ class ExportConfig:
     ground_class: int = 2
 
     # For DSM — which ASPRS classes to include (empty = all)
-    dsm_classes: Set[int] = field(default_factory=lambda: {1, 2, 3, 4, 5, 6, 9, 10, 11, 17, 20})
+    dsm_classes: Set[int] = field(
+        default_factory=lambda: {2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+    )
     fill_dsm_voids: bool = True
 
     # Tiling
