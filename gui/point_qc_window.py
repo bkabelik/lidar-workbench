@@ -1051,9 +1051,31 @@ class PointQCWindow(QMainWindow):
                         v3.remove_overlay(key)
                         self._3d_synced_keys.discard(key)
 
+        # Sync 3D Basemap (Satellite / Orthophoto / OSM) alongside vector/mesh layers
+        self._sync_3d_basemap()
+
         for old_k in list(self._3d_synced_keys - desired_keys):
             v3.remove_overlay(old_k)
             self._3d_synced_keys.discard(old_k)
+
+    def _sync_3d_basemap(self) -> None:
+        """Keep the 3D QC view's textured ground basemap in sync with the active 2D basemap."""
+        if self._qc_view_3d is None or not self._qc_3d_container.isVisible():
+            return
+        v3 = self._qc_view_3d
+        basemap_grp = self._get_osm_group()
+        visible = (
+            hasattr(self, "_osm_layer")
+            and self._osm_layer.visible
+            and (basemap_grp is None or basemap_grp.visible)
+        )
+        if not visible:
+            v3.remove_overlay("_basemap_3d")
+            return
+        rgba = getattr(self, "_last_osm_raw_rgba", None)
+        bounds = getattr(self, "_last_osm_bounds", None)
+        if rgba is not None and bounds is not None:
+            v3.add_overlay_basemap("_basemap_3d", rgba, bounds)
 
     def _discover_product_layers(self, populate_tree: bool = True) -> int:
         """
@@ -2021,6 +2043,7 @@ class PointQCWindow(QMainWindow):
         if not self._osm_layer.visible or (basemap_grp and not basemap_grp.visible):
             if hasattr(self, "_osm_item") and self._osm_item is not None:
                 self._osm_item.hide()
+            self._sync_3d_basemap()
             return
 
         view_rect = self._view_box.viewRect()
@@ -2074,6 +2097,7 @@ class PointQCWindow(QMainWindow):
         self._last_osm_raw_rgba = rgba
         self._last_osm_bounds = bounds
         self._update_osm_item_display()
+        self._sync_3d_basemap()
 
     def _update_osm_item_display(self) -> None:
         if not hasattr(self, "_osm_item") or self._osm_item is None:

@@ -1070,6 +1070,144 @@ class View3D(QWidget):
             logger.warning("Could not build 3D tree models %s: %s", name, exc)
             return False
 
+    def add_overlay_basemap(
+        self,
+        name: str,
+        rgba: np.ndarray,
+        bounds: tuple,
+        z_elevation: Optional[float] = None,
+    ) -> bool:
+        """
+        Display a georeferenced Satellite / Orthophoto / OSM basemap in the 3D view.
+        When a point cloud is loaded, drapes the basemap onto a smooth terrain grid
+        derived from ground points; otherwise renders a flat textured ground plane.
+        """
+        if self._scene is None or not HAS_OPEN3D or rgba is None or rgba.size == 0:
+            return False
+        gname = f"_prod_{name}"
+        if not hasattr(self, "_product_geoms"):
+            self._product_geoms = []
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+
+            minx, miny, maxx, maxy = (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3]))
+            dx = maxx - minx
+            dy = maxy - miny
+            if dx <= 0.1 or dy <= 0.1:
+                return False
+
+            rgb = np.ascontiguousarray(rgba[..., :3], dtype=np.uint8)
+
+            # Determine elevation surface: drape onto terrain if point cloud is loaded
+            z_grid = None
+            grid_n = 48
+            if self._point_data is not None and len(self._point_data.get("x", [])) >= 50:
+                ox_p = float(self._world_offset[0]) if self._world_offset is not None else 0.0
+                oy_p = float(self._world_offset[1]) if self._world_offset is not None else 0.0
+                oz_p = float(self._world_offset[2]) if self._world_offset is not None else 0.0
+                px = self._point_data["x"] + ox_p
+                py = self._point_data["y"] + oy_p
+                pz = self._point_data["z"] + oz_p
+                cls = self._point_data.get("classification")
+                if cls is not None:
+                    gm = (cls == 2)
+                    if np.count_nonzero(gm) >= 50:
+                        px, py, pz = px[gm], py[gm], pz[gm]
+                in_b = (px >= minx) & (px <= maxx) & (py >= miny) & (py <= maxy)
+                if np.count_nonzero(in_b) >= 30:
+                    gx = px[in_b]
+                    gy = py[in_b]
+                    gz = pz[in_b]
+                    ix = np.clip(((gx - minx) / dx * (grid_n - 1)).astype(np.int32), 0, grid_n - 1)
+                    iy = np.clip(((gy - miny) / dy * (grid_n - 1)).astype(np.int32), 0, grid_n - 1)
+                    z_sum = np.zeros((grid_n, grid_n), dtype=np.float64)
+                    z_cnt = np.zeros((grid_n, grid_n), dtype=np.int32)
+                    np.add.at(z_sum, (iy, ix), gz)
+                    np.add.at(z_cnt, (iy, ix), 1)
+                    valid = z_cnt > 0
+                    z_raw = np.where(valid, z_sum / np.maximum(z_cnt, 1), np.nan)
+                    if not np.all(valid):
+                        from scipy.ndimage import distance_transform_edt
+                        _, nearest = distance_transform_edt(~valid, return_indices=True)
+                        z_raw = z_raw[nearest[0], nearest[1]]
+                    from scipy.ndimage import gaussian_filter
+                    z_grid = gaussian_filter(z_raw, sigma=1.0) - 0.20  # slight offset below ground pts
+
+            if z_grid is not None:
+                xs_1d = np.linspace(minx, maxx, grid_n)
+                ys_1d = np.linspace(miny, maxy, grid_n)
+                xx, yy = np.meshgrid(xs_1d, ys_1d)  # (ny, nx), iy=0 is miny (South)
+                zz = z_grid
+                ny, nx = grid_n, grid_n
+            else:
+                if z_elevation is not None:
+                    z_val = float(z_elevation)
+                elif self._world_offset is not None:
+                    try:
+                        bb = self._scene.bounding_box
+                        if not bb.is_empty():
+                            z_val = float(bb.min_bound[2]) + float(self._world_offset[2]) - 0.5
+                        else:
+                            z_val = float(self._world_offset[2])
+                    except Exception:
+                        z_val = float(self._world_offset[2])
+                else:
+                    z_val = 0.0
+                xx = np.array([[minx, maxx], [minx, maxx]], dtype=np.float64)
+                yy = np.array([[miny, miny], [maxy, maxy]], dtype=np.float64)
+                zz = np.full((2, 2), z_val, dtype=np.float64)
+                ny, nx = 2, 2
+
+            verts_w = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
+            auto_fit = False
+            if self._world_offset is None:
+                self._world_offset = np.array([
+                    float(verts_w[:, 0].mean()), float(verts_w[:, 1].mean()), float(verts_w[:, 2].mean())
+                ])
+                auto_fit = True
+            verts_l = verts_w - self._world_offset
+
+            # Vectorized quad triangulation (CCW upward-facing)
+            r_idx = np.arange(ny - 1, dtype=np.int32)[:, None]
+            c_idx = np.arange(nx - 1, dtype=np.int32)[None, :]
+            i00 = (r_idx * nx + c_idx).ravel()
+            i10 = i00 + 1
+            i01 = i00 + nx
+            i11 = i01 + 1
+            tris = np.vstack((
+                np.column_stack((i00, i10, i11)),
+                np.column_stack((i00, i11, i01)),
+            )).astype(np.int32)
+
+            # UV coordinates: u=0 West -> 1 East; v=0 North (row 0) -> 1 South (row H-1)
+            u_vert = (verts_w[:, 0] - minx) / dx
+            v_vert = (maxy - verts_w[:, 1]) / dy
+            uv_vert = np.column_stack((u_vert, v_vert))
+            tri_uvs = uv_vert[tris.ravel()]
+
+            mesh = o3d.geometry.TriangleMesh()
+            mesh.vertices = o3d.utility.Vector3dVector(verts_l)
+            mesh.triangles = o3d.utility.Vector3iVector(tris)
+            mesh.triangle_uvs = o3d.utility.Vector2dVector(tri_uvs)
+            mesh.triangle_material_ids = o3d.utility.IntVector(np.zeros(len(tris), dtype=np.int32))
+            mesh.textures = [o3d.geometry.Image(rgb)]
+            mesh.compute_vertex_normals()
+
+            mat = o3d_render.MaterialRecord()
+            mat.shader = "defaultUnlit"
+            mat.albedo_img = o3d.geometry.Image(rgb)
+            self._scene.add_geometry(gname, mesh, mat)
+            if gname not in self._product_geoms:
+                self._product_geoms.append(gname)
+            if auto_fit:
+                self._fit_camera(verts_l[:, 0], verts_l[:, 1], verts_l[:, 2])
+            self._render()
+            return True
+        except Exception as exc:
+            logger.warning("Could not build 3D basemap overlay %s: %s", name, exc)
+            return False
+
     def add_overlay_meshes_obj(self, name: str, obj_paths: list, color=(0.88, 0.35, 0.25)) -> bool:
         """
         Load and merge multiple 3D OBJ meshes (e.g. tiled LOD1/LOD2 buildings)
