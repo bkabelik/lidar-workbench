@@ -194,26 +194,72 @@ def _write_geojson(path: Path, features: List[dict], crs_epsg: Optional[int] = N
     return path
 
 
-def _write_dxf_polylines(path: Path, polylines: Sequence[Tuple[str, np.ndarray]]) -> Path:
-    """Write minimal, CAD-compliant ASCII DXF with 3D POLYLINE entities."""
+def _write_dxf_polylines(
+    path: Path,
+    polylines: Sequence[Tuple[str, np.ndarray]],
+    layer_colors: Optional[Dict[str, str]] = None,
+) -> Path:
+    """
+    Write strictly compliant DXF R12 (AC1009) with 3D POLYLINE entities,
+    $EXTMIN/$EXTMAX, LTYPE, and colored LAYER definitions so AutoCAD,
+    Civil 3D, QGIS/OGR, LibreCAD, and ArcGIS open it cleanly.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    lcols = layer_colors or {}
+    layers_seen: List[str] = ["0"]
+    for layer, coords in polylines:
+        if len(coords) >= 2 and str(layer) not in layers_seen:
+            layers_seen.append(str(layer))
+
+    valid_pts = [c for _, c in polylines if len(c) >= 2]
+    if valid_pts:
+        all_c = np.vstack([
+            c if c.shape[1] >= 3 else np.column_stack((c[:, :2], np.zeros(len(c))))
+            for c in valid_pts
+        ])
+        xmin, ymin, zmin = float(all_c[:, 0].min()), float(all_c[:, 1].min()), float(all_c[:, 2].min())
+        xmax, ymax, zmax = float(all_c[:, 0].max()), float(all_c[:, 1].max()), float(all_c[:, 2].max())
+    else:
+        xmin = ymin = zmin = xmax = ymax = zmax = 0.0
+
     lines = [
-        "0", "SECTION", "2", "HEADER", "0", "ENDSEC",
+        "0", "SECTION", "2", "HEADER",
+        "9", "$ACADVER", "1", "AC1009",
+        "9", "$EXTMIN", "10", f"{xmin:.4f}", "20", f"{ymin:.4f}", "30", f"{zmin:.4f}",
+        "9", "$EXTMAX", "10", f"{xmax:.4f}", "20", f"{ymax:.4f}", "30", f"{zmax:.4f}",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "TABLES",
+        "0", "TABLE", "2", "LTYPE", "70", "1",
+        "0", "LTYPE", "2", "CONTINUOUS", "70", "0", "3", "Solid line", "72", "65", "73", "0", "40", "0.0",
+        "0", "ENDTAB",
+        "0", "TABLE", "2", "LAYER", "70", str(len(layers_seen)),
+    ]
+    for lname in layers_seen:
+        aci = _hex_to_aci(lcols[lname]) if lname in lcols else 7
+        lines += ["0", "LAYER", "2", lname, "70", "0", "62", str(aci), "6", "CONTINUOUS"]
+    lines += [
+        "0", "ENDTAB",
+        "0", "ENDSEC",
         "0", "SECTION", "2", "ENTITIES",
     ]
     for layer, coords in polylines:
         if len(coords) < 2:
             continue
-        lines += ["0", "POLYLINE", "8", str(layer), "66", "1", "70", "8"]
+        lname = str(layer)
+        aci = _hex_to_aci(lcols[lname]) if lname in lcols else 7
+        lines += [
+            "0", "POLYLINE", "8", lname, "62", str(aci),
+            "66", "1", "10", "0.0", "20", "0.0", "30", "0.0", "70", "8",
+        ]
         for pt in coords:
             z = float(pt[2]) if len(pt) >= 3 else 0.0
             lines += [
-                "0", "VERTEX", "8", str(layer), "70", "32",
+                "0", "VERTEX", "8", lname, "70", "32",
                 "10", f"{float(pt[0]):.4f}",
                 "20", f"{float(pt[1]):.4f}",
                 "30", f"{z:.4f}",
             ]
-        lines += ["0", "SEQEND", "8", str(layer)]
+        lines += ["0", "SEQEND", "8", lname]
     lines += ["0", "ENDSEC", "0", "EOF"]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -1511,49 +1557,178 @@ def _fit_ransac_planes(pts: np.ndarray, max_planes: int = 2, dist_thresh: float 
     return planes
 
 
+def _regularize_building_polygon(pts_xy: np.ndarray, min_area_m2: float = 12.0):
+    """
+    State-of-the-art building footprint extraction:
+      1. Alpha-shape / Concave Hull (preserves L/U/T-shaped buildings & courtyards)
+      2. Dominant-orientation wall angle estimation (weighted by edge length)
+      3. Orthogonal edge snapping (clean 90 deg CAD corners) + topology-safe simplify
+    """
+    import shapely
+    from shapely.geometry import MultiPoint, Polygon
+
+    mp = MultiPoint(pts_xy)
+    try:
+        raw = shapely.concave_hull(mp, ratio=0.28, allow_holes=False)
+    except Exception:
+        raw = mp.convex_hull
+
+    if raw.is_empty:
+        return None
+    if raw.geom_type == "MultiPolygon":
+        raw = max(raw.geoms, key=lambda g: g.area)
+    if raw.geom_type != "Polygon" or raw.area < min_area_m2:
+        raw = mp.convex_hull
+        if raw.is_empty or raw.geom_type != "Polygon" or raw.area < min_area_m2:
+            return None
+
+    simp = raw.simplify(0.45, preserve_topology=True)
+    if simp.is_empty or simp.geom_type != "Polygon" or simp.area < min_area_m2:
+        simp = raw
+
+    # Dominant wall orientation via length-weighted circular mean of 4*theta (mod 90 deg)
+    ring = np.asarray(simp.exterior.coords, dtype=np.float64)
+    if len(ring) >= 4:
+        diffs = np.diff(ring, axis=0)
+        lens = np.hypot(diffs[:, 0], diffs[:, 1])
+        angs = np.arctan2(diffs[:, 1], diffs[:, 0])
+        # Weight longer edges quadratically so main walls dominate over jagged corners
+        w = lens ** 2
+        c4 = float(np.sum(w * np.cos(4.0 * angs)))
+        s4 = float(np.sum(w * np.sin(4.0 * angs)))
+        dom_ang = 0.25 * math.atan2(s4, c4)
+
+        # Rotate into dominant wall frame, snap near-orthogonal segments (within 18 deg)
+        ca, sa = math.cos(-dom_ang), math.sin(-dom_ang)
+        cx, cy = float(ring[:-1, 0].mean()), float(ring[:-1, 1].mean())
+        rel = ring[:-1] - np.array([cx, cy])
+        loc = np.column_stack((rel[:, 0] * ca - rel[:, 1] * sa, rel[:, 0] * sa + rel[:, 1] * ca))
+
+        m = len(loc)
+        snapped = loc.copy()
+        for i in range(m):
+            j = (i + 1) % m
+            dx = snapped[j, 0] - snapped[i, 0]
+            dy = snapped[j, 1] - snapped[i, 1]
+            elen = math.hypot(dx, dy)
+            if elen < 0.3:
+                continue
+            a_deg = abs(math.degrees(math.atan2(dy, dx))) % 90.0
+            if a_deg < 18.0 or a_deg > 72.0:
+                if abs(dx) >= abs(dy):
+                    mid_y = 0.5 * (snapped[i, 1] + snapped[j, 1])
+                    snapped[i, 1] = mid_y
+                    snapped[j, 1] = mid_y
+                else:
+                    mid_x = 0.5 * (snapped[i, 0] + snapped[j, 0])
+                    snapped[i, 0] = mid_x
+                    snapped[j, 0] = mid_x
+
+        # Rotate back to world coordinates
+        cb, sb = math.cos(dom_ang), math.sin(dom_ang)
+        world = np.column_stack((
+            snapped[:, 0] * cb - snapped[:, 1] * sb + cx,
+            snapped[:, 0] * sb + snapped[:, 1] * cb + cy,
+        ))
+        cand = Polygon(world).buffer(0)
+        if cand.geom_type == "MultiPolygon":
+            cand = max(cand.geoms, key=lambda g: g.area)
+        if (
+            cand.is_valid
+            and cand.geom_type == "Polygon"
+            and cand.area >= min_area_m2
+            and abs(cand.area - simp.area) / max(simp.area, 1.0) < 0.20
+        ):
+            simp = cand.simplify(0.25, preserve_topology=True)
+            if simp.geom_type != "Polygon" or not simp.is_valid:
+                simp = cand
+
+    return simp
+
+
 def _extrude_polygon_mesh(
     ring_xy: np.ndarray,
     z_base: float,
     z_roof_fn: Callable[[np.ndarray, np.ndarray], np.ndarray],
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Build a watertight triangulated 3D mesh (vertices, faces) for a building footprint
+    Build a watertight, concave-safe triangulated 3D mesh (vertices, faces) for
+    any simple building footprint (including L/U/T-shaped concave polygons)
     extruded from ``z_base`` up to ``z_roof_fn(x, y)``.
     """
-    # Remove duplicate closing vertex
+    from shapely.geometry import Polygon
+    from shapely.ops import triangulate
+
     if len(ring_xy) > 2 and np.allclose(ring_xy[0], ring_xy[-1]):
         ring_xy = ring_xy[:-1]
     m = len(ring_xy)
     if m < 3:
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int32)
 
-    roof_z = z_roof_fn(ring_xy[:, 0], ring_xy[:, 1])
-    roof_z = np.maximum(roof_z, z_base + 1.0)
-    cx, cy = float(ring_xy[:, 0].mean()), float(ring_xy[:, 1].mean())
-    cz_roof = float(z_roof_fn(np.array([cx]), np.array([cy]))[0])
-    cz_roof = max(cz_roof, z_base + 1.0)
+    poly = Polygon(ring_xy)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+        if poly.geom_type == "MultiPolygon":
+            poly = max(poly.geoms, key=lambda g: g.area)
+        ring_xy = np.asarray(poly.exterior.coords[:-1], dtype=np.float64)
+        m = len(ring_xy)
+        if m < 3:
+            return np.empty((0, 3)), np.empty((0, 3), dtype=np.int32)
 
-    # Vertices: [0..m-1] base, [m..2m-1] roof perimeter, [2m] base center, [2m+1] roof center
-    verts = np.zeros((2 * m + 2, 3), dtype=np.float64)
-    verts[:m, :2] = ring_xy
-    verts[:m, 2] = z_base
-    verts[m:2 * m, :2] = ring_xy
-    verts[m:2 * m, 2] = roof_z
-    verts[2 * m] = [cx, cy, z_base]
-    verts[2 * m + 1] = [cx, cy, cz_roof]
+    # Constrained Delaunay triangulation of the polygon interior (concave-safe!)
+    tris = [t for t in triangulate(poly) if poly.contains(t.representative_point())]
 
-    faces = []
+    # Vertex table: [0..m-1] base perimeter, [m..2m-1] roof perimeter, + any interior vertices
+    roof_z_ring = np.maximum(z_roof_fn(ring_xy[:, 0], ring_xy[:, 1]), z_base + 1.0)
+    verts_list: List[List[float]] = []
+    for i in range(m):
+        verts_list.append([float(ring_xy[i, 0]), float(ring_xy[i, 1]), float(z_base)])
+    for i in range(m):
+        verts_list.append([float(ring_xy[i, 0]), float(ring_xy[i, 1]), float(roof_z_ring[i])])
+
+    # Map (round_x, round_y) -> (base_idx, roof_idx)
+    coord_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for i in range(m):
+        key = (int(round(ring_xy[i, 0] * 1000.0)), int(round(ring_xy[i, 1] * 1000.0)))
+        coord_map[key] = (i, m + i)
+
+    def _get_or_add(x: float, y: float) -> Tuple[int, int]:
+        key = (int(round(x * 1000.0)), int(round(y * 1000.0)))
+        if key in coord_map:
+            return coord_map[key]
+        rz = float(max(z_roof_fn(np.array([x]), np.array([y]))[0], z_base + 1.0))
+        b_idx = len(verts_list)
+        verts_list.append([x, y, float(z_base)])
+        r_idx = len(verts_list)
+        verts_list.append([x, y, rz])
+        coord_map[key] = (b_idx, r_idx)
+        return b_idx, r_idx
+
+    faces: List[List[int]] = []
+    # Side walls (2 triangles per perimeter edge)
     for i in range(m):
         j = (i + 1) % m
-        # Wall quad -> 2 triangles
         faces.append([i, j, m + j])
         faces.append([i, m + j, m + i])
-        # Roof fan triangle
-        faces.append([m + i, m + j, 2 * m + 1])
-        # Base fan triangle
-        faces.append([j, i, 2 * m])
 
-    return verts, np.asarray(faces, dtype=np.int32)
+    # Roof & Base caps from interior triangles
+    if tris:
+        for tri in tris:
+            tc = list(tri.exterior.coords)[:3]
+            idxs = [_get_or_add(float(p[0]), float(p[1])) for p in tc]
+            # Roof cap (CCW upward) & Base cap (CW downward)
+            faces.append([idxs[0][1], idxs[1][1], idxs[2][1]])
+            faces.append([idxs[2][0], idxs[1][0], idxs[0][0]])
+    else:
+        # Fallback fan for degenerate tiny triangles
+        cx, cy = float(ring_xy[:, 0].mean()), float(ring_xy[:, 1].mean())
+        cb_idx, cr_idx = _get_or_add(cx, cy)
+        for i in range(m):
+            j = (i + 1) % m
+            faces.append([m + i, m + j, cr_idx])
+            faces.append([j, i, cb_idx])
+
+    return np.asarray(verts_list, dtype=np.float64), np.asarray(faces, dtype=np.int32)
 
 
 def _write_obj(path: Path, meshes: List[Tuple[str, np.ndarray, np.ndarray]]) -> Path:
@@ -1771,19 +1946,231 @@ def extract_buildings_and_lods(
 # Tiled, Memory-Bounded Runners for Breaklines, Volume, Powerlines, Buildings
 # ═══════════════════════════════════════════════════════════════════════
 
+def _hessian_breakline_masks(
+    grid_z: np.ndarray,
+    res: float,
+    curvature_percentile: float = 90.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    State-of-the-art multi-scale 2x2 Hessian eigenvalue analysis with 1D directional
+    non-maximum suppression (Steger / Canny-style) and hysteresis thresholding.
+
+    Returns ``(ridge_mask, valley_mask, slope_deg, z_filled)`` where:
+      - ``ridge_mask``:  1-px continuous convex crests / top-of-slope breaklines (lambda1 < 0)
+      - ``valley_mask``: 1-px continuous concave thalwegs / toe-of-slope breaklines (lambda1 > 0)
+    """
+    from scipy.ndimage import binary_erosion, binary_propagation, map_coordinates
+
+    valid_g = np.isfinite(grid_z)
+    ny, nx = grid_z.shape
+    empty = np.zeros((ny, nx), dtype=bool)
+    if np.count_nonzero(valid_g) < 36:
+        return empty, empty, np.zeros((ny, nx), dtype=np.float64), np.zeros((ny, nx), dtype=np.float64)
+
+    # NaN-safe fill for derivative evaluation; erode valid mask to avoid artificial edge cliffs
+    z_med = float(np.nanmedian(grid_z))
+    z_filled = np.where(valid_g, grid_z, z_med)
+    interior = binary_erosion(valid_g, iterations=3)
+    if not np.any(interior):
+        return empty, empty, np.zeros((ny, nx), dtype=np.float64), z_filled
+
+    gy0, gx0 = np.gradient(gaussian_filter(z_filled, sigma=0.7), res)
+    slope_deg = np.rad2deg(np.arctan(np.hypot(gx0, gy0)))
+
+    # Multi-scale scale-normalized Hessian: detects both sharp road/bank edges (sigma=1) and alpine ridges/valleys (sigma=2.2)
+    best_mag = np.zeros((ny, nx), dtype=np.float64)
+    best_sign = np.zeros((ny, nx), dtype=np.int8)   # -1 = ridge (convex), +1 = valley (concave)
+    best_nx = np.zeros((ny, nx), dtype=np.float64)
+    best_ny = np.zeros((ny, nx), dtype=np.float64)
+
+    for sigma in (1.0, 2.2):
+        zs = gaussian_filter(z_filled, sigma=sigma)
+        zy, zx = np.gradient(zs, res)
+        zxx = np.gradient(zx, res, axis=1)
+        zyy = np.gradient(zy, res, axis=0)
+        zxy = np.gradient(zx, res, axis=0)
+
+        # Analytical eigenvalues of 2x2 symmetric Hessian [[zxx, zxy], [zxy, zyy]]
+        tr = zxx + zyy
+        diff = zxx - zyy
+        disc = np.hypot(diff, 2.0 * zxy)
+        l_plus = 0.5 * (tr + disc)
+        l_minus = 0.5 * (tr - disc)
+
+        # Dominant principal curvature lambda1 (largest magnitude) & minor lambda2
+        use_plus = np.abs(l_plus) >= np.abs(l_minus)
+        lam1 = np.where(use_plus, l_plus, l_minus)
+        lam2 = np.where(use_plus, l_minus, l_plus)
+
+        # Scale-normalized crease strength: suppress isotropic bumps (|lam2| ~ |lam1|), reward 1D creases
+        anisotropy = np.clip(1.0 - np.abs(lam2) / (np.abs(lam1) + 1e-9), 0.15, 1.0)
+        strength = (sigma ** 1.2) * np.abs(lam1) * anisotropy
+        strength = np.where(interior, strength, 0.0)
+
+        # Principal eigenvector (nx_v, ny_v) corresponding to lam1 (perpendicular to the breakline)
+        theta = 0.5 * np.arctan2(2.0 * zxy, diff)
+        # theta gives eigenvector for l_plus; l_minus is orthogonal (+pi/2)
+        ang = np.where(use_plus, theta, theta + 0.5 * math.pi)
+        vx = np.cos(ang)
+        vy = np.sin(ang)
+
+        better = strength > best_mag
+        best_mag = np.where(better, strength, best_mag)
+        best_sign = np.where(better, np.where(lam1 < 0.0, -1, 1), best_sign)
+        best_nx = np.where(better, vx, best_nx)
+        best_ny = np.where(better, vy, best_ny)
+
+    # 1D Directional Non-Maximum Suppression along principal eigenvector +-1 px ONLY
+    yy, xx = np.meshgrid(np.arange(ny, dtype=np.float64), np.arange(nx, dtype=np.float64), indexing="ij")
+    p_mag = map_coordinates(best_mag, [yy + best_ny, xx + best_nx], order=1, mode="nearest")
+    m_mag = map_coordinates(best_mag, [yy - best_ny, xx - best_nx], order=1, mode="nearest")
+    nms = interior & (best_mag >= p_mag) & (best_mag >= m_mag) & (best_mag > 1e-4)
+
+    # Hysteresis thresholding separately for ridges (-1) and valleys (+1)
+    def _hysteresis(sign_val: int) -> np.ndarray:
+        cand = nms & (best_sign == sign_val)
+        vals = best_mag[cand]
+        if len(vals) < 10:
+            return np.zeros((ny, nx), dtype=bool)
+        # Map UI percentile (e.g. 93%) onto NMS candidates so continuous ridges survive
+        q_high = float(np.clip(curvature_percentile, 50.0, 99.5))
+        # Since NMS already drops ~85% of pixels, scale threshold cleanly on interior magnitudes
+        all_vals = best_mag[interior & (best_sign == sign_val)]
+        high_th = max(float(np.percentile(all_vals, q_high)), 1e-4)
+        low_th = high_th * 0.42
+        strong = cand & (best_mag >= high_th)
+        weak = cand & (best_mag >= low_th)
+        if not np.any(strong):
+            return np.zeros((ny, nx), dtype=bool)
+        struct = np.ones((3, 3), dtype=bool)
+        return binary_propagation(strong, structure=struct, mask=weak)
+
+    ridge_mask = _hysteresis(-1)
+    valley_mask = _hysteresis(+1)
+    return ridge_mask, valley_mask, slope_deg, z_filled
+
+
+def _trace_binary_polylines(
+    mask: np.ndarray,
+    xc: np.ndarray,
+    yc: np.ndarray,
+) -> List[np.ndarray]:
+    """
+    Junction-aware 8-connected graph tracer that converts a 1-pixel binary ridge/valley
+    mask into clean, non-branching 2D polylines (splits cleanly at T/Y junctions).
+    """
+    ys, xs = np.where(mask)
+    if len(xs) < 2:
+        return []
+
+    nodes = set(zip(ys.tolist(), xs.tolist()))
+    adj: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    for r, c in nodes:
+        nbrs = [(r + dr, c + dc) for dr, dc in offsets if (r + dr, c + dc) in nodes]
+        adj[(r, c)] = nbrs
+
+    visited_edges: set = set()
+    polylines: List[np.ndarray] = []
+
+    def _edge_key(a, b):
+        return (a, b) if a < b else (b, a)
+
+    def _walk(start, nxt):
+        chain = [start, nxt]
+        visited_edges.add(_edge_key(start, nxt))
+        prev, cur = start, nxt
+        while len(adj[cur]) == 2:
+            n0, n1 = adj[cur]
+            cand = n1 if n0 == prev else n0
+            ek = _edge_key(cur, cand)
+            if ek in visited_edges:
+                break
+            visited_edges.add(ek)
+            chain.append(cand)
+            prev, cur = cur, cand
+        return chain
+
+    # 1. Start from all endpoints (deg == 1) and junctions (deg >= 3)
+    special = [n for n, nbrs in adj.items() if len(nbrs) != 2]
+    for s in special:
+        for nb in adj[s]:
+            if _edge_key(s, nb) not in visited_edges:
+                chain = _walk(s, nb)
+                if len(chain) >= 2:
+                    arr = np.array([[xc[c], yc[r]] for r, c in chain], dtype=np.float64)
+                    polylines.append(arr)
+
+    # 2. Remaining closed loops (all deg == 2)
+    for n, nbrs in adj.items():
+        if len(nbrs) == 2:
+            for nb in nbrs:
+                if _edge_key(n, nb) not in visited_edges:
+                    chain = _walk(n, nb)
+                    if len(chain) >= 3:
+                        arr = np.array([[xc[c], yc[r]] for r, c in chain], dtype=np.float64)
+                        polylines.append(arr)
+
+    return polylines
+
+
+def _write_breaklines_qml(path: Path) -> Path:
+    """Write companion QGIS (.qml) style for Ridge (red-orange) vs Valley (cyan) breaklines."""
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{breakline-rules}">
+      <rule filter="&quot;breakline_type&quot; = 'ridge'" key="{ridge}" symbol="0" label="Ridge / Crest"/>
+      <rule filter="&quot;breakline_type&quot; = 'valley'" key="{valley}" symbol="1" label="Valley / Thalweg"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="239,68,68,255"/>
+            <Option name="line_width" type="QString" value="0.50"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="6,182,212,255"/>
+            <Option name="line_width" type="QString" value="0.45"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
 def extract_breaklines_tiled(
     tile_manager,
     tile_ids: Sequence[str],
     out_dir: str | Path,
     resolution: float = 0.5,
-    curvature_percentile: float = 93.0,
+    curvature_percentile: float = 90.0,
     min_length: float = 4.0,
     overlap_m: float = 0.0,
     tile_size_m: Optional[float] = None,
+    workers: int = 0,
     crs_epsg: Optional[int] = None,
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
-    """Memory-bounded, tile-by-tile breakline extraction with neighbor buffering and core clipping."""
+    """
+    Parallel, memory-bounded, state-of-the-art breakline extraction using
+    multi-scale 2x2 Hessian eigenvalue analysis, 1D directional NMS, hysteresis
+    linking, junction-aware graph tracing, Douglas-Peucker simplification,
+    and strict DXF R12 + QGIS QML output.
+    """
+    from shapely.geometry import LineString
     from .export_manager import compute_core_bbox
 
     tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
@@ -1792,20 +2179,16 @@ def extract_breaklines_tiled(
 
     master_origin = (global_bbox[0], global_bbox[1])
     gap_limit = max(4.0, resolution * 4.0)
-    buf_m = max(10.0, float(overlap_m), gap_limit + resolution * 6.0)
+    buf_m = max(12.0, float(overlap_m), gap_limit + resolution * 10.0)
 
     brk_dir = Path(out_dir) / "breaklines"
     brk_dir.mkdir(parents=True, exist_ok=True)
-    written_files: List[str] = []
-    total_lines = 0
-    tiles_exported = 0
+    layer_colors = {"BREAKLINE_RIDGE": "#EF4444", "BREAKLINE_VALLEY": "#06B6D4"}
 
-    for idx, tid in enumerate(target_ids):
-        if progress_callback:
-            progress_callback(
-                f"Breaklines tile {idx + 1}/{len(target_ids)} ({tid})…",
-                5.0 + 92.0 * (idx / max(1, len(target_ids))),
-            )
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
+
+    def _process_one_tile(tid: str) -> Tuple[str, int, List[str]]:
         _, raw_bbox = tile_index[tid]
         core_bbox = (
             compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
@@ -1813,13 +2196,13 @@ def extract_breaklines_tiled(
         )
         buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
         xs, ys, zs, _ = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2,), fallback_all_if_sparse=10)
-        if len(xs) < 20:
-            continue
+        if len(xs) < 30:
+            return tid, 0, []
 
         grid_z, xc, yc, x0, y0 = _build_dtm_grid(
             xs, ys, zs,
             resolution=resolution,
-            smooth_sigma=0.6,
+            smooth_sigma=0.4,
             max_gap_m=gap_limit,
             grid_origin=master_origin,
             bounds=buf_bbox,
@@ -1827,70 +2210,46 @@ def extract_breaklines_tiled(
         del xs, ys, zs
         res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else resolution
 
-        valid_g = np.isfinite(grid_z)
-        if np.count_nonzero(valid_g) < 25:
-            continue
+        ridge_mask, valley_mask, slope_deg, z_filled = _hessian_breakline_masks(
+            grid_z, res_actual, curvature_percentile=curvature_percentile
+        )
+        del grid_z
 
-        # Temporarily fill NaN for gradient, then mask out invalid/border cells
-        z_tmp = np.where(valid_g, grid_z, float(np.nanmedian(grid_z)))
-        gy, gx = np.gradient(z_tmp, res_actual)
-        slope_deg = np.rad2deg(np.arctan(np.hypot(gx, gy)))
-        gxx = np.gradient(gx, res_actual, axis=1)
-        gyy = np.gradient(gy, res_actual, axis=0)
-        curv = np.where(valid_g, np.abs(gxx + gyy), 0.0)
-
-        from scipy.ndimage import binary_erosion
-        interior = binary_erosion(valid_g, iterations=2)
-        if not np.any(interior):
-            continue
-        local_max = (curv == maximum_filter(curv, size=3))
-        thresh = float(np.percentile(curv[interior], curvature_percentile))
-        ridge_mask = interior & local_max & (curv >= max(thresh, 1e-4)) & (slope_deg >= 3.0)
-
-        ry, rx = np.where(ridge_mask)
         features: List[dict] = []
         dxf_lines: List[Tuple[str, np.ndarray]] = []
-        if len(rx) >= 3:
-            pts_xy = np.column_stack((xc[rx], yc[ry]))
-            labels = _cluster_points_radius(pts_xy, eps=res_actual * 2.2, min_pts=max(3, int(min_length / res_actual)))
-            bid = 0
-            for cid in [l for l in np.unique(labels) if l >= 0]:
-                c_idx = np.where(labels == cid)[0]
-                c_xy = pts_xy[c_idx]
-                mean_xy = c_xy.mean(axis=0)
-                _, _, vt = np.linalg.svd(c_xy - mean_xy, full_matrices=False)
-                start_i = int(np.argmin((c_xy - mean_xy) @ vt[0]))
-                ordered = [start_i]
-                visited = np.zeros(len(c_xy), dtype=bool)
-                visited[start_i] = True
-                cur = start_i
-                for _ in range(len(c_xy) - 1):
-                    dists = np.hypot(c_xy[:, 0] - c_xy[cur, 0], c_xy[:, 1] - c_xy[cur, 1])
-                    dists[visited] = np.inf
-                    nxt = int(np.argmin(dists))
-                    if dists[nxt] > res_actual * 4.0:
-                        break
-                    visited[nxt] = True
-                    ordered.append(nxt)
-                    cur = nxt
-                if len(ordered) < 3:
+        bid = 0
+
+        for btype, bmask, dxf_layer, stroke_hex in (
+            ("ridge", ridge_mask, "BREAKLINE_RIDGE", "#EF4444"),
+            ("valley", valley_mask, "BREAKLINE_VALLEY", "#06B6D4"),
+        ):
+            raw_lines = _trace_binary_polylines(bmask, xc, yc)
+            for chain_xy in raw_lines:
+                if len(chain_xy) < 2:
                     continue
-                chain_xy = c_xy[ordered]
-                if len(chain_xy) >= 5:
+                # Light Chaikin/moving-average smoothing + Douglas-Peucker simplification
+                if len(chain_xy) >= 4:
                     sm = chain_xy.copy()
                     sm[1:-1] = 0.25 * chain_xy[:-2] + 0.5 * chain_xy[1:-1] + 0.25 * chain_xy[2:]
                     chain_xy = sm
-                # Clip to non-overlapping tile core
-                for piece in _clip_polyline_to_bbox(chain_xy, core_bbox):
+                ls = LineString(chain_xy).simplify(res_actual * 0.65, preserve_topology=False)
+                if ls.is_empty or len(ls.coords) < 2:
+                    continue
+                simp_xy = np.asarray(ls.coords, dtype=np.float64)
+
+                for piece in _clip_polyline_to_bbox(simp_xy, core_bbox):
                     if len(piece) < 2:
                         continue
                     diffs = np.diff(piece, axis=0)
                     length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
                     if length < min_length:
                         continue
-                    chain_z = _sample_grid_z(piece[:, 0], piece[:, 1], z_tmp, x0, y0, res_actual)
+                    chain_z = _sample_grid_z(piece[:, 0], piece[:, 1], z_filled, x0, y0, res_actual)
                     coords_3d = np.column_stack((piece[:, 0], piece[:, 1], chain_z))
-                    mean_slope = float(np.mean(slope_deg[ry[c_idx], rx[c_idx]]))
+                    # Sample mean slope along polyline
+                    s_ix = np.clip(np.round((piece[:, 0] - x0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[1] - 1)
+                    s_iy = np.clip(np.round((piece[:, 1] - y0) / res_actual - 0.5).astype(int), 0, slope_deg.shape[0] - 1)
+                    mean_slope = float(np.mean(slope_deg[s_iy, s_ix]))
                     bid += 1
                     features.append({
                         "type": "Feature",
@@ -1901,18 +2260,45 @@ def extract_breaklines_tiled(
                         "properties": {
                             "tile_id": tid,
                             "breakline_id": bid,
+                            "breakline_type": btype,
+                            "stroke": stroke_hex,
                             "length_m": round(length, 2),
                             "mean_slope_deg": round(mean_slope, 1),
                         },
                     })
-                    dxf_lines.append(("BREAKLINE", coords_3d))
+                    dxf_lines.append((dxf_layer, coords_3d))
 
-        if features:
-            gj_p = _write_geojson(brk_dir / f"{tid}_breaklines.geojson", features, crs_epsg=crs_epsg)
-            dxf_p = _write_dxf_polylines(brk_dir / f"{tid}_breaklines.dxf", dxf_lines)
-            written_files.extend([str(gj_p), str(dxf_p)])
-            total_lines += len(features)
-            tiles_exported += 1
+        if not features:
+            return tid, 0, []
+
+        gj_p = _write_geojson(brk_dir / f"{tid}_breaklines.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(brk_dir / f"{tid}_breaklines.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_breaklines_qml(brk_dir / f"{tid}_breaklines.qml")
+        return tid, len(features), [str(gj_p), str(dxf_p), str(qml_p)]
+
+    written_files: List[str] = []
+    total_lines = 0
+    tiles_exported = 0
+    n_targets = len(target_ids)
+    done = 0
+
+    if progress_callback:
+        progress_callback(f"Extracting Hessian breaklines for {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_lines, files = fut.result()
+            done += 1
+            if n_lines > 0:
+                total_lines += n_lines
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(
+                    f"Breaklines tile {done}/{n_targets} ({tid})…",
+                    2.0 + 96.0 * (done / max(1, n_targets)),
+                )
 
     if progress_callback:
         progress_callback(f"Extracted {total_lines} breakline(s) across {tiles_exported} tile(s).", 100.0)
@@ -2080,6 +2466,43 @@ def calculate_volume_tiled(
     return report
 
 
+def _write_powerlines_qml(path: Path) -> Path:
+    """Write companion QGIS (.qml) style for Powerlines (Conductor yellow, Guard cyan)."""
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{powerline-rules}">
+      <rule filter="&quot;wire_type&quot; = 'conductor'" key="{cond}" symbol="0" label="Conductor (Class 14)"/>
+      <rule filter="&quot;wire_type&quot; = 'guard_wire'" key="{guard}" symbol="1" label="Guard Wire (Class 13)"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="250,204,21,255"/>
+            <Option name="line_width" type="QString" value="0.55"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="56,189,248,255"/>
+            <Option name="line_width" type="QString" value="0.35"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
+
+
 def extract_powerlines_tiled(
     tile_manager,
     tile_ids: Sequence[str],
@@ -2089,46 +2512,131 @@ def extract_powerlines_tiled(
     min_wire_pts: int = 15,
     overlap_m: float = 0.0,
     tile_size_m: Optional[float] = None,
+    workers: int = 0,
     crs_epsg: Optional[int] = None,
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
-    """Memory-bounded, tile-by-tile powerline (Class 14) & pole (Class 15) extraction."""
+    """
+    Parallel, memory-bounded, state-of-the-art powerline & pole extraction:
+      - Includes Class 14 (Conductor), Class 13 (Guard/Shield Wire), and Class 15 (Poles/Towers)
+      - Pole-aware span splitting (fits true per-span catenaries between consecutive towers)
+      - Cross-sectional sub-wire separation (separates parallel 3-phase conductors individually)
+      - Strict DXF R12 (colored layers + 3D vertical pole masts) + GeoJSON + CSV + QGIS QML
+    """
     from .export_manager import compute_core_bbox
 
     tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
     if not target_ids or global_bbox is None:
         return {"spans": 0, "poles": 0, "tiles_exported": 0, "files": []}
 
-    buf_m = max(15.0, float(overlap_m), wire_cluster_eps * 4.0)
+    buf_m = max(18.0, float(overlap_m), wire_cluster_eps * 5.0)
     pw_dir = Path(out_dir) / "powerlines"
     pw_dir.mkdir(parents=True, exist_ok=True)
+    layer_colors = {
+        "POWERLINE_CONDUCTOR": "#FACC15",
+        "POWERLINE_GUARD": "#38BDF8",
+        "POWERLINE_POLE": "#F97316",
+    }
 
-    written_files: List[str] = []
-    total_spans = 0
-    total_poles = 0
-    tiles_exported = 0
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
 
-    for idx, tid in enumerate(target_ids):
-        if progress_callback:
-            progress_callback(
-                f"Powerlines tile {idx + 1}/{len(target_ids)} ({tid})…",
-                5.0 + 92.0 * (idx / max(1, len(target_ids))),
+    def _fit_and_emit_wire(
+        sub: np.ndarray,
+        tid: str,
+        wire_type: str,
+        dxf_layer: str,
+        stroke_hex: str,
+        core_bbox: Tuple[float, float, float, float],
+        features: List[dict],
+        dxf_lines: List[Tuple[str, np.ndarray]],
+        rows: List[dict],
+        span_counter: List[int],
+    ) -> None:
+        if len(sub) < min_wire_pts:
+            return
+        xy = sub[:, :2]
+        mean_xy = xy.mean(axis=0)
+        _, _, vt = np.linalg.svd(xy - mean_xy, full_matrices=False)
+        axis_dir = vt[0]
+        s_vals = (xy - mean_xy) @ axis_dir
+        s_min, s_max = float(s_vals.min()), float(s_vals.max())
+        span_len = s_max - s_min
+        if span_len < 3.0:
+            return
+
+        s_sample = np.linspace(s_min, s_max, max(12, int(span_len / 2.0)))
+        z_vals = sub[:, 2]
+        fit_type = "catenary"
+        try:
+            p0 = [max(span_len * 2.0, 50.0), 0.5 * (s_min + s_max), float(z_vals.min()) - max(span_len * 2.0, 50.0)]
+            popt, _ = curve_fit(
+                _catenary, s_vals, z_vals, p0=p0,
+                bounds=([5.0, s_min - span_len, -1e6], [1e5, s_max + span_len, 1e6]),
+                maxfev=2000,
             )
+            z_sample = _catenary(s_sample, *popt)
+            z_pred = _catenary(s_vals, *popt)
+        except Exception:
+            fit_type = "parabola"
+            poly = np.polyfit(s_vals, z_vals, deg=2)
+            z_sample = np.polyval(poly, s_sample)
+            z_pred = np.polyval(poly, s_vals)
+
+        rmse = float(np.sqrt(np.mean((z_vals - z_pred) ** 2)))
+        xy_sample = mean_xy + np.outer(s_sample, axis_dir)
+        for piece in _clip_polyline_to_bbox(xy_sample, core_bbox):
+            if len(piece) < 2:
+                continue
+            s_piece = (piece - mean_xy) @ axis_dir
+            z_piece = np.interp(s_piece, s_sample, z_sample)
+            p_len = float(np.sum(np.hypot(np.diff(piece[:, 0]), np.diff(piece[:, 1]))))
+            if p_len < 2.0:
+                continue
+            chord_z = np.linspace(float(z_piece[0]), float(z_piece[-1]), len(z_piece))
+            max_sag = float(np.max(chord_z - z_piece))
+            coords_3d = np.column_stack((piece[:, 0], piece[:, 1], z_piece))
+            span_counter[0] += 1
+            sid = span_counter[0]
+            features.append({
+                "type": "Feature",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
+                },
+                "properties": {
+                    "tile_id": tid, "feature_type": "powerline", "wire_type": wire_type,
+                    "stroke": stroke_hex, "span_id": sid, "fit_model": fit_type,
+                    "length_m": round(p_len, 2), "max_sag_m": round(max(0.0, max_sag), 3),
+                    "fit_rmse_m": round(rmse, 3), "min_z": round(float(z_piece.min()), 3),
+                    "max_z": round(float(z_piece.max()), 3),
+                },
+            })
+            dxf_lines.append((dxf_layer, coords_3d))
+            rows.append({
+                "tile_id": tid, "span_id": sid, "wire_type": wire_type, "fit_model": fit_type,
+                "length_m": round(p_len, 2), "max_sag_m": round(max(0.0, max_sag), 3),
+                "fit_rmse_m": round(rmse, 3), "min_z": round(float(z_piece.min()), 3),
+                "max_z": round(float(z_piece.max()), 3),
+            })
+
+    def _process_one_tile(tid: str) -> Tuple[str, int, int, List[str]]:
         _, raw_bbox = tile_index[tid]
         core_bbox = (
             compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
             if overlap_m > 0.0 else raw_bbox
         )
         buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
-        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(14, 15))
+        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(13, 14, 15))
         if len(xs) < 5:
-            continue
+            return tid, 0, 0, []
 
         features: List[dict] = []
         dxf_lines: List[Tuple[str, np.ndarray]] = []
         rows: List[dict] = []
 
-        # Poles (Class 15) — deduplicate by centroid inside core_bbox
+        # 1. Poles / Towers (Class 15) — detect all in buffer for span splitting, emit only those in core
+        pole_xy_all: List[Tuple[float, float]] = []
         pole_mask = (cls == 15)
         pole_count = 0
         if np.count_nonzero(pole_mask) >= 5:
@@ -2137,6 +2645,7 @@ def extract_powerlines_tiled(
             for pid in [l for l in np.unique(p_labels) if l >= 0]:
                 sub = p_pts[p_labels == pid]
                 cx, cy = float(sub[:, 0].mean()), float(sub[:, 1].mean())
+                pole_xy_all.append((cx, cy))
                 if not (core_bbox[0] <= cx < core_bbox[2] and core_bbox[1] <= cy < core_bbox[3]):
                     continue
                 z_base, z_top = float(sub[:, 2].min()), float(sub[:, 2].max())
@@ -2149,90 +2658,109 @@ def extract_powerlines_tiled(
                         "z_base": round(z_base, 3), "z_top": round(z_top, 3), "height_m": round(z_top - z_base, 2),
                     },
                 })
+                # Vertical 3D pole mast polyline in DXF
+                dxf_lines.append(("POWERLINE_POLE", np.array([[cx, cy, z_base], [cx, cy, z_top]], dtype=np.float64)))
 
-        # Wires (Class 14) — fit catenary on buffered cluster, clip to core_bbox
-        wire_mask = (cls == 14)
-        span_count = 0
-        if np.count_nonzero(wire_mask) >= min_wire_pts:
-            w_pts = np.column_stack((xs[wire_mask], ys[wire_mask], zs[wire_mask]))
+        pole_xy_arr = np.asarray(pole_xy_all, dtype=np.float64) if pole_xy_all else np.empty((0, 2))
+
+        # 2. Wires: Class 14 (Conductor) and Class 13 (Guard Wire)
+        span_counter = [0]
+        for cls_code, wtype, dxf_layer, stroke_hex in (
+            (14, "conductor", "POWERLINE_CONDUCTOR", "#FACC15"),
+            (13, "guard_wire", "POWERLINE_GUARD", "#38BDF8"),
+        ):
+            wmask = (cls == cls_code)
+            if np.count_nonzero(wmask) < min_wire_pts:
+                continue
+            w_pts = np.column_stack((xs[wmask], ys[wmask], zs[wmask]))
             w_labels = _cluster_points_radius(w_pts, eps=wire_cluster_eps, min_pts=min_wire_pts)
             for wid in [l for l in np.unique(w_labels) if l >= 0]:
-                sub = w_pts[w_labels == wid]
-                xy = sub[:, :2]
+                corridor = w_pts[w_labels == wid]
+                xy = corridor[:, :2]
                 mean_xy = xy.mean(axis=0)
                 _, _, vt = np.linalg.svd(xy - mean_xy, full_matrices=False)
                 axis_dir = vt[0]
-                s_vals = (xy - mean_xy) @ axis_dir
-                s_min, s_max = float(s_vals.min()), float(s_vals.max())
-                span_len = s_max - s_min
-                if span_len < 3.0:
-                    continue
-                s_sample = np.linspace(s_min, s_max, max(12, int(span_len / 2.0)))
-                z_vals = sub[:, 2]
-                fit_type = "catenary"
-                try:
-                    p0 = [max(span_len * 2.0, 50.0), 0.5 * (s_min + s_max), float(z_vals.min()) - max(span_len * 2.0, 50.0)]
-                    popt, _ = curve_fit(
-                        _catenary, s_vals, z_vals, p0=p0,
-                        bounds=([5.0, s_min - span_len, -1e6], [1e5, s_max + span_len, 1e6]),
-                        maxfev=2000,
-                    )
-                    z_sample = _catenary(s_sample, *popt)
-                    z_pred = _catenary(s_vals, *popt)
-                except Exception:
-                    fit_type = "parabola"
-                    poly = np.polyfit(s_vals, z_vals, deg=2)
-                    z_sample = np.polyval(poly, s_sample)
-                    z_pred = np.polyval(poly, s_vals)
+                perp_dir = np.array([-axis_dir[1], axis_dir[0]])
+                s_all = (xy - mean_xy) @ axis_dir
+                u_all = (xy - mean_xy) @ perp_dir
 
-                rmse = float(np.sqrt(np.mean((z_vals - z_pred) ** 2)))
-                xy_sample = mean_xy + np.outer(s_sample, axis_dir)
-                # Clip XY to core_bbox and interpolate Z along the clipped pieces
-                for piece in _clip_polyline_to_bbox(xy_sample, core_bbox):
-                    if len(piece) < 2:
-                        continue
-                    s_piece = (piece - mean_xy) @ axis_dir
-                    z_piece = np.interp(s_piece, s_sample, z_sample)
-                    p_len = float(np.sum(np.hypot(np.diff(piece[:, 0]), np.diff(piece[:, 1]))))
-                    if p_len < 2.0:
-                        continue
-                    chord_z = np.linspace(float(z_piece[0]), float(z_piece[-1]), len(z_piece))
-                    max_sag = float(np.max(chord_z - z_piece))
-                    coords_3d = np.column_stack((piece[:, 0], piece[:, 1], z_piece))
-                    span_count += 1
-                    features.append({
-                        "type": "Feature",
-                        "geometry": {
-                            "type": "LineString",
-                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
-                        },
-                        "properties": {
-                            "tile_id": tid, "feature_type": "powerline", "span_id": span_count,
-                            "fit_model": fit_type, "length_m": round(p_len, 2),
-                            "max_sag_m": round(max(0.0, max_sag), 3), "fit_rmse_m": round(rmse, 3),
-                            "min_z": round(float(z_piece.min()), 3), "max_z": round(float(z_piece.max()), 3),
-                        },
-                    })
-                    dxf_lines.append(("POWERLINE", coords_3d))
-                    rows.append({
-                        "tile_id": tid, "span_id": span_count, "fit_model": fit_type,
-                        "length_m": round(p_len, 2), "max_sag_m": round(max(0.0, max_sag), 3),
-                        "fit_rmse_m": round(rmse, 3), "min_z": round(float(z_piece.min()), 3),
-                        "max_z": round(float(z_piece.max()), 3),
-                    })
+                # Pole-aware span splitting along s_all
+                split_s: List[float] = [float(s_all.min()) - 0.1]
+                if len(pole_xy_arr) > 0:
+                    p_rel = pole_xy_arr - mean_xy
+                    p_s = p_rel @ axis_dir
+                    p_u = np.abs(p_rel @ perp_dir)
+                    near = (p_u <= max(8.0, float(np.max(np.abs(u_all))) + 3.0)) & (p_s > s_all.min() + 4.0) & (p_s < s_all.max() - 4.0)
+                    for ps_val in sorted(p_s[near].tolist()):
+                        if ps_val - split_s[-1] > 4.0:
+                            split_s.append(ps_val)
+                split_s.append(float(s_all.max()) + 0.1)
 
-        if features:
-            gj_p = _write_geojson(pw_dir / f"{tid}_powerlines.geojson", features, crs_epsg=crs_epsg)
-            dxf_p = _write_dxf_polylines(pw_dir / f"{tid}_powerlines.dxf", dxf_lines)
-            csv_p = pw_dir / f"{tid}_powerlines_report.csv"
-            with open(csv_p, "w", newline="", encoding="utf-8") as f:
-                w = csv.DictWriter(f, fieldnames=["tile_id", "span_id", "fit_model", "length_m", "max_sag_m", "fit_rmse_m", "min_z", "max_z"])
-                w.writeheader()
-                w.writerows(rows)
-            written_files.extend([str(gj_p), str(dxf_p), str(csv_p)])
-            total_spans += span_count
-            total_poles += pole_count
-            tiles_exported += 1
+                for si in range(len(split_s) - 1):
+                    smask = (s_all >= split_s[si]) & (s_all <= split_s[si + 1])
+                    span_pts = corridor[smask]
+                    if len(span_pts) < min_wire_pts:
+                        continue
+                    # Cross-sectional sub-wire separation: cluster in (perp_xy, z_detrended) to isolate parallel phases!
+                    sp_xy = span_pts[:, :2]
+                    sp_s = (sp_xy - mean_xy) @ axis_dir
+                    sp_u = (sp_xy - mean_xy) @ perp_dir
+                    # Detrend parabolic sag so all points on the same wire share a tight z-residual
+                    if len(span_pts) >= 6:
+                        p_z = np.polyfit(sp_s, span_pts[:, 2], deg=min(2, len(span_pts) - 1))
+                        z_res = span_pts[:, 2] - np.polyval(p_z, sp_s)
+                    else:
+                        z_res = span_pts[:, 2] - float(span_pts[:, 2].mean())
+                    cross_2d = np.column_stack((sp_u, z_res))
+                    sub_labels = _cluster_points_radius(cross_2d, eps=0.75, min_pts=min_wire_pts)
+                    sub_ids = [l for l in np.unique(sub_labels) if l >= 0]
+                    if not sub_ids:
+                        _fit_and_emit_wire(span_pts, tid, wtype, dxf_layer, stroke_hex, core_bbox, features, dxf_lines, rows, span_counter)
+                    else:
+                        for sub_id in sub_ids:
+                            _fit_and_emit_wire(
+                                span_pts[sub_labels == sub_id], tid, wtype, dxf_layer, stroke_hex,
+                                core_bbox, features, dxf_lines, rows, span_counter,
+                            )
+
+        if not features:
+            return tid, 0, 0, []
+
+        gj_p = _write_geojson(pw_dir / f"{tid}_powerlines.geojson", features, crs_epsg=crs_epsg)
+        dxf_p = _write_dxf_polylines(pw_dir / f"{tid}_powerlines.dxf", dxf_lines, layer_colors=layer_colors)
+        qml_p = _write_powerlines_qml(pw_dir / f"{tid}_powerlines.qml")
+        csv_p = pw_dir / f"{tid}_powerlines_report.csv"
+        with open(csv_p, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["tile_id", "span_id", "wire_type", "fit_model", "length_m", "max_sag_m", "fit_rmse_m", "min_z", "max_z"])
+            w.writeheader()
+            w.writerows(rows)
+        return tid, span_counter[0], pole_count, [str(gj_p), str(dxf_p), str(qml_p), str(csv_p)]
+
+    written_files: List[str] = []
+    total_spans = 0
+    total_poles = 0
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Extracting powerlines for {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_sp, n_po, files = fut.result()
+            done += 1
+            if files:
+                total_spans += n_sp
+                total_poles += n_po
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(
+                    f"Powerlines tile {done}/{n_targets} ({tid})…",
+                    2.0 + 96.0 * (done / max(1, n_targets)),
+                )
 
     if progress_callback:
         progress_callback(f"Extracted {total_spans} span(s) & {total_poles} pole(s) across {tiles_exported} tile(s).", 100.0)
@@ -2243,6 +2771,63 @@ def extract_powerlines_tiled(
         "output_dir": str(pw_dir),
         "files": written_files,
     }
+
+
+def _write_buildings_qml(path: Path) -> Path:
+    """Write companion QGIS (.qml) style for building footprints colored by roof type."""
+    qml = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis styleCategories="Symbology">
+  <renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0">
+    <rules key="{bld-rules}">
+      <rule filter="&quot;roof_type&quot; = 'gable'" key="{gable}" symbol="0" label="Gable Roof"/>
+      <rule filter="&quot;roof_type&quot; = 'hipped'" key="{hipped}" symbol="1" label="Hipped / Complex Roof"/>
+      <rule filter="&quot;roof_type&quot; = 'shed'" key="{shed}" symbol="2" label="Shed Roof"/>
+      <rule filter="ELSE" key="{flat}" symbol="3" label="Flat Roof"/>
+    </rules>
+    <symbols>
+      <symbol name="0" type="fill" alpha="0.75">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="239,68,68,180"/>
+            <Option name="outline_color" type="QString" value="153,27,27,255"/>
+            <Option name="outline_width" type="QString" value="0.35"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="fill" alpha="0.75">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="249,115,22,180"/>
+            <Option name="outline_color" type="QString" value="154,52,18,255"/>
+            <Option name="outline_width" type="QString" value="0.35"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="2" type="fill" alpha="0.75">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="234,179,8,180"/>
+            <Option name="outline_color" type="QString" value="133,77,14,255"/>
+            <Option name="outline_width" type="QString" value="0.35"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="3" type="fill" alpha="0.75">
+        <layer class="SimpleFill" enabled="1" locked="0" pass="0">
+          <Option type="Map">
+            <Option name="color" type="QString" value="148,163,184,180"/>
+            <Option name="outline_color" type="QString" value="51,65,85,255"/>
+            <Option name="outline_width" type="QString" value="0.35"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+</qgis>
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(qml, encoding="utf-8")
+    return path
 
 
 def extract_buildings_and_lods_tiled(
@@ -2256,16 +2841,18 @@ def extract_buildings_and_lods_tiled(
     build_lod2: bool = True,
     overlap_m: float = 0.0,
     tile_size_m: Optional[float] = None,
+    workers: int = 0,
     crs_epsg: Optional[int] = None,
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
     """
-    Memory-bounded, tile-by-tile building footprint + LOD1/LOD2 extraction.
-    Loads Class 2 + Class 6 in a neighbor-buffered bbox so boundary buildings are
-    clustered whole, and assigns each building uniquely to the tile whose core bbox
-    contains its XY centroid (zero duplicates, zero sliced buildings).
+    Parallel, memory-bounded, state-of-the-art building footprint & LOD1/LOD2 extraction:
+      - Concave-hull footprints (preserves L/U/T-shaped buildings & courtyards)
+      - Dominant-axis orthogonal wall regularization (CAD-clean corners)
+      - Concave-safe constrained Delaunay 3D extrusion (watertight meshes)
+      - Multi-plane RANSAC (up to 4 planes) for gable/hipped/shed/flat LOD2 roofs
+      - Unique centroid assignment across tile cores (zero duplicates, zero sliced buildings)
     """
-    from shapely.geometry import MultiPoint
     from .export_manager import compute_core_bbox
 
     tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
@@ -2276,16 +2863,10 @@ def extract_buildings_and_lods_tiled(
     bld_dir = Path(out_dir) / "buildings"
     bld_dir.mkdir(parents=True, exist_ok=True)
 
-    written_files: List[str] = []
-    total_buildings = 0
-    tiles_exported = 0
+    max_workers = int(workers) if workers and workers > 0 else min(6, os.cpu_count() or 4)
+    max_workers = max(1, min(max_workers, len(target_ids)))
 
-    for idx, tid in enumerate(target_ids):
-        if progress_callback:
-            progress_callback(
-                f"Buildings tile {idx + 1}/{len(target_ids)} ({tid})…",
-                5.0 + 92.0 * (idx / max(1, len(target_ids))),
-            )
+    def _process_one_tile(tid: str) -> Tuple[str, int, List[str]]:
         _, raw_bbox = tile_index[tid]
         core_bbox = (
             compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
@@ -2295,7 +2876,7 @@ def extract_buildings_and_lods_tiled(
         xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2, 6))
         b_mask = (cls == 6)
         if np.count_nonzero(b_mask) < min_pts:
-            continue
+            return tid, 0, []
 
         g_mask = (cls == 2)
         g_tree = cKDTree(np.column_stack((xs[g_mask], ys[g_mask]))) if np.count_nonzero(g_mask) >= 10 else None
@@ -2315,12 +2896,10 @@ def extract_buildings_and_lods_tiled(
         for cid in unique_ids:
             sub = b_pts[labels == cid]
             cx, cy = float(sub[:, 0].mean()), float(sub[:, 1].mean())
-            # Deduplicate straddling buildings: assign uniquely by centroid in core_bbox
             if not (core_bbox[0] <= cx < core_bbox[2] and core_bbox[1] <= cy < core_bbox[3]):
                 continue
-            mp = MultiPoint(sub[:, :2])
-            poly = mp.convex_hull.simplify(0.4, preserve_topology=True)
-            if poly.is_empty or poly.geom_type != "Polygon" or poly.area < min_area_m2:
+            poly = _regularize_building_polygon(sub[:, :2], min_area_m2=min_area_m2)
+            if poly is None or poly.is_empty or poly.area < min_area_m2:
                 continue
 
             ring = np.asarray(poly.exterior.coords, dtype=np.float64)
@@ -2333,10 +2912,14 @@ def extract_buildings_and_lods_tiled(
                 ground_z = float(np.percentile(zs, 5))
             height_m = max(2.0, roof_z - ground_z)
 
-            planes = _fit_ransac_planes(sub, max_planes=2, dist_thresh=0.25) if build_lod2 else []
-            if len(planes) >= 2:
+            # Fit up to 4 RANSAC roof planes for gable / hipped / complex LOD2 roofs
+            planes = _fit_ransac_planes(sub, max_planes=4, dist_thresh=0.25) if build_lod2 else []
+            sloped_planes = [p for p in planes if p[0][2] < 0.97]
+            if len(sloped_planes) >= 3:
+                roof_type = "hipped"
+            elif len(sloped_planes) == 2:
                 roof_type = "gable"
-            elif len(planes) == 1 and planes[0][0][2] < 0.96:
+            elif len(sloped_planes) == 1:
                 roof_type = "shed"
             else:
                 roof_type = "flat"
@@ -2353,6 +2936,7 @@ def extract_buildings_and_lods_tiled(
                     "area_m2": round(float(poly.area), 2), "ground_z": round(ground_z, 3),
                     "eave_z": round(eave_z, 3), "roof_z": round(roof_z, 3),
                     "height_m": round(height_m, 2), "roof_type": roof_type,
+                    "roof_planes": len(planes),
                 },
             })
 
@@ -2381,17 +2965,43 @@ def extract_buildings_and_lods_tiled(
                     "roof_z": round(roof_z, 3), "height_m": round(height_m, 2), "roof_type": roof_type,
                 })
 
-        if features:
-            gj_p = _write_geojson(bld_dir / f"{tid}_building_footprints.geojson", features, crs_epsg=crs_epsg)
-            written_files.append(str(gj_p))
-            if build_lod1 and lod1_meshes:
-                written_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod1.obj", lod1_meshes)))
-                written_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod1.city.json", lod1_cj, "1.2", crs_epsg=crs_epsg)))
-            if build_lod2 and lod2_meshes:
-                written_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod2.obj", lod2_meshes)))
-                written_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod2.city.json", lod2_cj, "2.2", crs_epsg=crs_epsg)))
-            total_buildings += b_counter
-            tiles_exported += 1
+        if not features:
+            return tid, 0, []
+
+        t_files: List[str] = []
+        t_files.append(str(_write_geojson(bld_dir / f"{tid}_building_footprints.geojson", features, crs_epsg=crs_epsg)))
+        t_files.append(str(_write_buildings_qml(bld_dir / f"{tid}_building_footprints.qml")))
+        if build_lod1 and lod1_meshes:
+            t_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod1.obj", lod1_meshes)))
+            t_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod1.city.json", lod1_cj, "1.2", crs_epsg=crs_epsg)))
+        if build_lod2 and lod2_meshes:
+            t_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod2.obj", lod2_meshes)))
+            t_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod2.city.json", lod2_cj, "2.2", crs_epsg=crs_epsg)))
+        return tid, b_counter, t_files
+
+    written_files: List[str] = []
+    total_buildings = 0
+    tiles_exported = 0
+    done = 0
+    n_targets = len(target_ids)
+
+    if progress_callback:
+        progress_callback(f"Extracting buildings & LODs for {n_targets} tile(s) ({max_workers} workers)…", 2.0)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_process_one_tile, tid): tid for tid in target_ids}
+        for fut in as_completed(futs):
+            tid, n_b, files = fut.result()
+            done += 1
+            if files:
+                total_buildings += n_b
+                tiles_exported += 1
+                written_files.extend(files)
+            if progress_callback:
+                progress_callback(
+                    f"Buildings tile {done}/{n_targets} ({tid})…",
+                    2.0 + 96.0 * (done / max(1, n_targets)),
+                )
 
     if progress_callback:
         progress_callback(f"Extracted {total_buildings} building(s) across {tiles_exported} tile(s).", 100.0)

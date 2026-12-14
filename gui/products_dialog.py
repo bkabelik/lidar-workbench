@@ -124,6 +124,7 @@ class _ProductsWorker(QThread):
                         min_length=params["min_length"],
                         overlap_m=self._overlap_m,
                         tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
@@ -147,6 +148,7 @@ class _ProductsWorker(QThread):
                         pole_cluster_eps=params["pole_eps"],
                         overlap_m=self._overlap_m,
                         tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
@@ -161,6 +163,7 @@ class _ProductsWorker(QThread):
                         build_lod2=params["lod2"],
                         overlap_m=self._overlap_m,
                         tile_size_m=self._tile_size_m,
+                        workers=params.get("workers", 0),
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
@@ -367,8 +370,8 @@ class ProductsDialog(QDialog):
         self._brk_res = QDoubleSpinBox(); self._brk_res.setRange(0.2, 5.0); self._brk_res.setValue(0.5); self._brk_res.setSuffix(" m")
         form.addRow("DTM Grid Resolution:", self._brk_res)
 
-        self._brk_pct = QDoubleSpinBox(); self._brk_pct.setRange(75.0, 99.5); self._brk_pct.setValue(93.0); self._brk_pct.setSuffix(" %")
-        form.addRow("Curvature Ridge Percentile:", self._brk_pct)
+        self._brk_pct = QDoubleSpinBox(); self._brk_pct.setRange(60.0, 99.5); self._brk_pct.setValue(90.0); self._brk_pct.setSuffix(" %")
+        form.addRow("Hessian Ridge/Valley Percentile:", self._brk_pct)
 
         self._brk_minlen = QDoubleSpinBox(); self._brk_minlen.setRange(1.0, 50.0); self._brk_minlen.setValue(4.0); self._brk_minlen.setSuffix(" m")
         form.addRow("Min Breakline Length:", self._brk_minlen)
@@ -456,6 +459,7 @@ class ProductsDialog(QDialog):
                 "resolution": self._brk_res.value(),
                 "curvature_percentile": self._brk_pct.value(),
                 "min_length": self._brk_minlen.value(),
+                "workers": self._cnt_workers.value(),
             },
             "volume": {
                 "enabled": self._chk_volume.isChecked(),
@@ -466,6 +470,7 @@ class ProductsDialog(QDialog):
                 "enabled": self._chk_powerlines.isChecked(),
                 "wire_eps": self._pw_wire_eps.value(),
                 "pole_eps": self._pw_pole_eps.value(),
+                "workers": self._cnt_workers.value(),
             },
             "buildings": {
                 "enabled": self._chk_buildings.isChecked(),
@@ -473,6 +478,7 @@ class ProductsDialog(QDialog):
                 "min_area": self._bld_area.value(),
                 "lod1": self._bld_lod1.isChecked(),
                 "lod2": self._bld_lod2.isChecked(),
+                "workers": self._cnt_workers.value(),
             },
         }
         if not any(v["enabled"] for v in tasks.values()):
