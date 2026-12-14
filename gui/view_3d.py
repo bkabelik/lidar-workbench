@@ -115,6 +115,8 @@ class _PreviewView(QWidget):
             event.button() == Qt.LeftButton and (event.modifiers() & Qt.ShiftModifier)
         ):
             self.setCursor(Qt.SizeAllCursor)
+            if self._orbit_cb:
+                self._orbit_cb("orbit_start", self._mouse_last[0], self._mouse_last[1])
         elif event.button() == Qt.RightButton:
             self.setCursor(Qt.SizeVerCursor)
 
@@ -163,6 +165,11 @@ class _PreviewView(QWidget):
                 dist = ((ex - self._click_start[0])**2 + (ey - self._click_start[1])**2)**0.5
                 if dist < 4:  # < 4 pixels = click, not drag
                     self._click_cb(ex, ey)
+            if self._orbit_cb and (
+                event.button() == Qt.MiddleButton
+                or (event.button() == Qt.LeftButton and (self._mouse_modifiers & Qt.ShiftModifier))
+            ):
+                self._orbit_cb("orbit_end", 0.0, 0.0)
             self._mouse_last = None
             self._mouse_button = None
             self._mouse_modifiers = Qt.NoModifier
@@ -1655,37 +1662,88 @@ class View3D(QWidget):
             return None
         return self._cam_eye + t * ray_dir
 
+    def _pick_orbit_pivot(self, sx: float, sy: float) -> np.ndarray:
+        """
+        Resolve the 3D pivot point under mouse cursor (sx, sy) for Google Earth style
+        cursor-centered orbit:
+          1. Nearest front-most loaded point-cloud point within 28 px of cursor.
+          2. Ray intersection with horizontal ground plane z = _cam_center[2].
+          3. Fallback to _cam_center if cursor points above the horizon.
+        """
+        if self._point_data is not None and len(self._point_data.get("x", [])) > 0:
+            d = self._point_data
+            n = len(d["x"])
+            step = max(1, n // 60_000)
+            xs = d["x"][::step]
+            ys = d["y"][::step]
+            zs = d["z"][::step]
+            pts = np.column_stack((xs, ys, zs))
+            vp_w = max(self._view.width(), 1)
+            vp_h = max(self._view.height(), 1)
+            screen_pts = self._project_to_screen(pts, vp_w, vp_h)
+            if screen_pts is not None:
+                in_front = screen_pts[:, 2] > 0.5
+                pdist = np.hypot(screen_pts[:, 0] - sx, screen_pts[:, 1] - sy)
+                cand = np.flatnonzero(in_front & (pdist <= 28.0))
+                if len(cand) > 0:
+                    # Pick front-most point near cursor (closest to camera eye)
+                    eye_d = np.linalg.norm(pts[cand] - self._cam_eye, axis=1)
+                    best = cand[int(np.argmin(eye_d))]
+                    return pts[best].copy()
+
+        hit = self._ray_to_ground_plane(sx, sy)
+        if hit is not None:
+            return hit
+        return self._cam_center.copy()
+
     def _on_orbit(self, action, dx, dy):
-        """Google Earth style orbit/tilt around _cam_center (Middle-Drag or Shift+Left-Drag)."""
+        """Google Earth style orbit/tilt around the 3D point under the mouse cursor."""
         if self._renderer is None:
             return
+        if action == "orbit_start":
+            self._orbit_pivot = self._pick_orbit_pivot(dx, dy)
+            return
+        if action == "orbit_end":
+            self._orbit_pivot = None
+            return
         if action == "orbit":
-            direction = self._cam_eye - self._cam_center
-            dist = float(np.linalg.norm(direction))
-            if dist < 1e-6:
+            pivot = getattr(self, "_orbit_pivot", None)
+            if pivot is None:
+                pivot = self._cam_center.copy()
+                self._orbit_pivot = pivot
+
+            vec_eye = self._cam_eye - pivot
+            vec_ctr = self._cam_center - pivot
+            view_vec = self._cam_eye - self._cam_center
+            if float(np.linalg.norm(view_vec)) < 1e-6:
                 return
+
             up = self._cam_up / (np.linalg.norm(self._cam_up) + 1e-12)
-            # Horizontal drag rotates azimuth around Z
+
+            def _rodrigues(v: np.ndarray, axis: np.ndarray, ang: float) -> np.ndarray:
+                c, s = math.cos(ang), math.sin(ang)
+                return c * v + s * np.cross(axis, v) + (1.0 - c) * float(np.dot(v, axis)) * axis
+
+            # 1. Horizontal drag rotates azimuth around world +Z through pivot
             angle_h = -dx * 0.005
-            cos_h, sin_h = math.cos(angle_h), math.sin(angle_h)
-            direction = (
-                cos_h * direction
-                + sin_h * np.cross(up, direction)
-                + (1.0 - cos_h) * np.dot(direction, up) * up
-            )
-            # Vertical drag tilts pitch (drag up -> tilt toward horizon, drag down -> toward top-down)
-            right = np.cross(direction, up)
+            vec_eye = _rodrigues(vec_eye, up, angle_h)
+            vec_ctr = _rodrigues(vec_ctr, up, angle_h)
+            view_vec = vec_eye - vec_ctr
+
+            # 2. Vertical drag tilts pitch around camera right axis through pivot
+            right = np.cross(view_vec, up)
             r_norm = float(np.linalg.norm(right))
             if r_norm > 1e-6:
                 right /= r_norm
                 angle_v = dy * 0.005
-                cos_v, sin_v = math.cos(angle_v), math.sin(angle_v)
-                new_dir = cos_v * direction + sin_v * np.cross(right, direction)
-                # Clamp pitch cleanly so camera never flips over nadir or underground pole
-                up_dot = float(np.dot(new_dir / (np.linalg.norm(new_dir) + 1e-12), up))
+                new_view = _rodrigues(view_vec, right, angle_v)
+                up_dot = float(np.dot(new_view / (np.linalg.norm(new_view) + 1e-12), up))
                 if -0.35 < up_dot < 0.999:
-                    direction = new_dir
-            self._cam_eye = self._cam_center + direction
+                    vec_eye = _rodrigues(vec_eye, right, angle_v)
+                    vec_ctr = _rodrigues(vec_ctr, right, angle_v)
+
+            self._cam_eye = pivot + vec_eye
+            self._cam_center = pivot + vec_ctr
         elif action == "zoom":
             self._on_zoom(dx, None, None)
             return
