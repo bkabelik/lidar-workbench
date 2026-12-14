@@ -777,6 +777,12 @@ class PointQCWindow(QMainWindow):
         btn_zoom_3d.clicked.connect(self._zoom_3d_qc)
         bar3d.addWidget(btn_zoom_3d)
 
+        self._chk_3d_tree_models = QCheckBox("3D Tree Models")
+        self._chk_3d_tree_models.setChecked(True)
+        self._chk_3d_tree_models.setToolTip("Render Forestry / CHM trees as scaled 3D trunk+crown models (uncheck for 3D crown outlines)")
+        self._chk_3d_tree_models.toggled.connect(self._on_toggle_3d_tree_models)
+        bar3d.addWidget(self._chk_3d_tree_models)
+
         btn_clear_3d = QPushButton("Clear Overlays")
         btn_clear_3d.clicked.connect(self._clear_3d_qc_overlays)
         bar3d.addWidget(btn_clear_3d)
@@ -918,6 +924,19 @@ class PointQCWindow(QMainWindow):
         if self._qc_view_3d is not None:
             self._qc_view_3d.fit_scene_bounds()
 
+    def _on_toggle_3d_tree_models(self, _checked: bool) -> None:
+        """Re-render Forestry / CHM layer in 3D when toggling between 3D tree models and crown outlines."""
+        if self._qc_view_3d is None:
+            return
+        for grp in self.groups:
+            for l in grp.get_all_layers():
+                if isinstance(l, VectorLayer) and "forestry" in l.name.lower():
+                    key = f"vl_{l.file_path.as_posix()}"
+                    if key in self._3d_synced_keys:
+                        self._qc_view_3d.remove_overlay(key)
+                        self._3d_synced_keys.discard(key)
+        self._sync_3d_layers()
+
     def _overlay_vector_file_in_3d(self, fp: Path, color=(0.2, 0.9, 1.0)) -> int:
         """Overlay a GeoJSON or DXF file's 3D polylines/polygons onto the 3D QC view."""
         v3 = self._ensure_qc_view_3d()
@@ -978,6 +997,27 @@ class PointQCWindow(QMainWindow):
                                 self._3d_synced_keys.add(key)
                             continue
                         l.ensure_loaded()
+                        # Render scaled 3D procedural tree models when Forestry/CHM is enabled & toggle is ON
+                        use_tree_models = (
+                            hasattr(self, "_chk_3d_tree_models")
+                            and self._chk_3d_tree_models.isChecked()
+                            and ("forestry" in l.name.lower() or "trees" in l.file_path.stem.lower())
+                        )
+                        if use_tree_models:
+                            tree_tuples = []
+                            for feat in l.features:
+                                p = feat.properties or {}
+                                if "height_m" in p and "top_x" in p and "top_y" in p:
+                                    tree_tuples.append((
+                                        float(p["top_x"]),
+                                        float(p["top_y"]),
+                                        float(p.get("ground_z", 0.0)),
+                                        float(p["height_m"]),
+                                        float(p.get("crown_diameter_m", max(1.5, float(p["height_m"]) * 0.25))),
+                                    ))
+                            if tree_tuples and v3.add_overlay_trees(key, tree_tuples):
+                                self._3d_synced_keys.add(key)
+                                continue
                         pls = []
                         for feat in l.features:
                             gt = feat.geom_type
