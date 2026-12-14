@@ -756,17 +756,160 @@ class View3D(QWidget):
         return True
 
     @staticmethod
+    def _load_glb_tree_template(path) -> Optional[tuple]:
+        """
+        Pure-Python GLB (glTF 2.0 binary) loader for artist-sculpted CC0 tree models.
+        Applies full node transform hierarchy, converts glTF Y-up -> LiDAR Z-up,
+        extracts per-primitive PBR baseColorFactor (sRGB) + foliage mask, and normalizes
+        to height=1.0, crown_radius=1.0, base at z=0.0.
+        """
+        import json
+        import struct
+        from pathlib import Path
+
+        p = Path(path)
+        if not p.is_file():
+            return None
+        raw = p.read_bytes()
+        if len(raw) < 20 or raw[:4] != b"glTF":
+            return None
+
+        off = 12
+        jlen, _ = struct.unpack_from("<II", raw, off); off += 8
+        gltf = json.loads(raw[off:off + jlen].decode("utf-8")); off += jlen
+        blen, _ = struct.unpack_from("<II", raw, off); off += 8
+        bin_buf = raw[off:off + blen]
+
+        comp_dt = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+        type_n = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+
+        def _read_acc(ai: int):
+            acc = gltf["accessors"][ai]
+            bv = gltf["bufferViews"][acc["bufferView"]]
+            dt = comp_dt[acc["componentType"]]
+            nc = type_n[acc["type"]]
+            start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+            arr = np.frombuffer(bin_buf, dtype=dt, count=acc["count"] * nc, offset=start)
+            return arr.reshape((acc["count"], nc)) if nc > 1 else arr
+
+        def _node_mat(node: dict) -> np.ndarray:
+            if "matrix" in node:
+                return np.array(node["matrix"], dtype=np.float64).reshape((4, 4), order="F")
+            T = np.eye(4); R = np.eye(4); S = np.eye(4)
+            if "translation" in node:
+                T[:3, 3] = node["translation"]
+            if "rotation" in node:
+                x, y, z, w = node["rotation"]
+                R = np.array([
+                    [1 - 2*(y*y + z*z), 2*(x*y - z*w),     2*(x*z + y*w),     0.0],
+                    [2*(x*y + z*w),     1 - 2*(x*x + z*z), 2*(y*z - x*w),     0.0],
+                    [2*(x*z - y*w),     2*(y*z + x*w),     1 - 2*(x*x + y*y), 0.0],
+                    [0.0,               0.0,               0.0,               1.0],
+                ], dtype=np.float64)
+            if "scale" in node:
+                S[0, 0], S[1, 1], S[2, 2] = node["scale"]
+            return T @ R @ S
+
+        nodes = gltf.get("nodes", [])
+        mats = gltf.get("materials", [])
+        v_all, t_all, c_all, f_all = [], [], [], []
+        v_off = 0
+
+        def _visit(ni: int, parent_m: np.ndarray):
+            nonlocal v_off
+            node = nodes[ni]
+            m_world = parent_m @ _node_mat(node)
+            if "mesh" in node:
+                mesh = gltf["meshes"][node["mesh"]]
+                for prim in mesh.get("primitives", []):
+                    pos = _read_acc(prim["attributes"]["POSITION"]).astype(np.float64)
+                    pos_h = np.hstack((pos, np.ones((len(pos), 1)))) @ m_world.T
+                    # glTF Y-up -> LiDAR Z-up: (x, -z, y)
+                    pos_z = np.column_stack((pos_h[:, 0], -pos_h[:, 2], pos_h[:, 1]))
+                    if "indices" in prim:
+                        idx = _read_acc(prim["indices"]).astype(np.int32).reshape(-1, 3)
+                    else:
+                        idx = np.arange(len(pos), dtype=np.int32).reshape(-1, 3)
+                    mi = prim.get("material", -1)
+                    col = [0.24, 0.52, 0.20]
+                    mname = ""
+                    if 0 <= mi < len(mats):
+                        mat = mats[mi]
+                        mname = mat.get("name", "").lower()
+                        bcf = mat.get("pbrMetallicRoughness", {}).get("baseColorFactor")
+                        if bcf:
+                            col = [min(1.0, max(0.0, float(c) ** (1.0 / 2.2))) for c in bcf[:3]]
+                    is_fol = (col[1] > col[0] * 1.05) or any(
+                        w in mname for w in ("leaf", "leaves", "foliage", "green", "pine", "bush")
+                    )
+                    v_all.append(pos_z)
+                    t_all.append(idx + v_off)
+                    c_all.append(np.tile(col, (len(pos_z), 1)))
+                    f_all.append(np.full(len(pos_z), is_fol, dtype=bool))
+                    v_off += len(pos_z)
+            for ch in node.get("children", []):
+                _visit(ch, m_world)
+
+        scene = gltf.get("scenes", [{}])[gltf.get("scene", 0)]
+        for root_n in scene.get("nodes", range(len(nodes))):
+            _visit(root_n, np.eye(4))
+
+        if not v_all:
+            return None
+        verts = np.vstack(v_all)
+        zmin, zmax = float(verts[:, 2].min()), float(verts[:, 2].max())
+        h = max(zmax - zmin, 1e-4)
+        verts[:, 2] = (verts[:, 2] - zmin) / h
+        r_max = max(float(np.percentile(np.hypot(verts[:, 0], verts[:, 1]), 98)), 1e-4)
+        verts[:, 0] /= r_max
+        verts[:, 1] /= r_max
+        return (verts, np.vstack(t_all), np.vstack(c_all), np.concatenate(f_all))
+
+    @staticmethod
     def _get_tree_templates() -> dict:
         """
-        Build & cache 5 realistic multi-variant normalized procedural tree templates
-        (radius=1.0, height=1.0, base at z=0.0):
-          0 = conifer_spruce   (visible tapered trunk + 28 golden-spiral drooping feathered boughs)
-          1 = conifer_fir      (fuller alpine fir with horizontal feathered sprays)
-          2 = deciduous_beech  (curved trunk + 4 primary + 6 secondary limbs + 16 sculpted leaf tufts)
-          3 = deciduous_oak    (broad gnarled multi-bough crown + 18 irregular leaf clusters)
-          4 = shrub            (3 woody stems + 8 irregular understory foliage tufts)
-        Each template returns (verts[V,3], tris[T,3], colors[V,3], is_foliage[V]).
+        Load & cache 5 artist-sculpted CC0 Quaternius 3D tree GLB models from assets/trees/
+        (falling back to procedural models only if GLB files are missing):
+          0 = conifer_1.glb   (Pine / Alpine Spruce 1)
+          1 = conifer_2.glb   (Pine / Alpine Spruce 2)
+          2 = deciduous_1.glb (Broadleaf Oak / Beech)
+          3 = deciduous_2.glb (European Silver Birch)
+          4 = shrub_1.glb     (Woodland Shrub)
         """
+        cached = getattr(View3D, "_tree_templates_cache_glb", None)
+        if cached is not None:
+            return cached
+
+        import sys
+        from pathlib import Path
+
+        candidates = [
+            Path(__file__).resolve().parent.parent / "assets" / "trees",
+            Path(getattr(sys, "_MEIPASS", "")) / "assets" / "trees",
+        ]
+        glb_files = {
+            0: "conifer_1.glb",
+            1: "conifer_2.glb",
+            2: "deciduous_1.glb",
+            3: "deciduous_2.glb",
+            4: "shrub_1.glb",
+        }
+        loaded = {}
+        for base_dir in candidates:
+            if base_dir.is_dir():
+                for k, fname in glb_files.items():
+                    if k not in loaded:
+                        try:
+                            t = View3D._load_glb_tree_template(base_dir / fname)
+                            if t is not None:
+                                loaded[k] = t
+                        except Exception as exc:
+                            logger.warning("Failed loading tree GLB %s: %s", fname, exc)
+        if len(loaded) == 5:
+            View3D._tree_templates_cache_glb = loaded
+            return loaded
+
+        # Fallback to procedural templates if any GLB is missing
         cached = getattr(View3D, "_tree_templates_cache_v2", None)
         if cached is not None:
             return cached
@@ -1206,18 +1349,17 @@ class View3D(QWidget):
             if auto_fit:
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
-            # Distance from camera eye determines LOD0 (high-detail) vs LOD1 (low-poly)
+            # Distance from camera eye determines LOD0 (high-detail CC0 GLB) vs LOD1 (low-poly)
             eye = self._cam_eye
             dist_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (lz + 0.5 * h - eye[2]) ** 2
-            lod_radius_sq = 320.0 ** 2
+            lod_radius_sq = 300.0 ** 2
             high_mask = dist_sq <= lod_radius_sq
-            if int(np.count_nonzero(high_mask)) > 2_500:
-                # Keep the 2,500 closest trees in LOD0 high-detail
-                near_idx = np.argpartition(dist_sq, 2_500)[:2_500]
+            if int(np.count_nonzero(high_mask)) > 1_000:
+                # Keep the 1,000 closest trees in LOD0 high-detail (~2M tris, super smooth)
+                near_idx = np.argpartition(dist_sq, 1_000)[:1_000]
                 high_mask = np.zeros(len(tx), dtype=bool)
                 high_mask[near_idx] = True
-            elif len(tx) <= 1_500:
-                # Small dataset: render all in LOD0 high-detail
+            elif len(tx) <= 800:
                 high_mask[:] = True
 
             low_mask = ~high_mask
