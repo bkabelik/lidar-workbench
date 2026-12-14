@@ -510,56 +510,78 @@ class CloudPublishDialog(QDialog):
         return tiles
 
     def _generate_web_pointcloud_preview(self, tiles: Optional[List[dict]] = None) -> tuple[bytes, dict]:
-        """Sample points across project tiles, convert coordinates to WGS84, and pack into binary float32."""
+        """
+        Sample points evenly across ALL project tiles in parallel, clip overlap seams,
+        convert coordinates to WGS84, and pack into binary float32 (~1.2M pts max).
+        """
         if tiles is None:
             tiles = self._get_target_tiles()
         if not tiles or laspy is None:
             return b"", {}
 
-        all_lons = []
-        all_lats = []
-        all_alts = []
-        all_clss = []
-        all_ints = []
-        
-        crs_str = self._pm.metadata.get("crs", "EPSG:32633")
-        transformer = None
-        if pyproj:
-            try:
-                transformer = pyproj.Transformer.from_crs(crs_str, "EPSG:4326", always_xy=True)
-            except Exception as e:
-                logger.warning("Could not build CRS transformer for %s: %s", crs_str, e)
+        from concurrent.futures import ThreadPoolExecutor
 
-        points_per_tile = max(5000, 200000 // max(1, len(tiles)))
-        for t in tiles[:25]:
+        proj_meta = self._pm.metadata or {}
+        crs_str = (
+            f"EPSG:{proj_meta['crs_epsg']}"
+            if proj_meta.get("crs_epsg")
+            else proj_meta.get("crs", "EPSG:32633")
+        )
+        core_bboxes = self._compute_tile_core_bboxes(tiles)
+        # Target ~1.2M points spread evenly across ALL tiles (not just first 25!)
+        points_per_tile = max(300, min(25_000, 1_200_000 // max(1, len(tiles))))
+
+        def _sample_one_tile(t: dict):
             fpath = self._resolve_tile_path(t)
             if not fpath or not fpath.is_file():
-                continue
+                return None
             try:
-                with laspy.open(str(fpath)) as f:
-                    las = f.read()
-                    n = len(las.x)
-                    if n == 0:
-                        continue
-                    step = max(1, n // points_per_tile)
-                    xs = np.array(las.x[::step], dtype=np.float64)
-                    ys = np.array(las.y[::step], dtype=np.float64)
-                    zs = np.array(las.z[::step], dtype=np.float32)
-                    clss = np.array(las.classification[::step], dtype=np.float32)
-                    ints = np.array(las.intensity[::step], dtype=np.float32) if hasattr(las, "intensity") else np.zeros_like(zs)
-                    
-                    if transformer:
-                        lons, lats = transformer.transform(xs, ys)
-                    else:
-                        lons, lats = xs, ys
-
-                    all_lons.append(lons)
-                    all_lats.append(lats)
-                    all_alts.append(zs)
-                    all_clss.append(clss)
-                    all_ints.append(ints)
+                with open(fpath, "rb", buffering=4 * 1024 * 1024) as fin:
+                    with laspy.open(fin) as reader:
+                        las = reader.read()
+                n = len(las.x)
+                if n == 0:
+                    return None
+                step = max(1, n // points_per_tile)
+                xs = np.asarray(las.x[::step], dtype=np.float64)
+                ys = np.asarray(las.y[::step], dtype=np.float64)
+                zs = np.asarray(las.z[::step], dtype=np.float32)
+                clss = np.asarray(las.classification[::step], dtype=np.float32)
+                ints = (
+                    np.asarray(las.intensity[::step], dtype=np.float32)
+                    if hasattr(las, "intensity")
+                    else np.zeros_like(zs)
+                )
+                cb = core_bboxes.get(t.get("id", ""))
+                if cb is not None and len(xs) > 0:
+                    m = (xs >= cb[0]) & (xs <= cb[2]) & (ys >= cb[1]) & (ys <= cb[3])
+                    if not np.any(m):
+                        return None
+                    xs, ys, zs, clss, ints = xs[m], ys[m], zs[m], clss[m], ints[m]
+                if pyproj:
+                    tr = pyproj.Transformer.from_crs(crs_str, "EPSG:4326", always_xy=True)
+                    lons, lats = tr.transform(xs, ys)
+                else:
+                    lons, lats = xs, ys
+                return (
+                    np.asarray(lons, dtype=np.float32),
+                    np.asarray(lats, dtype=np.float32),
+                    zs, clss, ints,
+                )
             except Exception as e:
                 logger.warning("Error reading tile for web preview %s: %s", fpath, e)
+                return None
+
+        all_lons, all_lats, all_alts, all_clss, all_ints = [], [], [], [], []
+        n_workers = min(6, max(1, len(tiles)))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for res in pool.map(_sample_one_tile, tiles):
+                if res is not None:
+                    all_lons.append(res[0])
+                    all_lats.append(res[1])
+                    all_alts.append(res[2])
+                    all_clss.append(res[3])
+                    all_ints.append(res[4])
 
         if not all_lons:
             return b"", {}
@@ -811,19 +833,25 @@ class CloudPublishDialog(QDialog):
                 upload_tasks.append((f"QGIS project {qp.name}", "qgis_project", qp.name, qp, "application/octet-stream", 120, True))
 
             if self._chk_dtm.isChecked() and self._pm.project_dir:
-                dtm_dir = self._pm.project_dir / "dtm"
-                if dtm_dir.is_dir():
-                    target_tids = {t.get("id") for t in tiles if t.get("id")}
-                    dtm_files = [f for f in dtm_dir.glob("*.tif") if any(tid in f.name for tid in target_tids)] or list(dtm_dir.glob("*.tif"))
-                    for dtmf in dtm_files[:5]:
+                dtm_candidates = []
+                for d_sub in (self._pm.project_dir / "exports" / "dtm", self._pm.project_dir / "dtm"):
+                    if d_sub.is_dir():
+                        dtm_candidates.extend(sorted(d_sub.glob("*.tif")))
+                seen_dtm = set()
+                for dtmf in dtm_candidates:
+                    if dtmf.name not in seen_dtm:
+                        seen_dtm.add(dtmf.name)
                         upload_tasks.append((f"DTM {dtmf.name}", "dtm", dtmf.name, dtmf, "image/tiff", 300, False))
 
             if self._chk_dsm.isChecked() and self._pm.project_dir:
-                dsm_dir = self._pm.project_dir / "dsm"
-                if dsm_dir.is_dir():
-                    target_tids = {t.get("id") for t in tiles if t.get("id")}
-                    dsm_files = [f for f in dsm_dir.glob("*.tif") if any(tid in f.name for tid in target_tids)] or list(dsm_dir.glob("*.tif"))
-                    for dsmf in dsm_files[:5]:
+                dsm_candidates = []
+                for d_sub in (self._pm.project_dir / "exports" / "dsm", self._pm.project_dir / "dsm"):
+                    if d_sub.is_dir():
+                        dsm_candidates.extend(sorted(d_sub.glob("*.tif")))
+                seen_dsm = set()
+                for dsmf in dsm_candidates:
+                    if dsmf.name not in seen_dsm:
+                        seen_dsm.add(dsmf.name)
                         upload_tasks.append((f"DSM {dsmf.name}", "dsm", dsmf.name, dsmf, "image/tiff", 300, False))
 
             if self._chk_qc.isChecked() and self._pm.project_dir:
@@ -939,6 +967,25 @@ class CloudPublishDialog(QDialog):
                     except Exception:
                         pass
 
+            _ASSET_TARGET_FOLDERS = {
+                "dtm": "dtm",
+                "dsm": "dsm",
+                "orthophoto": "orthophoto",
+                "pointcloud": "pointcloud",
+                "vector": "vectors",
+                "contours": "products/contours",
+                "breaklines": "products/breaklines",
+                "buildings_footprints": "products/buildings",
+                "buildings_lod": "products/buildings",
+                "powerlines": "products/powerlines",
+                "powerline_clearance": "products/powerline_clearance",
+                "road_markings": "products/road_markings",
+                "forestry": "products/forestry",
+                "hydrology": "products/surface_runoff",
+                "volume_report": "products/volume",
+                "qc_report": "qc",
+                "qgis_project": "qgis",
+            }
             RETRY_DELAYS = (2, 5, 10, 20, 30, 45)
             RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 524}
 
@@ -985,14 +1032,18 @@ class CloudPublishDialog(QDialog):
                 last_exc: Exception | None = None
                 try:
                     for attempt in range(len(RETRY_DELAYS) + 1):
+                        form_fields = {"asset_type": atype}
+                        tfolder = "" if fname.lower() == "web_preview.bin" else _ASSET_TARGET_FOLDERS.get(atype, "")
+                        if tfolder:
+                            form_fields["target_folder"] = tfolder
                         try:
                             if isinstance(upload_src, (bytes, bytearray)):
                                 nbytes = len(upload_src)
-                                r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, upload_src, mime)}, timeout=tout)
+                                r = sess.post(upload_url, data=form_fields, files={"file": (fname, upload_src, mime)}, timeout=tout)
                             else:
                                 nbytes = Path(upload_src).stat().st_size if Path(upload_src).is_file() else 0
                                 with open(upload_src, "rb", buffering=8 * 1024 * 1024) as fh:
-                                    r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
+                                    r = sess.post(upload_url, data=form_fields, files={"file": (fname, fh, mime)}, timeout=tout)
                             if r.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
                                 wait_s = RETRY_DELAYS[attempt]
                                 logger.warning("Transient HTTP %d uploading %s — retrying in %ds (%d/%d)", r.status_code, label, wait_s, attempt + 1, len(RETRY_DELAYS))
