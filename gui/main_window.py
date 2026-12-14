@@ -1761,13 +1761,12 @@ class MainWindow(QMainWindow):
         if not self._pm.is_open or self._tm is None or self._db is None:
             QMessageBox.information(self, "No Project Open", "Open a project before generating products.")
             return
-        tile_ids = self._tile_list_widget.get_selected_tile_ids()
-        if not tile_ids:
-            tile_ids = [
-                t["id"] for t in self._db.get_all_tiles()
-                if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
-            ]
-        if not tile_ids:
+        selected_ids = self._tile_list_widget.get_selected_tile_ids()
+        all_ids = [
+            t["id"] for t in self._db.get_all_tiles()
+            if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
+        ]
+        if not all_ids:
             QMessageBox.information(self, "No Tiles", "Import tiles first before generating products.")
             return
         out_dir = self._pm.exports_dir / "products"
@@ -1777,11 +1776,12 @@ class MainWindow(QMainWindow):
         from .products_dialog import ProductsDialog
         dlg = ProductsDialog(
             self._tm,
-            tile_ids,
+            all_ids,
             out_dir,
             crs_epsg=crs_epsg,
             overlap_m=overlap_m,
             tile_size_m=tile_size_m,
+            selected_tile_ids=selected_ids,
             parent=self,
         )
         dlg.exec()

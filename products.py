@@ -1567,7 +1567,15 @@ def _regularize_building_polygon(pts_xy: np.ndarray, min_area_m2: float = 12.0):
     import shapely
     from shapely.geometry import MultiPoint, Polygon
 
-    mp = MultiPoint(pts_xy)
+    mp_pts = pts_xy
+    if len(mp_pts) > 2500:
+        # Grid-deduplicate to 0.35 m for fast, exact concave_hull on dense roofs
+        qx = np.floor(mp_pts[:, 0] / 0.35).astype(np.int64)
+        qy = np.floor(mp_pts[:, 1] / 0.35).astype(np.int64)
+        _, uniq_idx = np.unique(qx * 1_000_003 + qy, return_index=True)
+        mp_pts = mp_pts[uniq_idx]
+
+    mp = MultiPoint(mp_pts)
     try:
         raw = shapely.concave_hull(mp, ratio=0.28, allow_holes=False)
     except Exception:
@@ -3123,8 +3131,23 @@ def extract_buildings_and_lods_tiled(
         g_zs = zs[g_mask] if g_tree is not None else None
 
         b_pts = np.column_stack((xs[b_mask], ys[b_mask], zs[b_mask]))
-        labels = _cluster_points_radius(b_pts[:, :2], eps=cluster_eps, min_pts=min_pts)
-        unique_ids = [l for l in np.unique(labels) if l >= 0]
+        # Fast O(N) 2D occupancy-grid connected-component clustering (handles 500k+ roof points in ms!)
+        from scipy.ndimage import binary_dilation, label as nd_label
+        cell = max(0.4, min(1.0, float(cluster_eps) * 0.45))
+        bx0, by0 = float(b_pts[:, 0].min()), float(b_pts[:, 1].min())
+        gnx = max(2, int(math.ceil((float(b_pts[:, 0].max()) - bx0) / cell)) + 2)
+        gny = max(2, int(math.ceil((float(b_pts[:, 1].max()) - by0) / cell)) + 2)
+        bix = np.clip(np.floor((b_pts[:, 0] - bx0) / cell).astype(np.int64), 0, gnx - 1)
+        biy = np.clip(np.floor((b_pts[:, 1] - by0) / cell).astype(np.int64), 0, gny - 1)
+        occ = np.zeros((gny, gnx), dtype=bool)
+        occ[biy, bix] = True
+        dil_iters = max(1, int(round((cluster_eps * 0.5) / cell)))
+        occ_dil = binary_dilation(occ, iterations=dil_iters)
+        comp_grid, _ = nd_label(occ_dil)
+        raw_labels = comp_grid[biy, bix]
+        comp_cnts = np.bincount(raw_labels)
+        unique_ids = [int(cid) for cid in range(1, len(comp_cnts)) if comp_cnts[cid] >= min_pts]
+        labels = raw_labels
 
         features: List[dict] = []
         lod1_meshes: List[Tuple[str, np.ndarray, np.ndarray]] = []

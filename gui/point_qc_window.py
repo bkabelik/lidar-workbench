@@ -957,6 +957,18 @@ class PointQCWindow(QMainWindow):
                 if l.visible and grp.visible:
                     desired_keys.add(key)
                     if key not in self._3d_synced_keys:
+                        # Handle 3D Building LOD OBJ mesh layers directly
+                        if getattr(l, "_is_obj_mesh_layer", False):
+                            obj_paths = [l.file_path] + list(getattr(l, "extra_paths", []))
+                            c = tuple(ch / 255.0 for ch in l.line_color)
+                            loaded_any = False
+                            for op in obj_paths:
+                                if op.is_file():
+                                    if v3.add_overlay_mesh_obj(f"{key}_{op.stem}", op, color=c):
+                                        loaded_any = True
+                            if loaded_any:
+                                self._3d_synced_keys.add(key)
+                            continue
                         l.ensure_loaded()
                         pls = []
                         for feat in l.features:
@@ -978,7 +990,12 @@ class PointQCWindow(QMainWindow):
                             self._3d_synced_keys.add(key)
                 else:
                     if key in self._3d_synced_keys:
-                        v3.remove_overlay(key)
+                        if getattr(l, "_is_obj_mesh_layer", False):
+                            obj_paths = [l.file_path] + list(getattr(l, "extra_paths", []))
+                            for op in obj_paths:
+                                v3.remove_overlay(f"{key}_{op.stem}")
+                        else:
+                            v3.remove_overlay(key)
                         self._3d_synced_keys.discard(key)
 
         for old_k in list(self._3d_synced_keys - desired_keys):
@@ -1048,6 +1065,25 @@ class PointQCWindow(QMainWindow):
             vl.line_width = 1.5
             prod_grp.add_layer(vl)
             existing_paths.add(vl.file_path.as_posix())
+            added += 1
+
+        # Also register 3D Building LOD2/LOD1 .obj meshes as a switchable layer in Products
+        bld_sub = prod_dir / "buildings"
+        lod_objs = []
+        if bld_sub.is_dir():
+            lod_objs = sorted(bld_sub.glob("*_buildings_lod2.obj")) or sorted(bld_sub.glob("*_buildings_lod1.obj"))
+        if not lod_objs:
+            lod_objs = sorted(prod_dir.glob("*buildings_lod2.obj")) or sorted(prod_dir.glob("*buildings_lod1.obj"))
+        if lod_objs and lod_objs[0].resolve().as_posix() not in existing_paths:
+            vl_obj = VectorLayer(lod_objs[0], name="3D Buildings (LOD2/LOD1)", defer_load=True)
+            vl_obj._is_obj_mesh_layer = True
+            vl_obj._loaded = True
+            vl_obj.extra_paths = lod_objs[1:]
+            vl_obj.visible = False
+            vl_obj.show_labels = False
+            vl_obj.line_color = (224, 90, 64)
+            prod_grp.add_layer(vl_obj)
+            existing_paths.add(vl_obj.file_path.as_posix())
             added += 1
 
         if added and populate_tree:
@@ -2071,6 +2107,10 @@ class PointQCWindow(QMainWindow):
                             path_item.hide()
                         for t in text_items:
                             t.hide()
+                        continue
+
+                    # Skip 3D-only OBJ mesh layers in 2D canvas
+                    if getattr(l, "_is_obj_mesh_layer", False):
                         continue
 
                     # Lazily load features on first enable

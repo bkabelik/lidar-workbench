@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QTabWidget,
     QTextEdit,
@@ -274,11 +275,13 @@ class ProductsDialog(QDialog):
         crs_epsg: Optional[int] = None,
         overlap_m: float = 0.0,
         tile_size_m: Optional[float] = None,
+        selected_tile_ids: Optional[List[str]] = None,
         parent=None,
     ):
         super().__init__(parent)
         self._tm = tile_manager
         self._tile_ids = list(tile_ids)
+        self._selected_tile_ids = [t for t in (selected_tile_ids or []) if t in set(self._tile_ids)]
         self._out_dir = Path(output_dir)
         self._crs_epsg = crs_epsg
         self._overlap_m = float(overlap_m)
@@ -294,12 +297,21 @@ class ProductsDialog(QDialog):
     def _setup_ui(self):
         layout = QVBoxLayout(self)
 
-        hdr = QLabel(
-            f"<b>Target Tiles:</b> {len(self._tile_ids)} tile(s) &nbsp;|&nbsp; "
-            f"<b>Output:</b> <code>{self._out_dir}</code>"
-        )
-        hdr.setWordWrap(True)
-        layout.addWidget(hdr)
+        scope_row = QHBoxLayout()
+        self._rad_all_tiles = QRadioButton(f"All Project Tiles ({len(self._tile_ids)})")
+        self._rad_sel_tiles = QRadioButton(f"Selected Tiles Only ({len(self._selected_tile_ids)})")
+        if len(self._selected_tile_ids) >= 2:
+            self._rad_sel_tiles.setChecked(True)
+        else:
+            self._rad_all_tiles.setChecked(True)
+        if not self._selected_tile_ids:
+            self._rad_sel_tiles.setEnabled(False)
+        scope_row.addWidget(QLabel("<b>Scope:</b>"))
+        scope_row.addWidget(self._rad_all_tiles)
+        scope_row.addWidget(self._rad_sel_tiles)
+        scope_row.addStretch()
+        scope_row.addWidget(QLabel(f"<b>Output:</b> <code>{self._out_dir}</code>"))
+        layout.addLayout(scope_row)
 
         tabs = QTabWidget()
         tabs.addTab(self._build_contours_tab(), "Contours")
@@ -711,11 +723,12 @@ class ProductsDialog(QDialog):
 
         tasks["_merge_geojson"] = self._chk_merge_gj.isChecked()
 
+        target_ids = self._selected_tile_ids if (self._rad_sel_tiles.isChecked() and self._selected_tile_ids) else self._tile_ids
         self._run_btn.setEnabled(False)
         self._log.clear()
         self._worker = _ProductsWorker(
             self._tm,
-            self._tile_ids,
+            target_ids,
             self._out_dir,
             tasks,
             crs_epsg=self._crs_epsg,
