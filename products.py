@@ -2385,7 +2385,7 @@ def _breaklines_tile_worker(args: tuple) -> Tuple[str, int, List[str]]:
     ):
         raw_lines = _trace_binary_polylines(bmask, xc, yc)
         raw_lines = _stitch_collinear_polylines(
-            raw_lines, max_gap_m=max(2.0, res_actual * 4.5), max_angle_deg=20.0, min_chain_len_m=1.5
+            raw_lines, max_gap_m=max(3.5, res_actual * 7.0), max_angle_deg=22.0, min_chain_len_m=1.5
         )
         for chain_xy in raw_lines:
             if len(chain_xy) < 2:

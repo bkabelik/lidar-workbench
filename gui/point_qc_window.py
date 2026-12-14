@@ -759,6 +759,11 @@ class PointQCWindow(QMainWindow):
         btn_open_las.clicked.connect(self._on_open_las_or_dxf_dialog)
         bar3d.addWidget(btn_open_las)
 
+        btn_zoom_3d = QPushButton("Zoom 3D")
+        btn_zoom_3d.setToolTip("Frame the 3D camera onto all visible tiles & product overlays")
+        btn_zoom_3d.clicked.connect(self._zoom_3d_qc)
+        bar3d.addWidget(btn_zoom_3d)
+
         btn_clear_3d = QPushButton("Clear Overlays")
         btn_clear_3d.clicked.connect(self._clear_3d_qc_overlays)
         bar3d.addWidget(btn_clear_3d)
@@ -849,6 +854,10 @@ class PointQCWindow(QMainWindow):
                 xs_all, np.concatenate(ys_l), np.concatenate(zs_l),
                 classifications=np.concatenate(cls_l),
             )
+            # Re-align any already-checked product overlays to the new point cloud world offset
+            v3.clear_product_overlays()
+            self._3d_synced_keys.clear()
+            self._sync_3d_layers()
             self.statusBar().showMessage(f"Loaded {len(target_ids)} tile(s) ({len(xs_all):,} pts) into 3D QC view.", 5000)
 
     def _load_las_files_into_qc(self, las_paths: List[Path]) -> int:
@@ -886,8 +895,15 @@ class PointQCWindow(QMainWindow):
             xs_all, np.concatenate(ys_l), np.concatenate(zs_l),
             classifications=np.concatenate(cls_l),
         )
+        v3.clear_product_overlays()
+        self._3d_synced_keys.clear()
+        self._sync_3d_layers()
         self.statusBar().showMessage(f"Loaded {len(xs_l)} LAS file(s) ({len(xs_all):,} pts) into 3D QC view.", 5000)
         return len(xs_l)
+
+    def _zoom_3d_qc(self) -> None:
+        if self._qc_view_3d is not None:
+            self._qc_view_3d.fit_scene_bounds()
 
     def _overlay_vector_file_in_3d(self, fp: Path, color=(0.2, 0.9, 1.0)) -> int:
         """Overlay a GeoJSON or DXF file's 3D polylines/polygons onto the 3D QC view."""

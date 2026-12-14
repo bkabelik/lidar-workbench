@@ -688,15 +688,30 @@ class View3D(QWidget):
         except Exception:
             pass
 
+        raw_arrays = []
+        for pl in polylines:
+            arr = np.asarray(pl, dtype=np.float64)
+            if arr.ndim == 2 and len(arr) >= 2 and arr.shape[1] >= 3:
+                raw_arrays.append(arr[:, :3])
+        if not raw_arrays:
+            return False
+
+        all_world = np.vstack(raw_arrays)
+        auto_fit = False
+        if self._world_offset is None:
+            self._world_offset = np.array([
+                float(all_world[:, 0].mean()),
+                float(all_world[:, 1].mean()),
+                float(all_world[:, 2].mean()),
+            ])
+            auto_fit = True
+
+        offset = self._world_offset
         pts_all = []
         lines_all = []
         idx = 0
-        offset = self._world_offset if self._world_offset is not None else np.zeros(3, dtype=np.float64)
-        for pl in polylines:
-            arr = np.asarray(pl, dtype=np.float64)
-            if arr.ndim != 2 or len(arr) < 2 or arr.shape[1] < 3:
-                continue
-            local = arr[:, :3] - offset
+        for arr in raw_arrays:
+            local = arr - offset
             pts_all.append(local)
             for k in range(len(local) - 1):
                 lines_all.append([idx + k, idx + k + 1])
@@ -704,8 +719,9 @@ class View3D(QWidget):
         if not pts_all or not lines_all:
             return False
 
+        stacked_local = np.vstack(pts_all)
         ls = o3d.geometry.LineSet()
-        ls.points = o3d.utility.Vector3dVector(np.vstack(pts_all))
+        ls.points = o3d.utility.Vector3dVector(stacked_local)
         ls.lines = o3d.utility.Vector2iVector(np.asarray(lines_all, dtype=np.int32))
         ls.colors = o3d.utility.Vector3dVector(np.tile(np.asarray(color, dtype=np.float64), (len(lines_all), 1)))
         mat = o3d_render.MaterialRecord()
@@ -714,6 +730,8 @@ class View3D(QWidget):
         self._scene.add_geometry(gname, ls, mat)
         if gname not in self._product_geoms:
             self._product_geoms.append(gname)
+        if auto_fit:
+            self._fit_camera(stacked_local[:, 0], stacked_local[:, 1], stacked_local[:, 2])
         self._render()
         return True
 
@@ -734,8 +752,14 @@ class View3D(QWidget):
             mesh = o3d.io.read_triangle_mesh(str(p))
             if not mesh.has_vertices() or not mesh.has_triangles():
                 return False
-            if self._world_offset is not None:
-                mesh.translate(-self._world_offset)
+            auto_fit = False
+            if self._world_offset is None:
+                v_arr = np.asarray(mesh.vertices, dtype=np.float64)
+                self._world_offset = np.array([
+                    float(v_arr[:, 0].mean()), float(v_arr[:, 1].mean()), float(v_arr[:, 2].mean())
+                ])
+                auto_fit = True
+            mesh.translate(-self._world_offset)
             mesh.compute_vertex_normals()
             mesh.paint_uniform_color(list(color))
             mat = o3d_render.MaterialRecord()
@@ -744,6 +768,9 @@ class View3D(QWidget):
             self._scene.add_geometry(gname, mesh, mat)
             if gname not in self._product_geoms:
                 self._product_geoms.append(gname)
+            if auto_fit:
+                vl = np.asarray(mesh.vertices, dtype=np.float64)
+                self._fit_camera(vl[:, 0], vl[:, 1], vl[:, 2])
             self._render()
             return True
         except Exception as exc:
@@ -760,10 +787,30 @@ class View3D(QWidget):
         else:
             self._scene = None
 
+    def fit_scene_bounds(self) -> None:
+        """Zoom the 3D camera to fit all loaded point cloud and product overlay geometry."""
+        if self._scene is None:
+            return
+        try:
+            bb = self._scene.bounding_box
+            if bb.is_empty():
+                return
+            mn = np.asarray(bb.min_bound, dtype=np.float64)
+            mx = np.asarray(bb.max_bound, dtype=np.float64)
+            self._cam_center = 0.5 * (mn + mx)
+            span = max(float(np.max(mx - mn)), 10.0)
+            self._cam_eye = self._cam_center + np.array([0.0, -span * 1.1, span * 0.75])
+            self._cam_up = np.array([0.0, 0.0, 1.0])
+            self._render()
+        except Exception:
+            pass
+
     def _fit_camera(self, xs, ys, zs):
         self._cam_center = np.array([float(xs.mean()), float(ys.mean()), float(zs.mean())])
-        extent = float(np.ptp(zs)) or float(np.ptp(xs)) or 1.0
-        self._cam_eye = self._cam_center + np.array([0.0, -extent * 2.5, extent * 0.8])
+        span_xy = max(float(np.ptp(xs)), float(np.ptp(ys)))
+        span_z = float(np.ptp(zs))
+        extent = max(span_xy * 0.65, span_z, 10.0)
+        self._cam_eye = self._cam_center + np.array([0.0, -extent * 1.6, extent * 1.0])
         self._cam_up = np.array([0.0, 0.0, 1.0])
 
     def _rebuild_scene(self):

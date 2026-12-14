@@ -471,7 +471,7 @@ class ProductsDialog(QDialog):
         self._brk_pct = QDoubleSpinBox(); self._brk_pct.setRange(60.0, 99.5); self._brk_pct.setValue(90.0); self._brk_pct.setSuffix(" %")
         form.addRow("Hessian Ridge/Valley Percentile:", self._brk_pct)
 
-        self._brk_minlen = QDoubleSpinBox(); self._brk_minlen.setRange(1.0, 50.0); self._brk_minlen.setValue(4.0); self._brk_minlen.setSuffix(" m")
+        self._brk_minlen = QDoubleSpinBox(); self._brk_minlen.setRange(1.0, 100.0); self._brk_minlen.setValue(8.0); self._brk_minlen.setSuffix(" m")
         form.addRow("Min Breakline Length:", self._brk_minlen)
         return w
 
