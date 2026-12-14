@@ -967,10 +967,11 @@ class View3D(QWidget):
             if arr.ndim != 2 or arr.shape[1] < 5 or len(arr) == 0:
                 return False
 
-            # Cap extreme counts for smooth GPU interactivity (>15k detailed trees -> tallest 15k)
+            # Cap extreme counts for smooth GPU interactivity (>15k detailed trees -> uniform spatial sample
+            # so conifers, deciduous broadleafs, and shrubs are all preserved evenly across the project)
             if len(arr) > 15_000:
-                top_idx = np.argpartition(arr[:, 3], -15_000)[-15_000:]
-                arr = arr[top_idx]
+                idx = np.linspace(0, len(arr) - 1, 15_000, dtype=np.int64)
+                arr = arr[idx]
 
             tx, ty, gz = arr[:, 0], arr[:, 1], arr[:, 2]
             h = np.clip(arr[:, 3], 1.5, 80.0)
@@ -980,7 +981,7 @@ class View3D(QWidget):
                 types = np.clip(np.rint(arr[:, 5]).astype(np.int32), 0, 2)
             else:
                 aspect = (2.0 * r) / np.maximum(h, 0.5)
-                types = np.where(h < 4.5, 2, np.where(aspect >= 0.44, 1, 0)).astype(np.int32)
+                types = np.where(h < 4.5, 2, np.where((aspect >= 0.36) | (2.0 * r >= 7.0), 1, 0)).astype(np.int32)
 
             auto_fit = False
             if self._world_offset is None:

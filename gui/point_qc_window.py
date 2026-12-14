@@ -1018,7 +1018,7 @@ class PointQCWindow(QMainWindow):
                                         tcode = _type_map[tt_str]
                                     else:
                                         # Infer species group from height & crown slenderness for older exports
-                                        tcode = 2 if hm < 4.5 else (1 if (cd / max(hm, 0.5)) >= 0.44 else 0)
+                                        tcode = 2 if hm < 4.5 else (1 if ((cd / max(hm, 0.5)) >= 0.36 or cd >= 7.0) else 0)
                                     tree_tuples.append((
                                         float(p["top_x"]),
                                         float(p["top_y"]),
