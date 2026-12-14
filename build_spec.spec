@@ -105,7 +105,7 @@ datas = [
     (str(repo_dir / "gui"), "gui"),
     (str(repo_dir / "Pointcept"), "Pointcept"),
     (str(repo_dir / "Pointcept" / "configs"), "configs"),
-    (str(repo_dir / "models"), "models"),
+    (str(repo_dir / "models" / "model_best.pth"), "models"),
     (str(repo_dir / "assets"), "assets"),
     (str(Path(torch_scatter.__file__).parent), "torch_scatter"),
     (str(Path(torch_cluster.__file__).parent), "torch_cluster"),
