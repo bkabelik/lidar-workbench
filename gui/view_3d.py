@@ -2022,6 +2022,7 @@ class View3D(QWidget):
             self._render_timer.start()
         if getattr(self, "_tree_lod_sources", None):
             if not hasattr(self, "_tree_lod_timer"):
+                from PySide6.QtCore import QTimer
                 self._tree_lod_timer = QTimer(self)
                 self._tree_lod_timer.setSingleShot(True)
                 self._tree_lod_timer.setInterval(400)
