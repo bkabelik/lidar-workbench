@@ -369,6 +369,8 @@ class VectorLayer:
                 self._load_geojson()
             elif ext == ".shp":
                 self._load_shapefile()
+            elif ext == ".dxf":
+                self._load_dxf()
             else:
                 logger.warning("Unsupported vector format: %s", ext)
                 return False
@@ -418,6 +420,164 @@ class VectorLayer:
                 properties=props,
             )
             self.features.append(vf)
+
+    def _load_dxf(self) -> None:
+        """Parse ASCII DXF (R12 / AC1009 & newer) POLYLINE, LWPOLYLINE, LINE, and POINT entities."""
+        raw_lines = self.file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        self.features = []
+        n = len(raw_lines)
+        i = 0
+        in_entities = False
+        fid = 0
+
+        def _next_pair(idx: int):
+            if idx + 1 >= n:
+                return None, None, n
+            try:
+                code = int(raw_lines[idx].strip())
+            except ValueError:
+                return None, None, idx + 1
+            return code, raw_lines[idx + 1].strip(), idx + 2
+
+        while i < n:
+            code, val, i = _next_pair(i)
+            if code is None:
+                continue
+            if code == 0 and val == "SECTION":
+                c2, v2, i = _next_pair(i)
+                if c2 == 2 and v2 == "ENTITIES":
+                    in_entities = True
+                continue
+            if code == 0 and val == "ENDSEC":
+                if in_entities:
+                    break
+                continue
+            if not in_entities or code != 0:
+                continue
+
+            etype = val
+            if etype == "POLYLINE":
+                layer = "0"
+                elev = 0.0
+                verts: List[List[float]] = []
+                # Read POLYLINE header until first VERTEX or SEQEND
+                while i < n:
+                    c, v, ni = _next_pair(i)
+                    if c == 0:
+                        if v == "VERTEX":
+                            i = ni
+                            vx = vy = 0.0
+                            vz = elev
+                            while i < n:
+                                vc, vv, vni = _next_pair(i)
+                                if vc == 0:
+                                    break
+                                i = vni
+                                if vc == 10:
+                                    vx = float(vv)
+                                elif vc == 20:
+                                    vy = float(vv)
+                                elif vc == 30:
+                                    vz = float(vv)
+                            verts.append([vx, vy, vz])
+                            continue
+                        elif v == "SEQEND":
+                            i = ni
+                            break
+                        else:
+                            break
+                    i = ni
+                    if c == 8:
+                        layer = v
+                    elif c == 30:
+                        try:
+                            elev = float(v)
+                        except ValueError:
+                            pass
+                if len(verts) >= 2:
+                    fid += 1
+                    self.features.append(VectorFeature(
+                        geom_type="LineString",
+                        coordinates=verts,
+                        properties={"layer": layer, "elevation": round(elev, 3)},
+                        fid=str(fid),
+                    ))
+
+            elif etype == "LWPOLYLINE":
+                layer = "0"
+                elev = 0.0
+                verts = []
+                cur_x: Optional[float] = None
+                while i < n:
+                    c, v, ni = _next_pair(i)
+                    if c == 0:
+                        break
+                    i = ni
+                    if c == 8:
+                        layer = v
+                    elif c == 38:
+                        try:
+                            elev = float(v)
+                        except ValueError:
+                            pass
+                    elif c == 10:
+                        cur_x = float(v)
+                    elif c == 20 and cur_x is not None:
+                        verts.append([cur_x, float(v), elev])
+                        cur_x = None
+                if len(verts) >= 2:
+                    fid += 1
+                    self.features.append(VectorFeature(
+                        geom_type="LineString",
+                        coordinates=verts,
+                        properties={"layer": layer, "elevation": round(elev, 3)},
+                        fid=str(fid),
+                    ))
+
+            elif etype == "LINE":
+                layer = "0"
+                x0 = y0 = z0 = x1 = y1 = z1 = 0.0
+                while i < n:
+                    c, v, ni = _next_pair(i)
+                    if c == 0:
+                        break
+                    i = ni
+                    if c == 8:
+                        layer = v
+                    elif c == 10: x0 = float(v)
+                    elif c == 20: y0 = float(v)
+                    elif c == 30: z0 = float(v)
+                    elif c == 11: x1 = float(v)
+                    elif c == 21: y1 = float(v)
+                    elif c == 31: z1 = float(v)
+                fid += 1
+                self.features.append(VectorFeature(
+                    geom_type="LineString",
+                    coordinates=[[x0, y0, z0], [x1, y1, z1]],
+                    properties={"layer": layer},
+                    fid=str(fid),
+                ))
+
+            elif etype == "POINT":
+                layer = "0"
+                px = py = pz = 0.0
+                while i < n:
+                    c, v, ni = _next_pair(i)
+                    if c == 0:
+                        break
+                    i = ni
+                    if c == 8:
+                        layer = v
+                    elif c == 10: px = float(v)
+                    elif c == 20: py = float(v)
+                    elif c == 30: pz = float(v)
+                fid += 1
+                self.features.append(VectorFeature(
+                    geom_type="Point",
+                    coordinates=[px, py, pz],
+                    properties={"layer": layer},
+                    fid=str(fid),
+                ))
 
     def close(self) -> None:
         """Clear loaded features to release memory."""

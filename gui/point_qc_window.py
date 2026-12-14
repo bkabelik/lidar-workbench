@@ -748,9 +748,14 @@ class PointQCWindow(QMainWindow):
         bar3d.addWidget(btn_load_pts)
 
         btn_load_prod = QPushButton("Load Products (LOD/Lines)")
-        btn_load_prod.setToolTip("Overlay generated Contours, Breaklines, Powerlines, and LOD1/LOD2 Buildings in 3D")
+        btn_load_prod.setToolTip("Overlay generated Contours, Breaklines, Powerlines, Clearance, Forestry, Hydrology, Road Markings, and LOD1/LOD2 Buildings in 3D")
         btn_load_prod.clicked.connect(self._load_3d_qc_products)
         bar3d.addWidget(btn_load_prod)
+
+        btn_open_las = QPushButton("Open LAS/DXF…")
+        btn_open_las.setToolTip("Load any .las/.laz point cloud or .dxf/.geojson/.obj product file into 3D & 2D QC view")
+        btn_open_las.clicked.connect(self._on_open_las_or_dxf_dialog)
+        bar3d.addWidget(btn_open_las)
 
         btn_clear_3d = QPushButton("Clear Overlays")
         btn_clear_3d.clicked.connect(self._clear_3d_qc_overlays)
@@ -803,50 +808,133 @@ class PointQCWindow(QMainWindow):
                 self._load_3d_qc_products()
 
     def _load_3d_qc_scene(self) -> None:
-        """Load up to 6 tiles (visible in current 2D viewport, or first project tiles) into 3D QC view."""
+        """Load up to 6 tiles (selected, visible in 2D viewport, or first project tiles) into 3D QC view."""
         v3 = self._ensure_qc_view_3d()
-        if not self._tm or not self._db:
+        if not self.tile_manager or not self.database:
+            self.statusBar().showMessage("No project tile manager available for 3D loading.", 4000)
             return
         tiles = [
-            t for t in self._db.get_all_tiles()
+            t for t in self.database.get_all_tiles()
             if str(t.get("status", "")).upper() != "NOISE" and "_noise" not in str(t.get("id", "")).lower()
         ]
         if not tiles:
+            self.statusBar().showMessage("No tiles found in project.", 4000)
             return
-        # Prioritize tiles intersecting current 2D view range
-        vr = self._view_box.viewRange()
-        vx0, vx1 = vr[0]
-        vy0, vy1 = vr[1]
-        in_view = []
-        for t in tiles:
-            b = _get_tile_bbox(t)
-            if b and b[2] >= vx0 and b[0] <= vx1 and b[3] >= vy0 and b[1] <= vy1:
-                in_view.append(t["id"])
-        target_ids = (in_view or [t["id"] for t in tiles])[:6]
+
+        # 1. Prefer explicitly selected tiles in QC window, 2. tiles in current 2D viewport, 3. first tiles
+        target_ids: List[str] = []
+        valid_ids = {t["id"] for t in tiles}
+        for tid in (self._active_selected_tids or self.selected_tile_ids or []):
+            if tid in valid_ids and tid not in target_ids:
+                target_ids.append(tid)
+        if not target_ids:
+            vr = self._view_box.viewRange()
+            vx0, vx1 = vr[0]
+            vy0, vy1 = vr[1]
+            for t in tiles:
+                b = _get_tile_bbox(t)
+                if b and b[2] >= vx0 and b[0] <= vx1 and b[3] >= vy0 and b[1] <= vy1:
+                    target_ids.append(t["id"])
+        target_ids = (target_ids or [t["id"] for t in tiles])[:6]
 
         xs_l, ys_l, zs_l, cls_l = [], [], [], []
         for tid in target_ids:
-            d = self._tm.load_tile_points_full(tid)
+            d = self.tile_manager.load_tile_points_full(tid)
             if d and len(d.get("x", [])) > 0:
                 xs_l.append(d["x"])
                 ys_l.append(d["y"])
                 zs_l.append(d["z"])
                 cls_l.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
         if xs_l:
+            xs_all = np.concatenate(xs_l)
             v3.load_point_cloud(
-                np.concatenate(xs_l), np.concatenate(ys_l), np.concatenate(zs_l),
+                xs_all, np.concatenate(ys_l), np.concatenate(zs_l),
                 classifications=np.concatenate(cls_l),
             )
+            self.statusBar().showMessage(f"Loaded {len(target_ids)} tile(s) ({len(xs_all):,} pts) into 3D QC view.", 5000)
+
+    def _load_las_files_into_qc(self, las_paths: List[Path]) -> int:
+        """Load one or more external/project .las/.laz files directly into 3D QC view (+ 2D footprint)."""
+        import laspy
+
+        if not las_paths:
+            return 0
+        # Ensure 3D view is visible
+        if not self._qc_3d_container.isVisible():
+            self._set_qc_view_mode("split")
+        v3 = self._ensure_qc_view_3d()
+        xs_l, ys_l, zs_l, cls_l = [], [], [], []
+        for lp in las_paths:
+            try:
+                with open(lp, "rb", buffering=8 * 1024 * 1024) as fin:
+                    with laspy.open(fin) as reader:
+                        las = reader.read()
+                if len(las.points) == 0:
+                    continue
+                xs_l.append(np.asarray(las.x, dtype=np.float64))
+                ys_l.append(np.asarray(las.y, dtype=np.float64))
+                zs_l.append(np.asarray(las.z, dtype=np.float64))
+                cls_l.append(
+                    np.asarray(las.classification, dtype=np.uint8)
+                    if hasattr(las, "classification")
+                    else np.zeros(len(las.points), dtype=np.uint8)
+                )
+            except Exception as exc:
+                logger.warning("Failed to load LAS %s into QC: %s", lp, exc)
+        if not xs_l:
+            return 0
+        xs_all = np.concatenate(xs_l)
+        v3.load_point_cloud(
+            xs_all, np.concatenate(ys_l), np.concatenate(zs_l),
+            classifications=np.concatenate(cls_l),
+        )
+        self.statusBar().showMessage(f"Loaded {len(xs_l)} LAS file(s) ({len(xs_all):,} pts) into 3D QC view.", 5000)
+        return len(xs_l)
+
+    def _overlay_vector_file_in_3d(self, fp: Path, color=(0.2, 0.9, 1.0)) -> int:
+        """Overlay a GeoJSON or DXF file's 3D polylines/polygons onto the 3D QC view."""
+        v3 = self._ensure_qc_view_3d()
+        vl = VectorLayer(fp)
+        pls = []
+        for feat in vl.features:
+            gt = feat.geom_type
+            coords = feat.coordinates
+            if gt == "LineString" and coords:
+                pls.append(coords)
+            elif gt == "MultiLineString" and coords:
+                pls.extend(coords)
+            elif gt == "Polygon" and coords and coords[0]:
+                pls.append(coords[0])
+            elif gt == "MultiPolygon" and coords:
+                for poly_rings in coords:
+                    if poly_rings and poly_rings[0]:
+                        pls.append(poly_rings[0])
+        if pls:
+            v3.add_overlay_polylines(fp.stem, pls, color=color)
+        return len(pls)
+
+    def _on_open_las_or_dxf_dialog(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Open LAS / DXF / GeoJSON / OBJ for QC",
+            str(self.project_dir),
+            "LiDAR & Products (*.las *.laz *.dxf *.geojson *.shp *.obj);;All Files (*)",
+        )
+        if paths:
+            self.load_dropped_files([Path(p) for p in paths])
 
     def _load_3d_qc_products(self) -> None:
-        """Auto-load generated 3D products (breaklines, contours, powerlines, LOD2/LOD1 buildings) into 3D QC view."""
+        """Auto-load generated 3D products (contours, breaklines, powerlines, clearance, hydrology, forestry, road markings, LOD1/LOD2) into 3D QC view."""
         import json as _json
         v3 = self._ensure_qc_view_3d()
-        if not self._pm or not self._pm.is_open:
-            return
-        prod_dir = self._pm.exports_dir / "products"
+        prod_dir = self.project_dir / "exports" / "products"
         if not prod_dir.is_dir():
-            return
+            alt = self.project_dir / "products"
+            if alt.is_dir():
+                prod_dir = alt
+            else:
+                self.statusBar().showMessage(f"No products folder found at {prod_dir}", 4000)
+                return
 
         def _find_prod_files(subdir: str, patterns: list[str]) -> list[Path]:
             found: list[Path] = []
@@ -855,7 +943,6 @@ class PointQCWindow(QMainWindow):
                 if sub.is_dir():
                     found.extend(sorted(sub.glob(pat)))
                 found.extend(sorted(prod_dir.glob(pat)))
-            # Deduplicate preserving order
             seen = set()
             uniq = []
             for p in found:
@@ -864,7 +951,10 @@ class PointQCWindow(QMainWindow):
                     uniq.append(p)
             return uniq
 
-        def _load_geojson_lines(subdir: str, patterns: list[str], layer_name: str, color):
+        loaded_layers = 0
+
+        def _load_geojson_geoms(subdir: str, patterns: list[str], layer_name: str, color):
+            nonlocal loaded_layers
             files = _find_prod_files(subdir, patterns)
             if not files:
                 return
@@ -874,20 +964,31 @@ class PointQCWindow(QMainWindow):
                     fc = _json.loads(fp.read_text(encoding="utf-8"))
                     for feat in fc.get("features", []):
                         geom = feat.get("geometry") or {}
-                        if geom.get("type") == "LineString":
-                            pls.append(geom.get("coordinates", []))
-                        elif geom.get("type") == "MultiLineString":
-                            pls.extend(geom.get("coordinates", []))
+                        gtype = geom.get("type")
+                        coords = geom.get("coordinates") or []
+                        if gtype == "LineString" and coords:
+                            pls.append(coords)
+                        elif gtype == "MultiLineString" and coords:
+                            pls.extend(coords)
+                        elif gtype == "Polygon" and coords and coords[0]:
+                            pls.append(coords[0])
+                        elif gtype == "MultiPolygon" and coords:
+                            for pr in coords:
+                                if pr and pr[0]:
+                                    pls.append(pr[0])
                 except Exception as exc:
                     logger.warning("Could not overlay %s in 3D QC: %s", fp.name, exc)
             if pls:
                 v3.add_overlay_polylines(layer_name, pls, color=color)
+                loaded_layers += 1
 
-        _load_geojson_lines("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
-        _load_geojson_lines("breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
-        _load_geojson_lines("powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
-        _load_geojson_lines("powerline_clearance", ["*_clearance.geojson"], "powerline_clearance", (0.94, 0.27, 0.27))
-        _load_geojson_lines("hydrology", ["*_hydrology.geojson"], "hydrology", (0.05, 0.65, 0.91))
+        _load_geojson_geoms("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
+        _load_geojson_geoms("breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
+        _load_geojson_geoms("powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
+        _load_geojson_geoms("powerline_clearance", ["*_clearance.geojson"], "powerline_clearance", (0.94, 0.27, 0.27))
+        _load_geojson_geoms("hydrology", ["*_hydrology.geojson"], "hydrology", (0.05, 0.65, 0.91))
+        _load_geojson_geoms("road_markings", ["*_road_markings.geojson"], "road_markings", (1.0, 1.0, 1.0))
+        _load_geojson_geoms("forestry", ["*_trees.geojson"], "forestry", (0.13, 0.77, 0.37))
 
         # Prefer LOD2 over LOD1 if both exist (supports tiled *_buildings_lod2.obj + legacy root)
         lod2_files = _find_prod_files("buildings", ["*_buildings_lod2.obj", "buildings_lod2.obj"])
@@ -895,9 +996,16 @@ class PointQCWindow(QMainWindow):
         if lod2_files:
             for obj_p in lod2_files:
                 v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.88, 0.35, 0.25))
+            loaded_layers += 1
         elif lod1_files:
             for obj_p in lod1_files:
                 v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.85, 0.45, 0.25))
+            loaded_layers += 1
+
+        if loaded_layers:
+            self.statusBar().showMessage(f"Loaded {loaded_layers} product overlay group(s) into 3D QC view.", 5000)
+        else:
+            self.statusBar().showMessage(f"No product files found in {prod_dir}", 4000)
 
     def _clear_3d_qc_overlays(self) -> None:
         if self._qc_view_3d is not None:
@@ -2009,11 +2117,11 @@ class PointQCWindow(QMainWindow):
         return rl
 
     def _on_add_vector_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open Vector File", str(self.project_dir), "Geospatial Vector (*.geojson *.json *.shp)"
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Open Vector / DXF File", str(self.project_dir), "Geospatial Vector & CAD (*.geojson *.json *.shp *.dxf)"
         )
-        if path:
-            self.add_vector_layer(path)
+        if paths:
+            self.load_dropped_files([Path(p) for p in paths])
 
     def add_vector_layer(
         self, path: Path | str, group_name: str = "Vector Grids", render: bool = True, zoom: bool = False
@@ -2038,7 +2146,7 @@ class PointQCWindow(QMainWindow):
             return False
         valid_exts = {
             ".tif", ".tiff", ".geotiff", ".vrt", ".asc", ".img",
-            ".geojson", ".shp", ".json",
+            ".geojson", ".shp", ".dxf", ".json", ".las", ".laz", ".obj",
         }
         for url in mime_data.urls():
             if url.isLocalFile():
@@ -2100,9 +2208,11 @@ class PointQCWindow(QMainWindow):
         avoiding multiple redundant redraws to preserve high viewport FPS.
         """
         raster_exts = {".tif", ".tiff", ".geotiff", ".vrt", ".asc", ".img"}
-        vector_exts = {".geojson", ".shp"}
+        vector_exts = {".geojson", ".shp", ".dxf"}
+        las_exts = {".las", ".laz"}
 
         loaded = 0
+        las_batch: List[Path] = []
         for p in paths:
             ext = p.suffix.lower()
             if ext in raster_exts:
@@ -2113,6 +2223,16 @@ class PointQCWindow(QMainWindow):
                 vl = self.add_vector_layer(p, group_name="Vector Grids", render=False)
                 if vl:
                     loaded += 1
+                    if self._qc_3d_container.isVisible() or self._qc_view_3d is not None:
+                        self._overlay_vector_file_in_3d(p)
+            elif ext in las_exts:
+                las_batch.append(p)
+            elif ext == ".obj":
+                if not self._qc_3d_container.isVisible():
+                    self._set_qc_view_mode("split")
+                v3 = self._ensure_qc_view_3d()
+                v3.add_overlay_mesh_obj(p.stem, p, color=(0.88, 0.35, 0.25))
+                loaded += 1
             elif ext == ".json":
                 try:
                     with open(p, "r", encoding="utf-8") as f:
@@ -2121,6 +2241,8 @@ class PointQCWindow(QMainWindow):
                         vl = self.add_vector_layer(p, group_name="Vector Grids", render=False)
                         if vl:
                             loaded += 1
+                            if self._qc_3d_container.isVisible() or self._qc_view_3d is not None:
+                                self._overlay_vector_file_in_3d(p)
                     elif "layers" in snippet:
                         grps = load_layer_workspace(p)
                         if grps:
@@ -2128,6 +2250,9 @@ class PointQCWindow(QMainWindow):
                             loaded += 1
                 except Exception as exc:
                     logger.warning("Failed to inspect dropped JSON file %s: %s", p, exc)
+
+        if las_batch:
+            loaded += self._load_las_files_into_qc(las_batch)
 
         if loaded > 0:
             self._populate_tree()
