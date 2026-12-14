@@ -2175,18 +2175,50 @@ class View3D(QWidget):
         self._schedule_render()
 
     def _on_zoom(self, steps: float, sx: Optional[float], sy: Optional[float]):
-        """Smooth exponential zoom; zooms toward the cursor ground-plane hit when (sx, sy) is given."""
+        """
+        Smooth Google Earth style zoom that NEVER locks up against an empty mid-air
+        _cam_center plane on steep terrain:
+          - Above 10 m from _cam_center: exponential zoom toward cursor ray.
+          - When zooming IN closer than 10 m: seamlessly dollys both _cam_eye and
+            _cam_center forward along the cursor/view ray so you can fly right down
+            into deep valleys or up to individual trees/buildings.
+        """
         if self._renderer is None:
             return
         direction = self._cam_eye - self._cam_center
         dist = float(np.linalg.norm(direction))
         if dist < 1e-6:
             return
+        fwd = -direction / dist  # unit vector from eye -> center
+
+        # Compute cursor ray direction (for flying toward what's under the mouse)
+        ray_dir = fwd
+        if sx is not None and sy is not None:
+            vp_w = max(self._view.width(), 1)
+            vp_h = max(self._view.height(), 1)
+            _, right, screen_up, _ = self._camera_basis()
+            ndc_x = (sx / vp_w - 0.5) * 2.0
+            ndc_y = (0.5 - sy / vp_h) * 2.0
+            half_h = math.tan(math.radians(self._cam_fov / 2.0))
+            half_w = half_h * vp_w / vp_h
+            rd = fwd + ndc_x * half_w * right + ndc_y * half_h * screen_up
+            rn = float(np.linalg.norm(rd))
+            if rn > 1e-6:
+                ray_dir = rd / rn
+
         scale = math.pow(0.85, steps)
         new_dist = dist * scale
-        if new_dist < 0.5:
-            scale = 0.5 / dist
-        elif new_dist > 500_000.0:
+
+        if steps > 0 and new_dist < 10.0:
+            # Dolly forward smoothly along cursor ray instead of hitting an invisible wall
+            step_m = max(dist * 0.25, 6.0) * steps
+            shift = ray_dir * step_m
+            self._cam_eye = self._cam_eye + shift
+            self._cam_center = self._cam_center + shift
+            self._schedule_render()
+            return
+
+        if new_dist > 500_000.0:
             scale = 500_000.0 / dist
 
         hit = self._ray_to_ground_plane(sx, sy) if (sx is not None and sy is not None) else None
@@ -2204,8 +2236,9 @@ class View3D(QWidget):
             return
         vp_h = max(self._view.height(), 1)
         forward, right, screen_up, dist = self._camera_basis()
-        # Exact meters-per-pixel at _cam_center
-        meters_per_px = dist * 2.0 * math.tan(math.radians(self._cam_fov / 2.0)) / vp_h
+        # Keep pan responsive even when flying close past _cam_center
+        eff_dist = max(dist, 12.0)
+        meters_per_px = eff_dist * 2.0 * math.tan(math.radians(self._cam_fov / 2.0)) / vp_h
 
         if action == "pan_screen":
             shift = (-dx * meters_per_px) * right + (dy * meters_per_px) * screen_up
