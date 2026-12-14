@@ -77,39 +77,11 @@ class _ProductsWorker(QThread):
                 return
 
             results: Dict[str, Any] = {}
-            need_full_points = any(k != "contours" for k, _ in enabled)
-
-            xs = ys = zs = cls = None
-            if need_full_points:
-                self.progress.emit(f"Loading points from {len(self._tile_ids)} tile(s)…", 5.0)
-                xs_list, ys_list, zs_list, cls_list = [], [], [], []
-                for idx, tid in enumerate(self._tile_ids):
-                    d = self._tm.load_tile_points_full(tid)
-                    if not d or len(d.get("x", [])) == 0:
-                        continue
-                    xs_list.append(d["x"])
-                    ys_list.append(d["y"])
-                    zs_list.append(d["z"])
-                    cls_list.append(d.get("classification", np.zeros(len(d["x"]), dtype=np.uint8)))
-                    self.progress.emit(
-                        f"Loaded tile {idx + 1}/{len(self._tile_ids)} ({tid})…",
-                        5.0 + 20.0 * ((idx + 1) / max(1, len(self._tile_ids))),
-                    )
-                if not xs_list:
-                    self.failed.emit("No points found in the selected tiles.")
-                    return
-                xs = np.concatenate(xs_list)
-                ys = np.concatenate(ys_list)
-                zs = np.concatenate(zs_list)
-                cls = np.concatenate(cls_list)
-
             n_tasks = len(enabled)
-            start_pct = 25.0 if need_full_points else 0.0
-            total_span = 100.0 - start_pct
 
             for t_idx, (name, params) in enumerate(enabled):
-                base_pct = start_pct + (t_idx / n_tasks) * total_span
-                span_pct = total_span / n_tasks
+                base_pct = (t_idx / n_tasks) * 100.0
+                span_pct = 100.0 / n_tasks
 
                 def _cb(msg, pct, bp=base_pct, sp=span_pct):
                     self.progress.emit(msg, bp + (pct / 100.0) * sp)
@@ -139,36 +111,52 @@ class _ProductsWorker(QThread):
                         progress_callback=_cb,
                     )
                 elif name == "breaklines":
-                    results["breaklines"] = prod_mod.extract_breaklines(
-                        xs, ys, zs, self._out_dir / "breaklines", classifications=cls,
+                    results["breaklines"] = prod_mod.extract_breaklines_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
                         resolution=params["resolution"],
                         curvature_percentile=params["curvature_percentile"],
                         min_length=params["min_length"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
                 elif name == "volume":
-                    results["volume"] = prod_mod.calculate_volume(
-                        xs, ys, zs, self._out_dir / "volume", classifications=cls,
+                    results["volume"] = prod_mod.calculate_volume_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
                         resolution=params["resolution"],
                         ref_z=params.get("ref_z"),
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
                         progress_callback=_cb,
                     )
                 elif name == "powerlines":
-                    results["powerlines"] = prod_mod.extract_powerlines(
-                        xs, ys, zs, cls, self._out_dir / "powerlines",
+                    results["powerlines"] = prod_mod.extract_powerlines_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
                         wire_cluster_eps=params["wire_eps"],
                         pole_cluster_eps=params["pole_eps"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
                 elif name == "buildings":
-                    results["buildings"] = prod_mod.extract_buildings_and_lods(
-                        xs, ys, zs, cls, self._out_dir / "buildings",
+                    results["buildings"] = prod_mod.extract_buildings_and_lods_tiled(
+                        self._tm,
+                        self._tile_ids,
+                        self._out_dir,
                         cluster_eps=params["cluster_eps"],
                         min_area_m2=params["min_area"],
                         build_lod1=params["lod1"],
                         build_lod2=params["lod2"],
+                        overlap_m=self._overlap_m,
+                        tile_size_m=self._tile_size_m,
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
@@ -504,16 +492,22 @@ class ProductsDialog(QDialog):
                     f"→ <code>contours/</code>"
                 )
             elif k == "breaklines":
-                lines.append(f"• Breaklines: {v.get('count', 0)} 3D lines")
+                lines.append(
+                    f"• Breaklines: {v.get('count', 0)} 3D lines across {v.get('tiles_exported', 0)} tile(s) → <code>breaklines/</code>"
+                )
             elif k == "volume":
                 lines.append(
-                    f"• Volume: Cut={v.get('cut_volume_m3', 0):.2f} m³, "
-                    f"Fill={v.get('fill_volume_m3', 0):.2f} m³, Net={v.get('net_volume_m3', 0):.2f} m³"
+                    f"• Volume ({v.get('tiles_processed', 0)} tiles): Cut={v.get('cut_volume_m3', 0):.2f} m³, "
+                    f"Fill={v.get('fill_volume_m3', 0):.2f} m³, Net={v.get('net_volume_m3', 0):.2f} m³ → <code>volume/</code>"
                 )
             elif k == "powerlines":
-                lines.append(f"• Powerlines: {v.get('spans', 0)} spans, {v.get('poles', 0)} poles")
+                lines.append(
+                    f"• Powerlines: {v.get('spans', 0)} spans, {v.get('poles', 0)} poles across {v.get('tiles_exported', 0)} tile(s) → <code>powerlines/</code>"
+                )
             elif k == "buildings":
-                lines.append(f"• Buildings: {v.get('count', 0)} footprints + LOD1/LOD2 models")
+                lines.append(
+                    f"• Buildings: {v.get('count', 0)} footprints + LOD1/LOD2 across {v.get('tiles_exported', 0)} tile(s) → <code>buildings/</code>"
+                )
         lines.append(f"<br>Saved to: <code>{self._out_dir}</code>")
         self._log.setHtml("<br>".join(lines))
         self.products_generated.emit(results)

@@ -221,10 +221,10 @@ class CloudPublishDialog(QDialog):
             return chk
 
         self._chk_prod_contours = _make_prod_chk("Contour Lines", "contours", ["*_contours.geojson", "*_contours.dxf", "*_contours.qml", "contours.geojson", "contours.dxf", "contours.qml"])
-        self._chk_prod_breaklines = _make_prod_chk("Breaklines (3D)", "breaklines", ["breaklines.geojson", "breaklines.dxf"])
-        self._chk_prod_footprints = _make_prod_chk("Building Footprints", "buildings", ["building_footprints.geojson"])
-        self._chk_prod_lods = _make_prod_chk("3D Buildings (LOD1 / LOD2)", "buildings", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"])
-        self._chk_prod_powerlines = _make_prod_chk("Powerlines & Poles (3D Catenary)", "powerlines", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"])
+        self._chk_prod_breaklines = _make_prod_chk("Breaklines (3D)", "breaklines", ["*_breaklines.geojson", "*_breaklines.dxf", "breaklines.geojson", "breaklines.dxf"])
+        self._chk_prod_footprints = _make_prod_chk("Building Footprints", "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"])
+        self._chk_prod_lods = _make_prod_chk("3D Buildings (LOD1 / LOD2)", "buildings", ["*_buildings_lod2.obj", "*_buildings_lod2.city.json", "*_buildings_lod1.obj", "*_buildings_lod1.city.json", "buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"])
+        self._chk_prod_powerlines = _make_prod_chk("Powerlines & Poles (3D Catenary)", "powerlines", ["*_powerlines.geojson", "*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"])
         self._chk_prod_volume = _make_prod_chk("Volume Calculation Report", "volume", ["volume_report.json", "volume_report.csv"])
         layout.addWidget(prod_group)
 
@@ -640,9 +640,9 @@ class CloudPublishDialog(QDialog):
         if prod_dir and prod_dir.is_dir() and read_vector_to_wgs84_geojson:
             _prod_vec_specs = [
                 (self._chk_prod_contours, "contours", ["*_contours.geojson", "contours.geojson"], "Contours", {"stroke": "#d97706", "stroke-width": 1.5}),
-                (self._chk_prod_breaklines, "breaklines", ["breaklines.geojson"], "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
-                (self._chk_prod_footprints, "buildings", ["building_footprints.geojson"], "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
-                (self._chk_prod_powerlines, "powerlines", ["powerlines.geojson"], "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
+                (self._chk_prod_breaklines, "breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
+                (self._chk_prod_footprints, "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"], "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
+                (self._chk_prod_powerlines, "powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
             ]
             for chk, subdir, pats, lname, style in _prod_vec_specs:
                 if not chk.isChecked():
@@ -768,10 +768,10 @@ class CloudPublishDialog(QDialog):
             if prod_dir and prod_dir.is_dir():
                 _prod_uploads = [
                     (self._chk_prod_contours, "contours", "contours", ["*_contours.geojson", "*_contours.dxf", "*_contours.qml", "contours.geojson", "contours.dxf", "contours.qml"]),
-                    (self._chk_prod_breaklines, "breaklines", "breaklines", ["breaklines.geojson", "breaklines.dxf"]),
-                    (self._chk_prod_footprints, "buildings_footprints", "buildings", ["building_footprints.geojson"]),
-                    (self._chk_prod_lods, "buildings_lod", "buildings", ["buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
-                    (self._chk_prod_powerlines, "powerlines", "powerlines", ["powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
+                    (self._chk_prod_breaklines, "breaklines", "breaklines", ["*_breaklines.geojson", "*_breaklines.dxf", "breaklines.geojson", "breaklines.dxf"]),
+                    (self._chk_prod_footprints, "buildings_footprints", "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"]),
+                    (self._chk_prod_lods, "buildings_lod", "buildings", ["*_buildings_lod2.obj", "*_buildings_lod2.city.json", "*_buildings_lod1.obj", "*_buildings_lod1.city.json", "buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
+                    (self._chk_prod_powerlines, "powerlines", "powerlines", ["*_powerlines.geojson", "*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
                     (self._chk_prod_volume, "volume_report", "volume", ["volume_report.json", "volume_report.csv"]),
                 ]
                 for chk, atype, subdir, pats in _prod_uploads:

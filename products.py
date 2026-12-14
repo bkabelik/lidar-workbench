@@ -714,14 +714,15 @@ def extract_contours(
     }
 
 
-def _load_ground_points_in_bbox(
+def _load_points_in_bbox(
     las_path: Path,
     bbox: Tuple[float, float, float, float],
-    ground_only: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    classes: Optional[Sequence[int]] = None,
+    fallback_all_if_sparse: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Memory-efficient buffered reader that extracts ONLY (x, y, z) inside *bbox*
-    (and optionally ASPRS class 2 ground points) from a single LAS/LAZ file.
+    Memory-efficient 8 MB buffered reader that extracts ONLY (x, y, z, classification)
+    inside *bbox* (and optionally filtered to *classes*) from a single LAS/LAZ file.
     """
     import laspy
 
@@ -730,9 +731,10 @@ def _load_ground_points_in_bbox(
         with laspy.open(fin) as reader:
             las = reader.read()
 
+    empty_f = np.empty(0, dtype=np.float64)
+    empty_u = np.empty(0, dtype=np.uint8)
     if len(las.points) == 0:
-        empty = np.empty(0, dtype=np.float64)
-        return empty, empty, empty
+        return empty_f, empty_f, empty_f, empty_u
 
     x_scale, y_scale = float(las.header.scales[0]), float(las.header.scales[1])
     x_off, y_off = float(las.header.offsets[0]), float(las.header.offsets[1])
@@ -742,18 +744,113 @@ def _load_ground_points_in_bbox(
     iy_hi = int(math.ceil((ymax - y_off) / y_scale))
 
     mask = (las.X >= ix_lo) & (las.X <= ix_hi) & (las.Y >= iy_lo) & (las.Y <= iy_hi)
-    if ground_only and hasattr(las, "classification"):
-        gmask = mask & (np.asarray(las.classification, dtype=np.uint8) == 2)
-        if np.count_nonzero(gmask) >= 10:
-            mask = gmask
+    cls_full = (
+        np.asarray(las.classification, dtype=np.uint8)
+        if hasattr(las, "classification")
+        else np.zeros(len(las.points), dtype=np.uint8)
+    )
+    if classes is not None and len(classes) > 0:
+        cls_set = tuple(int(c) for c in classes)
+        if len(cls_set) == 1:
+            cmask = mask & (cls_full == cls_set[0])
+        else:
+            cmask = mask & np.isin(cls_full, cls_set)
+        if fallback_all_if_sparse > 0 and np.count_nonzero(cmask) < fallback_all_if_sparse:
+            pass  # keep spatial mask as fallback
+        else:
+            mask = cmask
 
     if not np.any(mask):
-        empty = np.empty(0, dtype=np.float64)
-        return empty, empty, empty
+        return empty_f, empty_f, empty_f, empty_u
 
     xs = las.X[mask].astype(np.float64) * x_scale + x_off
     ys = las.Y[mask].astype(np.float64) * y_scale + y_off
     zs = las.Z[mask].astype(np.float64) * float(las.header.scales[2]) + float(las.header.offsets[2])
+    return xs, ys, zs, cls_full[mask].copy()
+
+
+def _build_tile_index(
+    tile_manager,
+    tile_ids: Sequence[str],
+) -> Tuple[Dict[str, Tuple[Path, Tuple[float, float, float, float]]], List[str], Optional[Tuple[float, float, float, float]]]:
+    """Build lightweight spatial index of all non-noise project tiles from SQLite metadata."""
+    tiles_dir = tile_manager._pm.tiles_dir
+    if tiles_dir is None:
+        return {}, [], None
+
+    all_tiles = tile_manager._db.get_all_tiles()
+    tile_index: Dict[str, Tuple[Path, Tuple[float, float, float, float]]] = {}
+    for t in all_tiles:
+        tid = str(t["id"])
+        if str(t.get("status", "")).upper() == "NOISE" or "_noise" in tid.lower():
+            continue
+        las_p = tiles_dir / t["filename"]
+        if not las_p.is_file():
+            continue
+        b = (
+            float(t["bbox_min_x"]), float(t["bbox_min_y"]),
+            float(t["bbox_max_x"]), float(t["bbox_max_y"]),
+        )
+        tile_index[tid] = (las_p, b)
+
+    target_ids = [str(tid) for tid in tile_ids if str(tid) in tile_index]
+    if not target_ids:
+        return tile_index, [], None
+
+    global_bbox = (
+        min(b[0] for _, b in tile_index.values()),
+        min(b[1] for _, b in tile_index.values()),
+        max(b[2] for _, b in tile_index.values()),
+        max(b[3] for _, b in tile_index.values()),
+    )
+    return tile_index, target_ids, global_bbox
+
+
+def _gather_buffered_tile_points(
+    tile_index: Dict[str, Tuple[Path, Tuple[float, float, float, float]]],
+    buf_bbox: Tuple[float, float, float, float],
+    classes: Optional[Sequence[int]] = None,
+    fallback_all_if_sparse: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load points from only the tiles intersecting *buf_bbox*, cropped tightly to *buf_bbox*."""
+    xs_p, ys_p, zs_p, cs_p = [], [], [], []
+    for _, (n_path, n_bbox) in tile_index.items():
+        if (
+            n_bbox[2] < buf_bbox[0] or n_bbox[0] > buf_bbox[2]
+            or n_bbox[3] < buf_bbox[1] or n_bbox[1] > buf_bbox[3]
+        ):
+            continue
+        px, py, pz, pc = _load_points_in_bbox(
+            n_path, buf_bbox, classes=classes, fallback_all_if_sparse=fallback_all_if_sparse
+        )
+        if len(px) > 0:
+            xs_p.append(px)
+            ys_p.append(py)
+            zs_p.append(pz)
+            cs_p.append(pc)
+    if not xs_p:
+        ef = np.empty(0, dtype=np.float64)
+        return ef, ef, ef, np.empty(0, dtype=np.uint8)
+    return (
+        np.concatenate(xs_p),
+        np.concatenate(ys_p),
+        np.concatenate(zs_p),
+        np.concatenate(cs_p),
+    )
+
+
+def _load_ground_points_in_bbox(
+    las_path: Path,
+    bbox: Tuple[float, float, float, float],
+    ground_only: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Backwards-compatible wrapper returning (xs, ys, zs) for ground points in *bbox*."""
+    xs, ys, zs, _ = _load_points_in_bbox(
+        las_path,
+        bbox,
+        classes=(2,) if ground_only else None,
+        fallback_all_if_sparse=10 if ground_only else 0,
+    )
     return xs, ys, zs
 
 
@@ -1630,3 +1727,639 @@ def extract_buildings_and_lods(
     if progress_callback:
         progress_callback(f"Extracted {b_counter} building(s) with LOD1/LOD2 models.", 100.0)
     return res
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Tiled, Memory-Bounded Runners for Breaklines, Volume, Powerlines, Buildings
+# ═══════════════════════════════════════════════════════════════════════
+
+def extract_breaklines_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 0.5,
+    curvature_percentile: float = 93.0,
+    min_length: float = 4.0,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """Memory-bounded, tile-by-tile breakline extraction with neighbor buffering and core clipping."""
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    master_origin = (global_bbox[0], global_bbox[1])
+    gap_limit = max(4.0, resolution * 4.0)
+    buf_m = max(10.0, float(overlap_m), gap_limit + resolution * 6.0)
+
+    brk_dir = Path(out_dir) / "breaklines"
+    brk_dir.mkdir(parents=True, exist_ok=True)
+    written_files: List[str] = []
+    total_lines = 0
+    tiles_exported = 0
+
+    for idx, tid in enumerate(target_ids):
+        if progress_callback:
+            progress_callback(
+                f"Breaklines tile {idx + 1}/{len(target_ids)} ({tid})…",
+                5.0 + 92.0 * (idx / max(1, len(target_ids))),
+            )
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, _ = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2,), fallback_all_if_sparse=10)
+        if len(xs) < 20:
+            continue
+
+        grid_z, xc, yc, x0, y0 = _build_dtm_grid(
+            xs, ys, zs,
+            resolution=resolution,
+            smooth_sigma=0.6,
+            max_gap_m=gap_limit,
+            grid_origin=master_origin,
+            bounds=buf_bbox,
+        )
+        del xs, ys, zs
+        res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else resolution
+
+        valid_g = np.isfinite(grid_z)
+        if np.count_nonzero(valid_g) < 25:
+            continue
+
+        # Temporarily fill NaN for gradient, then mask out invalid/border cells
+        z_tmp = np.where(valid_g, grid_z, float(np.nanmedian(grid_z)))
+        gy, gx = np.gradient(z_tmp, res_actual)
+        slope_deg = np.rad2deg(np.arctan(np.hypot(gx, gy)))
+        gxx = np.gradient(gx, res_actual, axis=1)
+        gyy = np.gradient(gy, res_actual, axis=0)
+        curv = np.where(valid_g, np.abs(gxx + gyy), 0.0)
+
+        from scipy.ndimage import binary_erosion
+        interior = binary_erosion(valid_g, iterations=2)
+        if not np.any(interior):
+            continue
+        local_max = (curv == maximum_filter(curv, size=3))
+        thresh = float(np.percentile(curv[interior], curvature_percentile))
+        ridge_mask = interior & local_max & (curv >= max(thresh, 1e-4)) & (slope_deg >= 3.0)
+
+        ry, rx = np.where(ridge_mask)
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        if len(rx) >= 3:
+            pts_xy = np.column_stack((xc[rx], yc[ry]))
+            labels = _cluster_points_radius(pts_xy, eps=res_actual * 2.2, min_pts=max(3, int(min_length / res_actual)))
+            bid = 0
+            for cid in [l for l in np.unique(labels) if l >= 0]:
+                c_idx = np.where(labels == cid)[0]
+                c_xy = pts_xy[c_idx]
+                mean_xy = c_xy.mean(axis=0)
+                _, _, vt = np.linalg.svd(c_xy - mean_xy, full_matrices=False)
+                start_i = int(np.argmin((c_xy - mean_xy) @ vt[0]))
+                ordered = [start_i]
+                visited = np.zeros(len(c_xy), dtype=bool)
+                visited[start_i] = True
+                cur = start_i
+                for _ in range(len(c_xy) - 1):
+                    dists = np.hypot(c_xy[:, 0] - c_xy[cur, 0], c_xy[:, 1] - c_xy[cur, 1])
+                    dists[visited] = np.inf
+                    nxt = int(np.argmin(dists))
+                    if dists[nxt] > res_actual * 4.0:
+                        break
+                    visited[nxt] = True
+                    ordered.append(nxt)
+                    cur = nxt
+                if len(ordered) < 3:
+                    continue
+                chain_xy = c_xy[ordered]
+                if len(chain_xy) >= 5:
+                    sm = chain_xy.copy()
+                    sm[1:-1] = 0.25 * chain_xy[:-2] + 0.5 * chain_xy[1:-1] + 0.25 * chain_xy[2:]
+                    chain_xy = sm
+                # Clip to non-overlapping tile core
+                for piece in _clip_polyline_to_bbox(chain_xy, core_bbox):
+                    if len(piece) < 2:
+                        continue
+                    diffs = np.diff(piece, axis=0)
+                    length = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+                    if length < min_length:
+                        continue
+                    chain_z = _sample_grid_z(piece[:, 0], piece[:, 1], z_tmp, x0, y0, res_actual)
+                    coords_3d = np.column_stack((piece[:, 0], piece[:, 1], chain_z))
+                    mean_slope = float(np.mean(slope_deg[ry[c_idx], rx[c_idx]]))
+                    bid += 1
+                    features.append({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
+                        },
+                        "properties": {
+                            "tile_id": tid,
+                            "breakline_id": bid,
+                            "length_m": round(length, 2),
+                            "mean_slope_deg": round(mean_slope, 1),
+                        },
+                    })
+                    dxf_lines.append(("BREAKLINE", coords_3d))
+
+        if features:
+            gj_p = _write_geojson(brk_dir / f"{tid}_breaklines.geojson", features, crs_epsg=crs_epsg)
+            dxf_p = _write_dxf_polylines(brk_dir / f"{tid}_breaklines.dxf", dxf_lines)
+            written_files.extend([str(gj_p), str(dxf_p)])
+            total_lines += len(features)
+            tiles_exported += 1
+
+    if progress_callback:
+        progress_callback(f"Extracted {total_lines} breakline(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "count": total_lines,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(brk_dir),
+        "files": written_files,
+    }
+
+
+def calculate_volume_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    resolution: float = 0.5,
+    ref_z: Optional[float] = None,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Memory-bounded, tile-by-tile Cut/Fill volume calculation.
+    Evaluates strictly inside each tile's non-overlapping core bbox so overlap
+    bands are never double-counted, and writes combined + per-tile reports.
+    """
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"cut_volume_m3": 0.0, "fill_volume_m3": 0.0, "net_volume_m3": 0.0, "area_m2": 0.0, "files": []}
+
+    master_origin = (global_bbox[0], global_bbox[1])
+    gap_limit = max(3.0, resolution * 3.0)
+
+    # If auto-plane mode, stream a lightweight subsample of border points across tiles to fit global base plane
+    plane_coeff = None
+    gx0, gy0 = master_origin
+    if ref_z is None:
+        bx_list, by_list, bz_list = [], [], []
+        for idx, tid in enumerate(target_ids):
+            if progress_callback:
+                progress_callback(f"Fitting base plane ({idx + 1}/{len(target_ids)})…", 2.0 + 18.0 * (idx / max(1, len(target_ids))))
+            las_p, raw_bbox = tile_index[tid]
+            core_bbox = (
+                compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+                if overlap_m > 0.0 else raw_bbox
+            )
+            xs, ys, zs, _ = _load_points_in_bbox(las_p, core_bbox, classes=(2,), fallback_all_if_sparse=10)
+            if len(xs) == 0:
+                continue
+            step = max(1, len(xs) // 500)
+            bx_list.append(xs[::step] - gx0)
+            by_list.append(ys[::step] - gy0)
+            bz_list.append(zs[::step])
+        if bx_list:
+            A = np.column_stack((np.concatenate(bx_list), np.concatenate(by_list), np.ones(sum(len(a) for a in bx_list))))
+            plane_coeff, _, _, _ = np.linalg.lstsq(A, np.concatenate(bz_list), rcond=None)
+        ref_mode = "Auto-fitted global base plane"
+    else:
+        ref_mode = f"Constant plane Z = {float(ref_z):.3f} m"
+
+    total_cut = 0.0
+    total_fill = 0.0
+    total_area = 0.0
+    min_dz = float("inf")
+    max_dz = float("-inf")
+    sum_dz = 0.0
+    total_cells = 0
+    tile_rows: List[dict] = []
+
+    for idx, tid in enumerate(target_ids):
+        if progress_callback:
+            progress_callback(
+                f"Volume tile {idx + 1}/{len(target_ids)} ({tid})…",
+                20.0 + 76.0 * (idx / max(1, len(target_ids))),
+            )
+        las_p, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        xs, ys, zs, _ = _load_points_in_bbox(las_p, core_bbox, classes=(2,), fallback_all_if_sparse=10)
+        if len(xs) < 4:
+            continue
+
+        grid_z, xc, yc, _, _ = _build_dtm_grid(
+            xs, ys, zs,
+            resolution=resolution,
+            smooth_sigma=0.0,
+            max_gap_m=gap_limit,
+            grid_origin=master_origin,
+            bounds=core_bbox,
+        )
+        del xs, ys, zs
+        res_actual = float(xc[1] - xc[0]) if len(xc) > 1 else resolution
+        cell_area = res_actual * res_actual
+
+        gx, gy = np.meshgrid(xc, yc)
+        in_core = (
+            np.isfinite(grid_z)
+            & (gx >= core_bbox[0]) & (gx < core_bbox[2])
+            & (gy >= core_bbox[1]) & (gy < core_bbox[3])
+        )
+        if not np.any(in_core):
+            continue
+
+        if ref_z is not None:
+            ref_surf = float(ref_z)
+            dz = grid_z[in_core] - ref_surf
+        elif plane_coeff is not None:
+            ref_surf = plane_coeff[0] * (gx[in_core] - gx0) + plane_coeff[1] * (gy[in_core] - gy0) + plane_coeff[2]
+            dz = grid_z[in_core] - ref_surf
+        else:
+            dz = grid_z[in_core] - float(np.nanmedian(grid_z[in_core]))
+
+        t_cut = float(np.sum(dz[dz > 0.0]) * cell_area)
+        t_fill = float(np.sum(-dz[dz < 0.0]) * cell_area)
+        t_area = float(len(dz) * cell_area)
+        total_cut += t_cut
+        total_fill += t_fill
+        total_area += t_area
+        min_dz = min(min_dz, float(dz.min()))
+        max_dz = max(max_dz, float(dz.max()))
+        sum_dz += float(dz.sum())
+        total_cells += len(dz)
+        tile_rows.append({
+            "tile_id": tid,
+            "area_m2": round(t_area, 2),
+            "cut_m3": round(t_cut, 3),
+            "fill_m3": round(t_fill, 3),
+            "net_m3": round(t_cut - t_fill, 3),
+        })
+
+    vol_dir = Path(out_dir) / "volume"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    report = {
+        "reference_mode": ref_mode,
+        "resolution_m": round(float(resolution), 3),
+        "tiles_processed": len(tile_rows),
+        "area_m2": round(total_area, 2),
+        "cut_volume_m3": round(total_cut, 3),
+        "fill_volume_m3": round(total_fill, 3),
+        "net_volume_m3": round(total_cut - total_fill, 3),
+        "min_dz_m": round(min_dz, 3) if total_cells else 0.0,
+        "max_dz_m": round(max_dz, 3) if total_cells else 0.0,
+        "mean_dz_m": round(sum_dz / total_cells, 3) if total_cells else 0.0,
+        "per_tile": tile_rows,
+    }
+    json_path = vol_dir / "volume_report.json"
+    csv_path = vol_dir / "volume_report.csv"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["tile_id", "area_m2", "cut_m3", "fill_m3", "net_m3"])
+        for row in tile_rows:
+            w.writerow([row["tile_id"], row["area_m2"], row["cut_m3"], row["fill_m3"], row["net_m3"]])
+        w.writerow(["TOTAL", report["area_m2"], report["cut_volume_m3"], report["fill_volume_m3"], report["net_volume_m3"]])
+
+    if progress_callback:
+        progress_callback(f"Volume ({len(tile_rows)} tiles): Cut={total_cut:.1f} m³, Fill={total_fill:.1f} m³", 100.0)
+    report["json"] = str(json_path)
+    report["csv"] = str(csv_path)
+    report["files"] = [str(json_path), str(csv_path)]
+    return report
+
+
+def extract_powerlines_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    wire_cluster_eps: float = 2.5,
+    pole_cluster_eps: float = 3.0,
+    min_wire_pts: int = 15,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """Memory-bounded, tile-by-tile powerline (Class 14) & pole (Class 15) extraction."""
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"spans": 0, "poles": 0, "tiles_exported": 0, "files": []}
+
+    buf_m = max(15.0, float(overlap_m), wire_cluster_eps * 4.0)
+    pw_dir = Path(out_dir) / "powerlines"
+    pw_dir.mkdir(parents=True, exist_ok=True)
+
+    written_files: List[str] = []
+    total_spans = 0
+    total_poles = 0
+    tiles_exported = 0
+
+    for idx, tid in enumerate(target_ids):
+        if progress_callback:
+            progress_callback(
+                f"Powerlines tile {idx + 1}/{len(target_ids)} ({tid})…",
+                5.0 + 92.0 * (idx / max(1, len(target_ids))),
+            )
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(14, 15))
+        if len(xs) < 5:
+            continue
+
+        features: List[dict] = []
+        dxf_lines: List[Tuple[str, np.ndarray]] = []
+        rows: List[dict] = []
+
+        # Poles (Class 15) — deduplicate by centroid inside core_bbox
+        pole_mask = (cls == 15)
+        pole_count = 0
+        if np.count_nonzero(pole_mask) >= 5:
+            p_pts = np.column_stack((xs[pole_mask], ys[pole_mask], zs[pole_mask]))
+            p_labels = _cluster_points_radius(p_pts[:, :2], eps=pole_cluster_eps, min_pts=5)
+            for pid in [l for l in np.unique(p_labels) if l >= 0]:
+                sub = p_pts[p_labels == pid]
+                cx, cy = float(sub[:, 0].mean()), float(sub[:, 1].mean())
+                if not (core_bbox[0] <= cx < core_bbox[2] and core_bbox[1] <= cy < core_bbox[3]):
+                    continue
+                z_base, z_top = float(sub[:, 2].min()), float(sub[:, 2].max())
+                pole_count += 1
+                features.append({
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [round(cx, 3), round(cy, 3), round(z_top, 3)]},
+                    "properties": {
+                        "tile_id": tid, "feature_type": "pole", "pole_id": pole_count,
+                        "z_base": round(z_base, 3), "z_top": round(z_top, 3), "height_m": round(z_top - z_base, 2),
+                    },
+                })
+
+        # Wires (Class 14) — fit catenary on buffered cluster, clip to core_bbox
+        wire_mask = (cls == 14)
+        span_count = 0
+        if np.count_nonzero(wire_mask) >= min_wire_pts:
+            w_pts = np.column_stack((xs[wire_mask], ys[wire_mask], zs[wire_mask]))
+            w_labels = _cluster_points_radius(w_pts, eps=wire_cluster_eps, min_pts=min_wire_pts)
+            for wid in [l for l in np.unique(w_labels) if l >= 0]:
+                sub = w_pts[w_labels == wid]
+                xy = sub[:, :2]
+                mean_xy = xy.mean(axis=0)
+                _, _, vt = np.linalg.svd(xy - mean_xy, full_matrices=False)
+                axis_dir = vt[0]
+                s_vals = (xy - mean_xy) @ axis_dir
+                s_min, s_max = float(s_vals.min()), float(s_vals.max())
+                span_len = s_max - s_min
+                if span_len < 3.0:
+                    continue
+                s_sample = np.linspace(s_min, s_max, max(12, int(span_len / 2.0)))
+                z_vals = sub[:, 2]
+                fit_type = "catenary"
+                try:
+                    p0 = [max(span_len * 2.0, 50.0), 0.5 * (s_min + s_max), float(z_vals.min()) - max(span_len * 2.0, 50.0)]
+                    popt, _ = curve_fit(
+                        _catenary, s_vals, z_vals, p0=p0,
+                        bounds=([5.0, s_min - span_len, -1e6], [1e5, s_max + span_len, 1e6]),
+                        maxfev=2000,
+                    )
+                    z_sample = _catenary(s_sample, *popt)
+                    z_pred = _catenary(s_vals, *popt)
+                except Exception:
+                    fit_type = "parabola"
+                    poly = np.polyfit(s_vals, z_vals, deg=2)
+                    z_sample = np.polyval(poly, s_sample)
+                    z_pred = np.polyval(poly, s_vals)
+
+                rmse = float(np.sqrt(np.mean((z_vals - z_pred) ** 2)))
+                xy_sample = mean_xy + np.outer(s_sample, axis_dir)
+                # Clip XY to core_bbox and interpolate Z along the clipped pieces
+                for piece in _clip_polyline_to_bbox(xy_sample, core_bbox):
+                    if len(piece) < 2:
+                        continue
+                    s_piece = (piece - mean_xy) @ axis_dir
+                    z_piece = np.interp(s_piece, s_sample, z_sample)
+                    p_len = float(np.sum(np.hypot(np.diff(piece[:, 0]), np.diff(piece[:, 1]))))
+                    if p_len < 2.0:
+                        continue
+                    chord_z = np.linspace(float(z_piece[0]), float(z_piece[-1]), len(z_piece))
+                    max_sag = float(np.max(chord_z - z_piece))
+                    coords_3d = np.column_stack((piece[:, 0], piece[:, 1], z_piece))
+                    span_count += 1
+                    features.append({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in coords_3d],
+                        },
+                        "properties": {
+                            "tile_id": tid, "feature_type": "powerline", "span_id": span_count,
+                            "fit_model": fit_type, "length_m": round(p_len, 2),
+                            "max_sag_m": round(max(0.0, max_sag), 3), "fit_rmse_m": round(rmse, 3),
+                            "min_z": round(float(z_piece.min()), 3), "max_z": round(float(z_piece.max()), 3),
+                        },
+                    })
+                    dxf_lines.append(("POWERLINE", coords_3d))
+                    rows.append({
+                        "tile_id": tid, "span_id": span_count, "fit_model": fit_type,
+                        "length_m": round(p_len, 2), "max_sag_m": round(max(0.0, max_sag), 3),
+                        "fit_rmse_m": round(rmse, 3), "min_z": round(float(z_piece.min()), 3),
+                        "max_z": round(float(z_piece.max()), 3),
+                    })
+
+        if features:
+            gj_p = _write_geojson(pw_dir / f"{tid}_powerlines.geojson", features, crs_epsg=crs_epsg)
+            dxf_p = _write_dxf_polylines(pw_dir / f"{tid}_powerlines.dxf", dxf_lines)
+            csv_p = pw_dir / f"{tid}_powerlines_report.csv"
+            with open(csv_p, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=["tile_id", "span_id", "fit_model", "length_m", "max_sag_m", "fit_rmse_m", "min_z", "max_z"])
+                w.writeheader()
+                w.writerows(rows)
+            written_files.extend([str(gj_p), str(dxf_p), str(csv_p)])
+            total_spans += span_count
+            total_poles += pole_count
+            tiles_exported += 1
+
+    if progress_callback:
+        progress_callback(f"Extracted {total_spans} span(s) & {total_poles} pole(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "spans": total_spans,
+        "poles": total_poles,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(pw_dir),
+        "files": written_files,
+    }
+
+
+def extract_buildings_and_lods_tiled(
+    tile_manager,
+    tile_ids: Sequence[str],
+    out_dir: str | Path,
+    cluster_eps: float = 1.5,
+    min_pts: int = 40,
+    min_area_m2: float = 12.0,
+    build_lod1: bool = True,
+    build_lod2: bool = True,
+    overlap_m: float = 0.0,
+    tile_size_m: Optional[float] = None,
+    crs_epsg: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """
+    Memory-bounded, tile-by-tile building footprint + LOD1/LOD2 extraction.
+    Loads Class 2 + Class 6 in a neighbor-buffered bbox so boundary buildings are
+    clustered whole, and assigns each building uniquely to the tile whose core bbox
+    contains its XY centroid (zero duplicates, zero sliced buildings).
+    """
+    from shapely.geometry import MultiPoint
+    from .export_manager import compute_core_bbox
+
+    tile_index, target_ids, global_bbox = _build_tile_index(tile_manager, tile_ids)
+    if not target_ids or global_bbox is None:
+        return {"count": 0, "tiles_exported": 0, "files": []}
+
+    buf_m = max(20.0, float(overlap_m), cluster_eps * 6.0)
+    bld_dir = Path(out_dir) / "buildings"
+    bld_dir.mkdir(parents=True, exist_ok=True)
+
+    written_files: List[str] = []
+    total_buildings = 0
+    tiles_exported = 0
+
+    for idx, tid in enumerate(target_ids):
+        if progress_callback:
+            progress_callback(
+                f"Buildings tile {idx + 1}/{len(target_ids)} ({tid})…",
+                5.0 + 92.0 * (idx / max(1, len(target_ids))),
+            )
+        _, raw_bbox = tile_index[tid]
+        core_bbox = (
+            compute_core_bbox(raw_bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
+            if overlap_m > 0.0 else raw_bbox
+        )
+        buf_bbox = (core_bbox[0] - buf_m, core_bbox[1] - buf_m, core_bbox[2] + buf_m, core_bbox[3] + buf_m)
+        xs, ys, zs, cls = _gather_buffered_tile_points(tile_index, buf_bbox, classes=(2, 6))
+        b_mask = (cls == 6)
+        if np.count_nonzero(b_mask) < min_pts:
+            continue
+
+        g_mask = (cls == 2)
+        g_tree = cKDTree(np.column_stack((xs[g_mask], ys[g_mask]))) if np.count_nonzero(g_mask) >= 10 else None
+        g_zs = zs[g_mask] if g_tree is not None else None
+
+        b_pts = np.column_stack((xs[b_mask], ys[b_mask], zs[b_mask]))
+        labels = _cluster_points_radius(b_pts[:, :2], eps=cluster_eps, min_pts=min_pts)
+        unique_ids = [l for l in np.unique(labels) if l >= 0]
+
+        features: List[dict] = []
+        lod1_meshes: List[Tuple[str, np.ndarray, np.ndarray]] = []
+        lod2_meshes: List[Tuple[str, np.ndarray, np.ndarray]] = []
+        lod1_cj: List[dict] = []
+        lod2_cj: List[dict] = []
+        b_counter = 0
+
+        for cid in unique_ids:
+            sub = b_pts[labels == cid]
+            cx, cy = float(sub[:, 0].mean()), float(sub[:, 1].mean())
+            # Deduplicate straddling buildings: assign uniquely by centroid in core_bbox
+            if not (core_bbox[0] <= cx < core_bbox[2] and core_bbox[1] <= cy < core_bbox[3]):
+                continue
+            mp = MultiPoint(sub[:, :2])
+            poly = mp.convex_hull.simplify(0.4, preserve_topology=True)
+            if poly.is_empty or poly.geom_type != "Polygon" or poly.area < min_area_m2:
+                continue
+
+            ring = np.asarray(poly.exterior.coords, dtype=np.float64)
+            roof_z = float(np.percentile(sub[:, 2], 85))
+            eave_z = float(np.percentile(sub[:, 2], 25))
+            if g_tree is not None and g_zs is not None:
+                _, nn = g_tree.query([cx, cy], k=min(10, len(g_zs)))
+                ground_z = float(np.median(g_zs[nn]))
+            else:
+                ground_z = float(np.percentile(zs, 5))
+            height_m = max(2.0, roof_z - ground_z)
+
+            planes = _fit_ransac_planes(sub, max_planes=2, dist_thresh=0.25) if build_lod2 else []
+            if len(planes) >= 2:
+                roof_type = "gable"
+            elif len(planes) == 1 and planes[0][0][2] < 0.96:
+                roof_type = "shed"
+            else:
+                roof_type = "flat"
+
+            b_counter += 1
+            features.append({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[round(float(p[0]), 3), round(float(p[1]), 3), round(roof_z, 3)] for p in ring]],
+                },
+                "properties": {
+                    "tile_id": tid, "building_id": b_counter,
+                    "area_m2": round(float(poly.area), 2), "ground_z": round(ground_z, 3),
+                    "eave_z": round(eave_z, 3), "roof_z": round(roof_z, 3),
+                    "height_m": round(height_m, 2), "roof_type": roof_type,
+                },
+            })
+
+            if build_lod1:
+                v1, f1 = _extrude_polygon_mesh(ring, ground_z, lambda x, y, rz=roof_z: np.full_like(x, rz))
+                lod1_meshes.append((f"{tid}_building_{b_counter}", v1, f1))
+                lod1_cj.append({
+                    "id": b_counter, "verts": v1, "faces": f1,
+                    "area_m2": round(float(poly.area), 2), "ground_z": round(ground_z, 3),
+                    "roof_z": round(roof_z, 3), "height_m": round(height_m, 2), "roof_type": "flat",
+                })
+            if build_lod2:
+                if planes:
+                    def _roof_fn(qx, qy, pl=planes, z_lo=eave_z, z_hi=float(sub[:, 2].max())):
+                        z_cands = [-(n_vec[0] * qx + n_vec[1] * qy + d_val) / max(float(n_vec[2]), 0.4) for n_vec, d_val, _ in pl]
+                        z_out = np.minimum.reduce(z_cands) if len(z_cands) > 1 else z_cands[0]
+                        return np.clip(z_out, z_lo - 0.5, z_hi + 0.5)
+                else:
+                    def _roof_fn(qx, qy, rz=roof_z):
+                        return np.full_like(qx, rz)
+                v2, f2 = _extrude_polygon_mesh(ring, ground_z, _roof_fn)
+                lod2_meshes.append((f"{tid}_building_{b_counter}", v2, f2))
+                lod2_cj.append({
+                    "id": b_counter, "verts": v2, "faces": f2,
+                    "area_m2": round(float(poly.area), 2), "ground_z": round(ground_z, 3),
+                    "roof_z": round(roof_z, 3), "height_m": round(height_m, 2), "roof_type": roof_type,
+                })
+
+        if features:
+            gj_p = _write_geojson(bld_dir / f"{tid}_building_footprints.geojson", features, crs_epsg=crs_epsg)
+            written_files.append(str(gj_p))
+            if build_lod1 and lod1_meshes:
+                written_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod1.obj", lod1_meshes)))
+                written_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod1.city.json", lod1_cj, "1.2", crs_epsg=crs_epsg)))
+            if build_lod2 and lod2_meshes:
+                written_files.append(str(_write_obj(bld_dir / f"{tid}_buildings_lod2.obj", lod2_meshes)))
+                written_files.append(str(_write_cityjson(bld_dir / f"{tid}_buildings_lod2.city.json", lod2_cj, "2.2", crs_epsg=crs_epsg)))
+            total_buildings += b_counter
+            tiles_exported += 1
+
+    if progress_callback:
+        progress_callback(f"Extracted {total_buildings} building(s) across {tiles_exported} tile(s).", 100.0)
+    return {
+        "count": total_buildings,
+        "tiles_exported": tiles_exported,
+        "output_dir": str(bld_dir),
+        "files": written_files,
+    }

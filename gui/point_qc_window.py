@@ -884,16 +884,18 @@ class PointQCWindow(QMainWindow):
                 v3.add_overlay_polylines(layer_name, pls, color=color)
 
         _load_geojson_lines("contours", ["*_contours.geojson", "contours.geojson"], "contours", (0.85, 0.47, 0.02))
-        _load_geojson_lines("breaklines", ["breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
-        _load_geojson_lines("powerlines", ["powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
+        _load_geojson_lines("breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines", (1.0, 0.2, 0.9))
+        _load_geojson_lines("powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines", (1.0, 0.9, 0.1))
 
-        # Prefer LOD2 over LOD1 if both exist (check buildings/ subfolder then legacy root)
-        lod2_files = _find_prod_files("buildings", ["buildings_lod2.obj"])
-        lod1_files = _find_prod_files("buildings", ["buildings_lod1.obj"])
+        # Prefer LOD2 over LOD1 if both exist (supports tiled *_buildings_lod2.obj + legacy root)
+        lod2_files = _find_prod_files("buildings", ["*_buildings_lod2.obj", "buildings_lod2.obj"])
+        lod1_files = _find_prod_files("buildings", ["*_buildings_lod1.obj", "buildings_lod1.obj"])
         if lod2_files:
-            v3.add_overlay_mesh_obj("buildings_lod2", lod2_files[0], color=(0.88, 0.35, 0.25))
+            for obj_p in lod2_files:
+                v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.88, 0.35, 0.25))
         elif lod1_files:
-            v3.add_overlay_mesh_obj("buildings_lod1", lod1_files[0], color=(0.85, 0.45, 0.25))
+            for obj_p in lod1_files:
+                v3.add_overlay_mesh_obj(obj_p.stem, obj_p, color=(0.85, 0.45, 0.25))
 
     def _clear_3d_qc_overlays(self) -> None:
         if self._qc_view_3d is not None:
