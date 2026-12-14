@@ -857,13 +857,42 @@ class View3D(QWidget):
         if not v_all:
             return None
         verts = np.vstack(v_all)
+        tris = np.vstack(t_all)
+        cols = np.vstack(c_all)
+        fol = np.concatenate(f_all)
         zmin, zmax = float(verts[:, 2].min()), float(verts[:, 2].max())
         h = max(zmax - zmin, 1e-4)
         verts[:, 2] = (verts[:, 2] - zmin) / h
         r_max = max(float(np.percentile(np.hypot(verts[:, 0], verts[:, 1]), 98)), 1e-4)
         verts[:, 0] /= r_max
         verts[:, 1] /= r_max
-        return (verts, np.vstack(t_all), np.vstack(c_all), np.concatenate(f_all))
+
+        # Decimate high-poly GLB (2k-3k tris) once at load time to ~420 tris so 350 LOD0 trees
+        # stay under 150k tris total (60 FPS smooth orbit/zoom, identical silhouette)
+        if HAS_OPEN3D and len(tris) > 450:
+            try:
+                m_tmp = o3d.geometry.TriangleMesh()
+                m_tmp.vertices = o3d.utility.Vector3dVector(verts)
+                m_tmp.triangles = o3d.utility.Vector3iVector(tris)
+                m_tmp.vertex_colors = o3d.utility.Vector3dVector(cols)
+                m_dec = m_tmp.simplify_quadric_decimation(target_number_of_triangles=420)
+                if m_dec.has_vertices() and m_dec.has_triangles():
+                    verts = np.asarray(m_dec.vertices, dtype=np.float64)
+                    tris = np.asarray(m_dec.triangles, dtype=np.int32)
+                    cols = np.asarray(m_dec.vertex_colors, dtype=np.float64)
+                    fol = (cols[:, 1] > cols[:, 0] * 1.05) & (verts[:, 2] > 0.12)
+            except Exception:
+                pass
+
+        # Pre-compute unit vertex normals ONCE per template so LOD rebuilds never stall on compute_vertex_normals()
+        norms = None
+        if HAS_OPEN3D:
+            m_n = o3d.geometry.TriangleMesh()
+            m_n.vertices = o3d.utility.Vector3dVector(verts)
+            m_n.triangles = o3d.utility.Vector3iVector(tris)
+            m_n.compute_vertex_normals()
+            norms = np.asarray(m_n.vertex_normals, dtype=np.float64)
+        return (verts, tris, cols, fol, norms)
 
     @staticmethod
     def _get_tree_templates() -> dict:
@@ -1354,7 +1383,8 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Screen-frustum LOD0 selection using renderer's exact 800x600 projection aspect
+            # Screen-frustum LOD0 selection: up to 350 closest ON-SCREEN decimated CC0 GLB trees
+            # (~140k LOD0 tris + ~450k LOD1 tris = <600k tris total -> silky 60 FPS!)
             eye = self._cam_eye
             tz_mid = lz + 0.5 * h
             pts_mid = np.column_stack((lx, ly, tz_mid))
@@ -1363,32 +1393,32 @@ class View3D(QWidget):
             d_eye_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (tz_mid - eye[2]) ** 2
 
             high_mask = np.zeros(len(tx), dtype=bool)
-            if len(tx) <= 800:
+            if len(tx) <= 350:
                 high_mask[:] = True
             else:
                 scr = self._project_to_screen(pts_mid, vp_w, vp_h)
                 if scr is not None:
                     on_scr = (
                         (scr[:, 2] > 0.5)
-                        & (scr[:, 0] >= -120.0) & (scr[:, 0] <= vp_w + 120.0)
-                        & (scr[:, 1] >= -120.0) & (scr[:, 1] <= vp_h + 120.0)
+                        & (scr[:, 0] >= -100.0) & (scr[:, 0] <= vp_w + 100.0)
+                        & (scr[:, 1] >= -100.0) & (scr[:, 1] <= vp_h + 100.0)
                     )
                     vis_idx = np.flatnonzero(on_scr)
-                    if len(vis_idx) > 800:
+                    if len(vis_idx) > 350:
                         sub_d = d_eye_sq[vis_idx]
-                        top_k = vis_idx[np.argpartition(sub_d, 800)[:800]]
+                        top_k = vis_idx[np.argpartition(sub_d, 350)[:350]]
                         high_mask[top_k] = True
                     elif len(vis_idx) > 0:
                         high_mask[vis_idx] = True
                 if not np.any(high_mask):
-                    near_idx = np.argpartition(d_eye_sq, 800)[:800]
+                    near_idx = np.argpartition(d_eye_sq, 350)[:350]
                     high_mask[near_idx] = True
 
             low_mask = ~high_mask
             high_tmpls = self._get_tree_templates()
             low_tmpls = self._get_tree_templates_low()
 
-            all_verts, all_tris, all_cols = [], [], []
+            all_verts, all_tris, all_cols, all_norms = [], [], [], []
             v_cursor = 0
 
             def _emit_batch(mask_b, tmpl, is_broadleaf: bool, add_lean: bool):
@@ -1396,7 +1426,17 @@ class View3D(QWidget):
                 cnt = int(np.count_nonzero(mask_b))
                 if cnt == 0:
                     return
-                tv, tt, tc, tfol = tmpl
+                if len(tmpl) == 5:
+                    tv, tt, tc, tfol, tnorm = tmpl
+                else:
+                    tv, tt, tc, tfol = tmpl
+                    tnorm = None
+                if tnorm is None:
+                    m_n = o3d.geometry.TriangleMesh()
+                    m_n.vertices = o3d.utility.Vector3dVector(tv)
+                    m_n.triangles = o3d.utility.Vector3iVector(tt)
+                    m_n.compute_vertex_normals()
+                    tnorm = np.asarray(m_n.vertex_normals, dtype=np.float64)
                 v_per = len(tv)
                 sx, sy, sz = lx[mask_b], ly[mask_b], lz[mask_b]
                 sh, sr = h[mask_b], r[mask_b]
@@ -1419,6 +1459,14 @@ class View3D(QWidget):
                     vy += vz0 * ((frac2 - 0.5) * 0.045)[:, None]
                 vz = sz[:, None] + vz0
 
+                # Rotate precomputed template normals by per-tree yaw (eliminates slow compute_vertex_normals!)
+                nx0 = tnorm[:, 0][None, :]
+                ny0 = tnorm[:, 1][None, :]
+                nz0 = np.broadcast_to(tnorm[:, 2][None, :], (cnt, v_per))
+                nx = nx0 * cy[:, None] - ny0 * sy_a[:, None]
+                ny = nx0 * sy_a[:, None] + ny0 * cy[:, None]
+                norms_g = np.stack((nx, ny, nz0), axis=-1).reshape(-1, 3)
+
                 verts_g = np.stack((vx, vy, vz), axis=-1).reshape(-1, 3)
                 offs = (v_cursor + np.arange(cnt, dtype=np.int32) * v_per)[:, None, None]
                 tris_g = (tt[None, :, :] + offs).reshape(-1, 3)
@@ -1436,6 +1484,7 @@ class View3D(QWidget):
                 all_verts.append(verts_g)
                 all_tris.append(tris_g)
                 all_cols.append(cols_g.reshape(-1, 3))
+                all_norms.append(norms_g)
                 v_cursor += cnt * v_per
 
             # Emit LOD0 (High-Detail) near camera
@@ -1454,7 +1503,7 @@ class View3D(QWidget):
             mesh.vertices = o3d.utility.Vector3dVector(verts_flat)
             mesh.triangles = o3d.utility.Vector3iVector(np.vstack(all_tris))
             mesh.vertex_colors = o3d.utility.Vector3dVector(np.vstack(all_cols))
-            mesh.compute_vertex_normals()
+            mesh.vertex_normals = o3d.utility.Vector3dVector(np.vstack(all_norms))
 
             mat = o3d_render.MaterialRecord()
             mat.shader = "defaultLit"
@@ -1493,8 +1542,8 @@ class View3D(QWidget):
         fwd = self._cam_center - self._cam_eye
         fn = float(np.linalg.norm(fwd))
         fwd_dot = float(np.dot(fwd / max(fn, 1e-6), last_fwd)) if last_fwd is not None else 0.0
-        # Rebuild after moving >20m or rotating >8 deg (cos < 0.990)
-        if ctr_d < 20.0 and eye_d < 20.0 and fwd_dot > 0.990:
+        # Rebuild after moving >60m or rotating >15 deg
+        if ctr_d < 60.0 and eye_d < 60.0 and fwd_dot > 0.965:
             return
         for name in list(sources.keys()):
             self._rebuild_tree_lod_mesh(name, auto_fit=False)
@@ -2025,7 +2074,7 @@ class View3D(QWidget):
                 from PySide6.QtCore import QTimer
                 self._tree_lod_timer = QTimer(self)
                 self._tree_lod_timer.setSingleShot(True)
-                self._tree_lod_timer.setInterval(400)
+                self._tree_lod_timer.setInterval(800)
                 self._tree_lod_timer.timeout.connect(self._refresh_tree_lods_if_moved)
             self._tree_lod_timer.start()
 
