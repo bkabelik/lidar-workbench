@@ -1354,21 +1354,36 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Keep LOD0 to 600 closest CC0 GLB trees (~1.1M tris -> fast ~120ms rebuild, silky 60fps zoom)
+            # Screen-frustum LOD0 selection: pick up to 800 closest ON-SCREEN trees
+            # so zero LOD0 budget is ever wasted on trees behind the camera or off-screen!
             eye = self._cam_eye
-            focus = self._cam_center
             tz_mid = lz + 0.5 * h
+            pts_mid = np.column_stack((lx, ly, tz_mid))
+            vp_w = max(self._view.width(), 1)
+            vp_h = max(self._view.height(), 1)
             d_eye_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (tz_mid - eye[2]) ** 2
-            d_ctr_sq = (lx - focus[0]) ** 2 + (ly - focus[1]) ** 2 + (tz_mid - focus[2]) ** 2
-            dist_sq = np.minimum(d_eye_sq, d_ctr_sq)
-            lod_radius_sq = 900.0 ** 2
-            high_mask = dist_sq <= lod_radius_sq
-            if int(np.count_nonzero(high_mask)) > 600:
-                near_idx = np.argpartition(dist_sq, 600)[:600]
-                high_mask = np.zeros(len(tx), dtype=bool)
-                high_mask[near_idx] = True
-            elif len(tx) <= 600:
+
+            high_mask = np.zeros(len(tx), dtype=bool)
+            if len(tx) <= 800:
                 high_mask[:] = True
+            else:
+                scr = self._project_to_screen(pts_mid, vp_w, vp_h)
+                if scr is not None:
+                    on_scr = (
+                        (scr[:, 2] > 0.5)
+                        & (scr[:, 0] >= -140.0) & (scr[:, 0] <= vp_w + 140.0)
+                        & (scr[:, 1] >= -140.0) & (scr[:, 1] <= vp_h + 140.0)
+                    )
+                    vis_idx = np.flatnonzero(on_scr)
+                    if len(vis_idx) > 800:
+                        sub_d = d_eye_sq[vis_idx]
+                        top_k = vis_idx[np.argpartition(sub_d, 800)[:800]]
+                        high_mask[top_k] = True
+                    elif len(vis_idx) > 0:
+                        high_mask[vis_idx] = True
+                else:
+                    near_idx = np.argpartition(d_eye_sq, 800)[:800]
+                    high_mask[near_idx] = True
 
             low_mask = ~high_mask
             high_tmpls = self._get_tree_templates()
@@ -1449,6 +1464,9 @@ class View3D(QWidget):
                 self._product_geoms.append(gname)
             self._last_tree_lod_center = self._cam_center.copy()
             self._last_tree_lod_eye = self._cam_eye.copy()
+            fwd = self._cam_center - self._cam_eye
+            fn = float(np.linalg.norm(fwd))
+            self._last_tree_lod_fwd = (fwd / fn) if fn > 1e-6 else np.array([0.0, 1.0, 0.0])
             self._render()
             return True
         except Exception as exc:
@@ -1466,9 +1484,14 @@ class View3D(QWidget):
             return
         last_ctr = getattr(self, "_last_tree_lod_center", None)
         last_eye = getattr(self, "_last_tree_lod_eye", None)
+        last_fwd = getattr(self, "_last_tree_lod_fwd", None)
         ctr_d = float(np.linalg.norm(self._cam_center - last_ctr)) if last_ctr is not None else 9999.0
         eye_d = float(np.linalg.norm(self._cam_eye - last_eye)) if last_eye is not None else 9999.0
-        if ctr_d < 120.0 and eye_d < 120.0:
+        fwd = self._cam_center - self._cam_eye
+        fn = float(np.linalg.norm(fwd))
+        fwd_dot = float(np.dot(fwd / max(fn, 1e-6), last_fwd)) if last_fwd is not None else 0.0
+        # Rebuild only after significant zoom/pan (>60m) or rotation (>15 deg, cos < 0.965)
+        if ctr_d < 60.0 and eye_d < 60.0 and fwd_dot > 0.965:
             return
         for name in list(sources.keys()):
             self._rebuild_tree_lod_mesh(name, auto_fit=False)
@@ -2346,8 +2369,11 @@ class View3D(QWidget):
     def _project_to_screen(self, pts, vp_w, vp_h):
         """Project 3D points to screen coordinates.
         Returns (N,3) array of (sx, sy, in_front)."""
-        direction = self._cam_eye - self._cam_center
-        view_dir = direction / np.linalg.norm(direction)
+        direction = self._cam_center - self._cam_eye
+        d_norm = float(np.linalg.norm(direction))
+        if d_norm < 1e-9:
+            return None
+        view_dir = direction / d_norm
         up = self._cam_up / np.linalg.norm(self._cam_up)
         right = np.cross(view_dir, up)
         right /= np.linalg.norm(right) + 1e-12
