@@ -832,20 +832,98 @@ class CloudPublishDialog(QDialog):
                     if las_path.stat().st_size <= max_allowed_bytes:
                         upload_tasks.append((f"LAS {las_path.name}", "pointcloud", las_path.name, las_path, "application/octet-stream", 600, False))
 
+            # Persistent resume checkpoint on disk so crashes / internet drops never lose uploaded files
+            import threading
+            ckpt_lock = threading.Lock()
+            ckpt_path = (self._pm.project_dir / ".cloud_upload_checkpoint.json") if (self._pm and self._pm.project_dir) else None
+            ckpt_done: dict = {}
+            if ckpt_path and ckpt_path.is_file():
+                try:
+                    raw_ck = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_ck, dict) and str(raw_ck.get("project_id")) == str(project_id):
+                        ckpt_done = dict(raw_ck.get("completed", {}))
+                except Exception:
+                    ckpt_done = {}
+
+            def _task_fingerprint(atype: str, fname: str, src) -> tuple[str, str]:
+                key = f"{atype}::{fname}"
+                if isinstance(src, (bytes, bytearray)):
+                    sig = f"bytes:{len(src)}"
+                else:
+                    try:
+                        st = Path(src).stat()
+                        sig = f"file:{st.st_size}:{int(st.st_mtime)}"
+                    except Exception:
+                        sig = "file:0:0"
+                return key, sig
+
+            def _save_checkpoint_entry(key: str, sig: str) -> None:
+                if ckpt_path is None:
+                    return
+                with ckpt_lock:
+                    ckpt_done[key] = sig
+                    try:
+                        tmp = ckpt_path.with_suffix(".json.tmp")
+                        tmp.write_text(
+                            json.dumps({"project_id": str(project_id), "completed": ckpt_done}, indent=1),
+                            encoding="utf-8",
+                        )
+                        tmp.replace(ckpt_path)
+                    except Exception:
+                        pass
+
+            RETRY_DELAYS = (2, 5, 10, 20, 30, 45)
+            RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 524}
+
             def _do_upload(task):
                 label, atype, fname, src, mime, tout, _crit = task
-                if isinstance(src, (bytes, bytearray)):
-                    r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, src, mime)}, timeout=tout)
-                else:
-                    with open(src, "rb") as fh:
-                        r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
-                r.raise_for_status()
-                return label
+                ck_key, ck_sig = _task_fingerprint(atype, fname, src)
+                if ckpt_done.get(ck_key) == ck_sig:
+                    return ("skipped", label)
 
+                last_exc: Exception | None = None
+                for attempt in range(len(RETRY_DELAYS) + 1):
+                    try:
+                        if isinstance(src, (bytes, bytearray)):
+                            r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, src, mime)}, timeout=tout)
+                        else:
+                            with open(src, "rb") as fh:
+                                r = sess.post(upload_url, data={"asset_type": atype}, files={"file": (fname, fh, mime)}, timeout=tout)
+                        if r.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
+                            wait_s = RETRY_DELAYS[attempt]
+                            logger.warning("Transient HTTP %d uploading %s — retrying in %ds (%d/%d)", r.status_code, label, wait_s, attempt + 1, len(RETRY_DELAYS))
+                            time.sleep(wait_s)
+                            continue
+                        r.raise_for_status()
+                        _save_checkpoint_entry(ck_key, ck_sig)
+                        return ("uploaded", label)
+                    except requests.exceptions.HTTPError as he:
+                        last_exc = he
+                        status = getattr(getattr(he, "response", None), "status_code", 0)
+                        if status in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS):
+                            wait_s = RETRY_DELAYS[attempt]
+                            logger.warning("HTTP %d uploading %s — retrying in %ds (%d/%d)", status, label, wait_s, attempt + 1, len(RETRY_DELAYS))
+                            time.sleep(wait_s)
+                            continue
+                        raise
+                    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError, OSError) as ne:
+                        last_exc = ne
+                        if attempt < len(RETRY_DELAYS):
+                            wait_s = RETRY_DELAYS[attempt]
+                            logger.warning("Network error uploading %s (%s) — retrying in %ds (%d/%d)", label, ne, wait_s, attempt + 1, len(RETRY_DELAYS))
+                            time.sleep(wait_s)
+                            continue
+                        raise
+                if last_exc:
+                    raise last_exc
+                return ("uploaded", label)
+
+            failed_uploads: list[tuple[str, str]] = []
+            skipped_uploads = 0
             if upload_tasks:
                 total_tasks = len(upload_tasks)
                 self._prog_bar.setValue(35)
-                self._status_lbl.setText(f"Uploading {total_tasks} deliverables in parallel...")
+                self._status_lbl.setText(f"Uploading {total_tasks} deliverables (auto-retry & resume enabled)...")
                 QApplication.processEvents()
                 with ThreadPoolExecutor(max_workers=min(4, total_tasks)) as pool:
                     fut_map = {pool.submit(_do_upload, t): t for t in upload_tasks}
@@ -861,21 +939,40 @@ class CloudPublishDialog(QDialog):
                             pending.remove(fut)
                             done_count += 1
                             t = fut_map[fut]
+                            status_tag = "Uploaded"
                             try:
-                                fut.result()
+                                res_kind, _ = fut.result()
+                                if res_kind == "skipped":
+                                    skipped_uploads += 1
+                                    status_tag = "Resumed/Skipped"
                             except Exception as e:
-                                logger.warning("Failed uploading %s: %s", t[0], e)
+                                logger.warning("Failed uploading %s after retries: %s", t[0], e)
+                                failed_uploads.append((t[0], str(e)))
+                                status_tag = "Failed"
                             pct = 35 + int((done_count / total_tasks) * 64)
                             self._prog_bar.setValue(min(pct, 99))
-                            self._status_lbl.setText(f"Uploaded {done_count}/{total_tasks}: {t[0]}")
+                            self._status_lbl.setText(f"{status_tag} {done_count}/{total_tasks}: {t[0]}")
                             QApplication.processEvents()
 
             sess.close()
 
             self._prog_bar.setValue(100)
-            self._status_lbl.setText("Successfully published to Cloud!")
             self._link_input.setText(full_share_url)
             self._result_group.setVisible(True)
+            if failed_uploads:
+                ok_cnt = len(upload_tasks) - len(failed_uploads)
+                self._status_lbl.setText(f"Published with {len(failed_uploads)} failed file(s) — click Publish again to resume.")
+                sample = "\n".join(f"• {lbl}: {err}" for lbl, err in failed_uploads[:8])
+                QMessageBox.warning(
+                    self,
+                    "Partial Upload (Resumable)",
+                    f"{ok_cnt}/{len(upload_tasks)} files uploaded ({skipped_uploads} resumed from checkpoint), "
+                    f"but {len(failed_uploads)} file(s) failed after retries:\n\n{sample}\n\n"
+                    "Progress has been saved. Click 'Publish' again once your connection is back to resume only the missing files.",
+                )
+            else:
+                resumed_note = f" ({skipped_uploads} already uploaded, skipped)" if skipped_uploads else ""
+                self._status_lbl.setText(f"Successfully published to Cloud!{resumed_note}")
 
         except Exception as e:
             logger.error("Cloud publish failed: %s", e)
