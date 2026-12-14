@@ -1070,6 +1070,111 @@ class View3D(QWidget):
             logger.warning("Could not build 3D tree models %s: %s", name, exc)
             return False
 
+    def add_overlay_poles(self, name: str, poles: list) -> bool:
+        """
+        Render 3D powerline poles / transmission masts from a list of
+        ``(x, y, z_base, z_top)`` tuples in ONE merged Open3D TriangleMesh draw call
+        (tapered 6-sided mast + top cross-arm bar).
+        """
+        if self._scene is None or not HAS_OPEN3D or not poles:
+            return False
+        gname = f"_prod_{name}"
+        if not hasattr(self, "_product_geoms"):
+            self._product_geoms = []
+        try:
+            if self._scene.has_geometry(gname):
+                self._scene.remove_geometry(gname)
+
+            arr = np.asarray(poles, dtype=np.float64)
+            if arr.ndim != 2 or arr.shape[1] < 4 or len(arr) == 0:
+                return False
+
+            px, py, zb, zt = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+            h = np.maximum(2.0, zt - zb)
+            zt = zb + h
+
+            auto_fit = False
+            if self._world_offset is None:
+                self._world_offset = np.array([float(px.mean()), float(py.mean()), float((zb + 0.5 * h).mean())])
+                auto_fit = True
+            ox, oy, oz = float(self._world_offset[0]), float(self._world_offset[1]), float(self._world_offset[2])
+            lx, ly, lzb, lzt = px - ox, py - oy, zb - oz, zt - oz
+
+            n = len(arr)
+            k = 6
+            ang = np.linspace(0.0, 2.0 * math.pi, k, endpoint=False)
+            ca, sa = np.cos(ang), np.sin(ang)
+
+            # Mast radii proportional to pole height (compact wood/steel pole to tall pylon)
+            r_bot = np.clip(h * 0.022, 0.18, 0.75)
+            r_top = r_bot * 0.52
+            arm_half = np.clip(h * 0.10, 0.9, 2.8)
+            arm_r = np.clip(r_top * 0.65, 0.08, 0.25)
+            arm_z = lzt - 0.08 * h
+
+            # Per-pole vertices: 12 mast verts + 8 cross-arm box verts = 20 verts
+            v_per = 20
+            verts = np.zeros((n, v_per, 3), dtype=np.float64)
+            verts[:, 0:6, 0] = lx[:, None] + r_bot[:, None] * ca[None, :]
+            verts[:, 0:6, 1] = ly[:, None] + r_bot[:, None] * sa[None, :]
+            verts[:, 0:6, 2] = lzb[:, None]
+            verts[:, 6:12, 0] = lx[:, None] + r_top[:, None] * ca[None, :]
+            verts[:, 6:12, 1] = ly[:, None] + r_top[:, None] * sa[None, :]
+            verts[:, 6:12, 2] = lzt[:, None]
+
+            # Cross-arm horizontal bar along X axis
+            dx_a = np.array([-1, 1, 1, -1, -1, 1, 1, -1], dtype=np.float64)
+            dy_a = np.array([-1, -1, 1, 1, -1, -1, 1, 1], dtype=np.float64)
+            dz_a = np.array([-1, -1, -1, -1, 1, 1, 1, 1], dtype=np.float64)
+            verts[:, 12:20, 0] = lx[:, None] + arm_half[:, None] * dx_a[None, :]
+            verts[:, 12:20, 1] = ly[:, None] + arm_r[:, None] * dy_a[None, :]
+            verts[:, 12:20, 2] = arm_z[:, None] + arm_r[:, None] * dz_a[None, :]
+
+            base_tris = []
+            for i in range(k):
+                j = (i + 1) % k
+                base_tris.append([i, j, 6 + j])
+                base_tris.append([i, 6 + j, 6 + i])
+            # Box faces for cross-arm (indices 12..19)
+            b = 12
+            box_f = [
+                [b+0, b+2, b+1], [b+0, b+3, b+2],  # bottom
+                [b+4, b+5, b+6], [b+4, b+6, b+7],  # top
+                [b+0, b+1, b+5], [b+0, b+5, b+4],  # front
+                [b+2, b+3, b+7], [b+2, b+7, b+6],  # back
+                [b+1, b+2, b+6], [b+1, b+6, b+5],  # right
+                [b+3, b+0, b+4], [b+3, b+4, b+7],  # left
+            ]
+            base_tris.extend(box_f)
+            base_tris_arr = np.asarray(base_tris, dtype=np.int32)
+            offs = (np.arange(n, dtype=np.int32) * v_per)[:, None, None]
+            tris = (base_tris_arr[None, :, :] + offs).reshape(-1, 3)
+
+            # High-contrast orange-red steel mast + bright amber cross-arm
+            cols = np.zeros((n, v_per, 3), dtype=np.float64)
+            cols[:, 0:12, :] = np.array([0.96, 0.42, 0.12])
+            cols[:, 12:20, :] = np.array([0.98, 0.65, 0.18])
+
+            verts_flat = verts.reshape(-1, 3)
+            mesh = o3d.geometry.TriangleMesh()
+            mesh.vertices = o3d.utility.Vector3dVector(verts_flat)
+            mesh.triangles = o3d.utility.Vector3iVector(tris)
+            mesh.vertex_colors = o3d.utility.Vector3dVector(cols.reshape(-1, 3))
+            mesh.compute_vertex_normals()
+
+            mat = o3d_render.MaterialRecord()
+            mat.shader = "defaultLit"
+            self._scene.add_geometry(gname, mesh, mat)
+            if gname not in self._product_geoms:
+                self._product_geoms.append(gname)
+            if auto_fit:
+                self._fit_camera(verts_flat[:, 0], verts_flat[:, 1], verts_flat[:, 2])
+            self._render()
+            return True
+        except Exception as exc:
+            logger.warning("Could not build 3D poles %s: %s", name, exc)
+            return False
+
     def add_overlay_basemap(
         self,
         name: str,

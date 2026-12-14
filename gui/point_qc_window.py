@@ -1029,10 +1029,17 @@ class PointQCWindow(QMainWindow):
                                 self._3d_synced_keys.add(key)
                                 continue
                         pls = []
+                        pole_tuples = []
                         for feat in l.features:
                             gt = feat.geom_type
                             coords = feat.coordinates
-                            if gt == "LineString" and coords:
+                            p = feat.properties or {}
+                            if gt == "Point" and coords and len(coords) >= 2:
+                                if p.get("feature_type") == "pole" or ("z_base" in p and "z_top" in p):
+                                    z_top = float(p.get("z_top", coords[2] if len(coords) >= 3 else 0.0))
+                                    z_base = float(p.get("z_base", z_top - float(p.get("height_m", 10.0))))
+                                    pole_tuples.append((float(coords[0]), float(coords[1]), z_base, z_top))
+                            elif gt == "LineString" and coords:
                                 pls.append(coords)
                             elif gt == "MultiLineString" and coords:
                                 pls.extend(coords)
@@ -1042,14 +1049,27 @@ class PointQCWindow(QMainWindow):
                                 for pr in coords:
                                     if pr and pr[0]:
                                         pls.append(pr[0])
+                        synced_any = False
                         if pls:
                             c = tuple(ch / 255.0 for ch in l.line_color)
                             v3.add_overlay_polylines(key, pls, color=c)
+                            synced_any = True
+                        if pole_tuples:
+                            pole_key = f"{key}_poles"
+                            desired_keys.add(pole_key)
+                            if v3.add_overlay_poles(pole_key, pole_tuples):
+                                self._3d_synced_keys.add(pole_key)
+                                synced_any = True
+                        if synced_any:
                             self._3d_synced_keys.add(key)
                 else:
                     if key in self._3d_synced_keys:
                         v3.remove_overlay(key)
                         self._3d_synced_keys.discard(key)
+                    pole_key = f"{key}_poles"
+                    if pole_key in self._3d_synced_keys:
+                        v3.remove_overlay(pole_key)
+                        self._3d_synced_keys.discard(pole_key)
 
         # Sync 3D Basemap (Satellite / Orthophoto / OSM) alongside vector/mesh layers
         self._sync_3d_basemap()
@@ -2196,11 +2216,15 @@ class PointQCWindow(QMainWindow):
             for l in grp.get_all_layers():
                 if isinstance(l, VectorLayer):
                     path_item = self._vector_path_items.get(l.file_path.as_posix())
+                    point_key = l.file_path.as_posix() + "_points"
+                    point_item = self._vector_path_items.get(point_key)
                     text_items = self._vector_text_items.get(l.file_path.as_posix(), [])
 
                     if not l.visible or not grp.visible:
                         if path_item:
                             path_item.hide()
+                        if point_item:
+                            point_item.hide()
                         for t in text_items:
                             t.hide()
                         continue
@@ -2218,10 +2242,19 @@ class PointQCWindow(QMainWindow):
                         painter_path_loaded = QPainterPath()
                         painter_path_empty = QPainterPath()
                         has_empty = False
+                        pole_xs, pole_ys = [], []
+                        pt_xs, pt_ys = [], []
 
                         for f in l.features:
                             pts = f._extract_points(f.coordinates)
-                            if len(pts) >= 2:
+                            if f.geom_type == "Point" and len(pts) >= 1:
+                                if (f.properties or {}).get("feature_type") == "pole":
+                                    pole_xs.append(pts[0][0])
+                                    pole_ys.append(pts[0][1])
+                                else:
+                                    pt_xs.append(pts[0][0])
+                                    pt_ys.append(pts[0][1])
+                            elif len(pts) >= 2:
                                 is_empty = f.properties.get("has_data") is False
                                 target_p = painter_path_empty if is_empty else painter_path_loaded
                                 if is_empty:
@@ -2240,6 +2273,24 @@ class PointQCWindow(QMainWindow):
                         self._view_box.addItem(path_item)
                         self._vector_path_items[l.file_path.as_posix()] = path_item
 
+                        # Point / Pole markers (2D ScatterPlotItem)
+                        if pole_xs or pt_xs:
+                            spots = []
+                            for px_v, py_v in zip(pole_xs, pole_ys):
+                                spots.append({
+                                    "pos": (px_v, py_v), "symbol": "s", "size": 11,
+                                    "brush": pg.mkBrush("#F97316"), "pen": pg.mkPen("#FFFFFF", width=1.4),
+                                })
+                            for px_v, py_v in zip(pt_xs, pt_ys):
+                                spots.append({
+                                    "pos": (px_v, py_v), "symbol": "o", "size": 9,
+                                    "brush": pg.mkBrush(*l.line_color), "pen": pg.mkPen("#FFFFFF", width=1.0),
+                                })
+                            point_item = pg.ScatterPlotItem(spots=spots)
+                            point_item.setZValue(25)
+                            self._view_box.addItem(point_item)
+                            self._vector_path_items[point_key] = point_item
+
                         # Empty tiles item (if present)
                         if has_empty:
                             empty_item = QGraphicsPathItem(painter_path_empty)
@@ -2250,6 +2301,8 @@ class PointQCWindow(QMainWindow):
                             self._vector_path_items[empty_key] = empty_item
 
                     path_item.show()
+                    if point_key in self._vector_path_items:
+                        self._vector_path_items[point_key].show()
                     if empty_key in self._vector_path_items:
                         self._vector_path_items[empty_key].show()
 
