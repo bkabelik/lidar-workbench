@@ -294,12 +294,13 @@ def extract_profile(
             cys = ys[cand_idx]
             px = cxs - sx
             py = cys - sy
-            t = np.clip((px * dx + py * dy) / line_len_sq, 0.0, 1.0)
-            perp_x = cxs - (sx + t * dx)
-            perp_y = cys - (sy + t * dy)
-            keep = (perp_x * perp_x + perp_y * perp_y) <= (half_w * half_w)
+            t_raw = (px * dx + py * dy) / line_len_sq
+            in_span = (t_raw >= 0.0) & (t_raw <= 1.0)
+            perp_x = cxs - (sx + t_raw * dx)
+            perp_y = cys - (sy + t_raw * dy)
+            keep = in_span & ((perp_x * perp_x + perp_y * perp_y) <= (half_w * half_w))
             indices = cand_idx[keep]
-            distances = t[keep] * math.sqrt(line_len_sq)
+            distances = t_raw[keep] * math.sqrt(line_len_sq)
 
     logger.info(
         "Profile: %d points extracted (width=%.1f m, line=%.1f m)",
