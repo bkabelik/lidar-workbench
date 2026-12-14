@@ -610,7 +610,7 @@ class _ExportLasWorker(QThread):
         self._workers = max(1, int(workers))
 
     def run(self) -> None:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         from ..export_manager import export_las_tile
 
         total = len(self._jobs)
@@ -620,7 +620,9 @@ class _ExportLasWorker(QThread):
 
         done = 0
         try:
-            with ProcessPoolExecutor(max_workers=min(self._workers, total)) as pool:
+            # ThreadPoolExecutor has zero Windows process-spawn overhead and runs
+            # buffered I/O + NumPy masking/slicing genuinely in parallel (GIL-free).
+            with ThreadPoolExecutor(max_workers=min(self._workers, total)) as pool:
                 futures = {
                     pool.submit(
                         export_las_tile,

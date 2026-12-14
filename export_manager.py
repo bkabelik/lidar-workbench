@@ -1308,6 +1308,24 @@ def compute_core_bbox(
     return (core_minx, core_miny, core_maxx, core_maxy)
 
 
+def _int_bounds_for_range(
+    lo: float, hi: float, offset: float, scale: float
+) -> Tuple[int, int]:
+    """Compute exact int32 [i_lo, i_hi) bounds matching (i*scale + offset >= lo) & (< hi)."""
+    i_lo = int(math.ceil((lo - offset) / scale))
+    while (i_lo - 1) * scale + offset >= lo:
+        i_lo -= 1
+    while i_lo * scale + offset < lo:
+        i_lo += 1
+
+    i_hi = int(math.ceil((hi - offset) / scale))
+    while (i_hi - 1) * scale + offset >= hi:
+        i_hi -= 1
+    while i_hi * scale + offset < hi:
+        i_hi += 1
+    return i_lo, i_hi
+
+
 def export_las_tile(
     job: Dict,
     output_dir: str,
@@ -1320,65 +1338,93 @@ def export_las_tile(
     """
     Export one LAS tile clipped to its non-overlapping core.
 
-    Runs in a worker process (picklable *job* dict) and preserves the
-    original point format, VLRs and extra dimensions.  Returns the written
-    path, or ``None`` when the core contains no points.
+    Uses 8 MB buffered I/O (critical for NAS/SMB throughput), raw int32
+    coordinate bounds masking (zero float64 allocation), and a direct
+    file-copy fast path when no points need to be dropped.
     """
+    import shutil
     import laspy
 
-    try:
-        from .tile_manager import _read_las_header_template, _write_las_file
-    except (ImportError, ValueError):
-        try:
-            from lidar_workbench.tile_manager import _read_las_header_template, _write_las_file
-        except (ImportError, ValueError):
-            from tile_manager import _read_las_header_template, _write_las_file
+    _IO_BUF = 8 * 1024 * 1024  # 8 MB sequential buffer for NAS/SSD throughput
 
     las_path = Path(job["las_path"])
     bbox = tuple(job["bbox"])
-    if clip_overlap:
+    need_clip = bool(clip_overlap and overlap_m > 0.0)
+    if need_clip:
         core = compute_core_bbox(bbox, global_bbox, overlap_m, tile_size_m=tile_size_m)
     else:
         core = bbox
 
-    with laspy.open(las_path) as reader:
-        las_data = reader.read()
-        xs = np.asarray(las_data.x, dtype=np.float64)
-        ys = np.asarray(las_data.y, dtype=np.float64)
+    tid = job.get("tile_id", las_path.stem)
+    stem = tid if str(tid).startswith("tile_") else f"tile_{tid}"
+    if stem.endswith("_ground"):
+        stem = stem[:-7]
+    filename = f"{stem}_ground.las" if (classes is not None and set(classes) == {2}) else f"{stem}.las"
 
-        mask = (
-            (xs >= core[0]) & (xs < core[2])
-            & (ys >= core[1]) & (ys < core[3])
-        )
-        if classes is not None and len(classes) > 0:
-            if hasattr(las_data, "classification"):
-                cls_arr = np.asarray(las_data.classification, dtype=np.uint8)
-                mask = mask & np.isin(cls_arr, list(classes))
-        if not mask.any():
-            logger.warning("Core of %s is empty — skipping LAS export", las_path.name)
-            return None
+    out_dir = Path(output_dir)
+    out_path = out_dir / filename
+    if os.path.normcase(str(out_path)) == os.path.normcase(str(las_path)):
+        out_path = out_dir / f"{stem}_core.las"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        tid = job.get("tile_id", las_path.stem)
-        stem = tid if str(tid).startswith("tile_") else f"tile_{tid}"
-        if stem.endswith("_ground"):
-            stem = stem[:-7]
-        filename = f"{stem}_ground.las" if (classes is not None and set(classes) == {2}) else f"{stem}.las"
+    has_class_filter = classes is not None and len(classes) > 0
 
-        out_dir = Path(output_dir)
-        out_path = out_dir / filename
-        if out_path.resolve() == las_path.resolve():
-            out_path = out_dir / f"{stem}_core.las"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Fast path: no overlap clipping and no class filter -> pure 8 MB buffered copy
+    if not need_clip and not has_class_filter and las_path.suffix.lower() == ".las":
+        with open(las_path, "rb", buffering=_IO_BUF) as fin, open(out_path, "wb", buffering=_IO_BUF) as fout:
+            shutil.copyfileobj(fin, fout, length=_IO_BUF)
+        logger.info("Copied %s directly to %s (no clipping/filtering needed)", las_path.name, out_path)
+        return str(out_path)
 
-        # Slice packed laspy point records directly (preserves all formats, VLRs, extra dims; 5-10x faster, 3x less RAM)
-        out_header = copy.deepcopy(las_data.header)
-        out_las = laspy.LasData(out_header)
-        out_las.points = las_data.points[mask]
-        out_las.update_header()
-        out_las.write(str(out_path))
-        n_exported = len(out_las.points)
+    with open(las_path, "rb", buffering=_IO_BUF) as fin:
+        with laspy.open(fin) as reader:
+            las_data = reader.read()
 
-    logger.info("Exported %d points to %s", n_exported, out_path)
+    n_total = len(las_data.points)
+    if n_total == 0:
+        logger.warning("Tile %s is empty — skipping LAS export", las_path.name)
+        return None
+
+    # Raw int32 coordinate masking (exact match to float64, avoids 2x float64 array allocation)
+    if need_clip:
+        x_scale, y_scale = float(las_data.header.scales[0]), float(las_data.header.scales[1])
+        x_off, y_off = float(las_data.header.offsets[0]), float(las_data.header.offsets[1])
+        ix_lo, ix_hi = _int_bounds_for_range(core[0], core[2], x_off, x_scale)
+        iy_lo, iy_hi = _int_bounds_for_range(core[1], core[3], y_off, y_scale)
+        raw_x = las_data.X
+        raw_y = las_data.Y
+        mask = (raw_x >= ix_lo) & (raw_x < ix_hi) & (raw_y >= iy_lo) & (raw_y < iy_hi)
+    else:
+        mask = np.ones(n_total, dtype=bool)
+
+    if has_class_filter and hasattr(las_data, "classification"):
+        cls_arr = np.asarray(las_data.classification, dtype=np.uint8)
+        if len(classes) == 1:
+            mask &= (cls_arr == next(iter(classes)))
+        else:
+            mask &= np.isin(cls_arr, list(classes))
+
+    n_exported = int(np.count_nonzero(mask))
+    if n_exported == 0:
+        logger.warning("Core of %s is empty — skipping LAS export", las_path.name)
+        return None
+
+    # Fast path: every point survived -> copy file directly without re-encoding
+    if n_exported == n_total and las_path.suffix.lower() == ".las":
+        with open(las_path, "rb", buffering=_IO_BUF) as fin, open(out_path, "wb", buffering=_IO_BUF) as fout:
+            shutil.copyfileobj(fin, fout, length=_IO_BUF)
+        logger.info("Exported %d points (100%% kept, fast copy) to %s", n_exported, out_path)
+        return str(out_path)
+
+    # Slice packed laspy point records directly (preserves all formats, VLRs, extra dims)
+    out_header = copy.deepcopy(las_data.header)
+    out_las = laspy.LasData(out_header)
+    out_las.points = las_data.points[mask]
+    out_las.update_header()
+    with open(out_path, "wb", buffering=_IO_BUF) as fout:
+        out_las.write(fout)
+
+    logger.info("Exported %d/%d points to %s", n_exported, n_total, out_path)
     return str(out_path)
 
 
