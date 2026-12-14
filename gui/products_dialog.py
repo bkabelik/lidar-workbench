@@ -12,6 +12,7 @@ Provides a unified interface (right before PointQC) to generate derived survey p
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -21,6 +22,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -107,6 +109,8 @@ class _ProductsWorker(QThread):
                         label_minor=params["label_minor"],
                         label_height_m=params["label_height_m"],
                         label_spacing_m=params["label_spacing_m"],
+                        label_position=params.get("label_position", "above"),
+                        workers=params.get("workers", 0),
                         crs_epsg=self._crs_epsg,
                         progress_callback=_cb,
                     )
@@ -325,6 +329,12 @@ class ProductsDialog(QDialog):
         lbl_row.addWidget(self._cnt_lbl_maj)
         lbl_row.addSpacing(12)
         lbl_row.addWidget(self._cnt_lbl_min)
+        lbl_row.addSpacing(12)
+        lbl_row.addWidget(QLabel("Position:"))
+        self._cnt_lbl_pos = QComboBox()
+        self._cnt_lbl_pos.addItem("Above line", "above")
+        self._cnt_lbl_pos.addItem("On line", "on")
+        lbl_row.addWidget(self._cnt_lbl_pos)
         lbl_row.addStretch()
         form.addRow("Elevation Labels:", lbl_row)
 
@@ -336,8 +346,14 @@ class ProductsDialog(QDialog):
         lparam_row.addWidget(QLabel("Spacing:"))
         self._cnt_lbl_sp = QDoubleSpinBox(); self._cnt_lbl_sp.setRange(10.0, 500.0); self._cnt_lbl_sp.setValue(50.0); self._cnt_lbl_sp.setSingleStep(10.0); self._cnt_lbl_sp.setSuffix(" m")
         lparam_row.addWidget(self._cnt_lbl_sp)
+        lparam_row.addSpacing(12)
+        lparam_row.addWidget(QLabel("Workers:"))
+        self._cnt_workers = QSpinBox()
+        self._cnt_workers.setRange(1, 16)
+        self._cnt_workers.setValue(min(6, os.cpu_count() or 4))
+        lparam_row.addWidget(self._cnt_workers)
         lparam_row.addStretch()
-        form.addRow("DXF Label Layout:", lparam_row)
+        form.addRow("DXF / Parallel:", lparam_row)
 
         return w
 
@@ -432,6 +448,8 @@ class ProductsDialog(QDialog):
                 "label_minor": self._cnt_lbl_min.isChecked(),
                 "label_height_m": self._cnt_lbl_h.value(),
                 "label_spacing_m": self._cnt_lbl_sp.value(),
+                "label_position": self._cnt_lbl_pos.currentData() or "above",
+                "workers": self._cnt_workers.value(),
             },
             "breaklines": {
                 "enabled": self._chk_breaklines.isChecked(),
