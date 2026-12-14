@@ -1208,14 +1208,14 @@ class View3D(QWidget):
         if cached is not None:
             return cached
 
-        # 0: Low-poly conifer (5-sided trunk + 2-tier 5-sided spruce silhouette: 18 verts, 20 tris)
+        # 0: Low-poly conifer matching CC0 GLB alpine palette (18 verts, 20 tris)
         k = 5
         ang = np.linspace(0.0, 2.0 * math.pi, k, endpoint=False)
         ca, sa = np.cos(ang), np.sin(ang)
         v_c = np.vstack((
             np.column_stack((0.10 * ca, 0.10 * sa, np.zeros(k))),
             np.column_stack((0.06 * ca, 0.06 * sa, np.full(k, 0.25))),
-            np.column_stack((0.95 * ca, 0.95 * sa, np.full(k, 0.18))),
+            np.column_stack((0.92 * ca, 0.92 * sa, np.full(k, 0.18))),
             np.array([[0.0, 0.0, 1.0]]),
         ))
         t_c = []
@@ -1224,24 +1224,25 @@ class View3D(QWidget):
             t_c.append([i, j, k + j]); t_c.append([i, k + j, k + i])
             t_c.append([2 * k + i, 2 * k + j, 3 * k])
         c_c = np.vstack((
-            np.tile([0.32, 0.20, 0.11], (2 * k, 1)),
-            np.tile([0.13, 0.39, 0.17], (k, 1)),
-            np.array([[0.19, 0.50, 0.22]]),
+            np.tile([0.385, 0.270, 0.251], (2 * k, 1)),
+            np.tile([0.280, 0.365, 0.238], (k, 1)),
+            np.array([[0.315, 0.402, 0.265]]),
         ))
         f_c = np.array([False] * (2 * k) + [True] * (k + 1), dtype=bool)
         low_conifer = (v_c, np.asarray(t_c, dtype=np.int32), c_c, f_c)
 
-        # 1: Low-poly deciduous (4-sided trunk + 6-sided diamond dome: 16 verts, 20 tris)
+        # 1: Low-poly deciduous (4-sided trunk + rounded 2-ring dome matching GLB silhouette: 22 verts, 32 tris)
         k4 = 4
         a4 = np.linspace(0.0, 2.0 * math.pi, k4, endpoint=False)
         k6 = 6
         a6 = np.linspace(0.0, 2.0 * math.pi, k6, endpoint=False)
         v_d = np.vstack((
-            np.column_stack((0.12 * np.cos(a4), 0.12 * np.sin(a4), np.zeros(k4))),
-            np.column_stack((0.08 * np.cos(a4), 0.08 * np.sin(a4), np.full(k4, 0.48))),
-            np.array([[0.0, 0.0, 0.42]]),  # crown bottom (idx 8)
-            np.column_stack((0.92 * np.cos(a6), 0.92 * np.sin(a6), np.full(k6, 0.72))),  # mid ring (9..14)
-            np.array([[0.0, 0.0, 1.0]]),   # crown top (idx 15)
+            np.column_stack((0.10 * np.cos(a4), 0.10 * np.sin(a4), np.zeros(k4))),
+            np.column_stack((0.06 * np.cos(a4), 0.06 * np.sin(a4), np.full(k4, 0.50))),
+            np.array([[0.0, 0.0, 0.46]]),                                                 # idx 8: bottom
+            np.column_stack((0.90 * np.cos(a6), 0.90 * np.sin(a6), np.full(k6, 0.64))),   # 9..14: lower ring
+            np.column_stack((0.76 * np.cos(a6), 0.76 * np.sin(a6), np.full(k6, 0.86))),   # 15..20: upper ring
+            np.array([[0.0, 0.0, 1.0]]),                                                  # idx 21: crown top
         ))
         t_d = []
         for i in range(k4):
@@ -1250,17 +1251,20 @@ class View3D(QWidget):
         for i in range(k6):
             j = (i + 1) % k6
             t_d.append([8, 9 + j, 9 + i])
-            t_d.append([9 + i, 9 + j, 15])
+            t_d.append([9 + i, 9 + j, 15 + j])
+            t_d.append([9 + i, 15 + j, 15 + i])
+            t_d.append([15 + i, 15 + j, 21])
         c_d = np.vstack((
-            np.tile([0.40, 0.30, 0.20], (2 * k4, 1)),
-            np.array([[0.17, 0.42, 0.13]]),
-            np.tile([0.24, 0.56, 0.18], (k6, 1)),
-            np.array([[0.31, 0.65, 0.22]]),
+            np.tile([0.385, 0.270, 0.251], (2 * k4, 1)),
+            np.array([[0.255, 0.335, 0.215]]),
+            np.tile([0.292, 0.378, 0.246], (k6, 1)),
+            np.tile([0.305, 0.392, 0.258], (k6, 1)),
+            np.array([[0.320, 0.410, 0.268]]),
         ))
-        f_d = np.array([False] * (2 * k4) + [True] * (k6 + 2), dtype=bool)
+        f_d = np.array([False] * (2 * k4) + [True] * (2 * k6 + 2), dtype=bool)
         low_deciduous = (v_d, np.asarray(t_d, dtype=np.int32), c_d, f_d)
 
-        # 2: Low-poly shrub (6-sided mound: 8 verts, 12 tris)
+        # 2: Low-poly shrub matching CC0 GLB palette (8 verts, 12 tris)
         v_s = np.vstack((
             np.array([[0.0, 0.0, 0.05]]),
             np.column_stack((0.88 * np.cos(a6), 0.88 * np.sin(a6), np.full(k6, 0.52))),
@@ -1272,9 +1276,9 @@ class View3D(QWidget):
             t_s.append([0, 1 + j, 1 + i])
             t_s.append([1 + i, 1 + j, 7])
         c_s = np.vstack((
-            np.array([[0.20, 0.44, 0.16]]),
-            np.tile([0.26, 0.56, 0.20], (k6, 1)),
-            np.array([[0.32, 0.64, 0.23]]),
+            np.array([[0.260, 0.340, 0.220]]),
+            np.tile([0.298, 0.384, 0.251], (k6, 1)),
+            np.array([[0.315, 0.402, 0.265]]),
         ))
         f_s = np.ones(k6 + 2, dtype=bool)
         low_shrub = (v_s, np.asarray(t_s, dtype=np.int32), c_s, f_s)
@@ -1350,16 +1354,16 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Always upgrade up to 1,000 trees closest to what the user is looking at (within 800 m of focus)
+            # Always upgrade up to 2,500 trees closest to what the user is looking at (within 1,200 m of focus)
             focus = self._cam_center
             dist_sq = (lx - focus[0]) ** 2 + (ly - focus[1]) ** 2 + (lz + 0.5 * h - focus[2]) ** 2
-            lod_radius_sq = 800.0 ** 2
+            lod_radius_sq = 1200.0 ** 2
             high_mask = dist_sq <= lod_radius_sq
-            if int(np.count_nonzero(high_mask)) > 1_000:
-                near_idx = np.argpartition(dist_sq, 1_000)[:1_000]
+            if int(np.count_nonzero(high_mask)) > 2_500:
+                near_idx = np.argpartition(dist_sq, 2_500)[:2_500]
                 high_mask = np.zeros(len(tx), dtype=bool)
                 high_mask[near_idx] = True
-            elif len(tx) <= 1_000:
+            elif len(tx) <= 2_500:
                 high_mask[:] = True
 
             low_mask = ~high_mask
