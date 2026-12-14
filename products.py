@@ -3202,9 +3202,20 @@ def extract_buildings_and_lods_tiled(
         g_zs = zs[g_mask] if g_tree is not None else None
 
         b_pts = np.column_stack((xs[b_mask], ys[b_mask], zs[b_mask]))
-        # Fast O(N) 2D occupancy-grid connected-component clustering (handles 500k+ roof points in ms!)
-        from scipy.ndimage import binary_dilation, label as nd_label
-        cell = max(0.4, min(1.0, float(cluster_eps) * 0.45))
+
+        # 1. Strip low ground-bleed Class-6 points (HAG < 2.0 m) so driveways/courtyards
+        #    cannot bridge adjacent houses together and ground bleed isn't turned into buildings.
+        if g_tree is not None and g_zs is not None:
+            _, g_nn = g_tree.query(b_pts[:, :2], k=1)
+            hag = b_pts[:, 2] - g_zs[g_nn]
+            b_pts = b_pts[hag >= 2.0]
+            if len(b_pts) < min_pts:
+                return tid, 0, []
+
+        # 2. Tight 0.45 m occupancy-grid clustering WITHOUT any outward dilation:
+        #    binary_fill_holes fills interior roof holes without EVER bridging adjacent houses!
+        from scipy.ndimage import binary_fill_holes, label as nd_label
+        cell = 0.45
         bx0, by0 = float(b_pts[:, 0].min()), float(b_pts[:, 1].min())
         gnx = max(2, int(math.ceil((float(b_pts[:, 0].max()) - bx0) / cell)) + 2)
         gny = max(2, int(math.ceil((float(b_pts[:, 1].max()) - by0) / cell)) + 2)
@@ -3212,9 +3223,9 @@ def extract_buildings_and_lods_tiled(
         biy = np.clip(np.floor((b_pts[:, 1] - by0) / cell).astype(np.int64), 0, gny - 1)
         occ = np.zeros((gny, gnx), dtype=bool)
         occ[biy, bix] = True
-        dil_iters = max(1, int(round((cluster_eps * 0.5) / cell)))
-        occ_dil = binary_dilation(occ, iterations=dil_iters)
-        comp_grid, _ = nd_label(occ_dil)
+        occ_clean = binary_fill_holes(occ)
+        # Strict 4-connectivity prevents diagonal corner-touching houses from merging
+        comp_grid, _ = nd_label(occ_clean)
         raw_labels = comp_grid[biy, bix]
         comp_cnts = np.bincount(raw_labels)
         unique_ids = [int(cid) for cid in range(1, len(comp_cnts)) if comp_cnts[cid] >= min_pts]
@@ -3235,6 +3246,15 @@ def extract_buildings_and_lods_tiled(
             poly = _regularize_building_polygon(sub[:, :2], min_area_m2=min_area_m2)
             if poly is None or poly.is_empty or poly.area < min_area_m2:
                 continue
+
+            # 3. Reject thin roof-less walls / retaining walls (minimum footprint width < 2.2 m)
+            mrr = poly.minimum_rotated_rectangle
+            mc = np.asarray(mrr.exterior.coords, dtype=np.float64)
+            if len(mc) >= 4:
+                e1 = float(np.hypot(mc[1, 0] - mc[0, 0], mc[1, 1] - mc[0, 1]))
+                e2 = float(np.hypot(mc[2, 0] - mc[1, 0], mc[2, 1] - mc[1, 1]))
+                if min(e1, e2) < 2.2:
+                    continue
 
             ring = np.asarray(poly.exterior.coords, dtype=np.float64)
             roof_z = float(np.percentile(sub[:, 2], 85))
