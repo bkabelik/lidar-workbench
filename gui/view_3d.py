@@ -867,22 +867,15 @@ class View3D(QWidget):
         verts[:, 0] /= r_max
         verts[:, 1] /= r_max
 
-        # Decimate high-poly GLB (2k-3k tris) once at load time to ~420 tris so 350 LOD0 trees
-        # stay under 150k tris total (60 FPS smooth orbit/zoom, identical silhouette)
-        if HAS_OPEN3D and len(tris) > 450:
-            try:
-                m_tmp = o3d.geometry.TriangleMesh()
-                m_tmp.vertices = o3d.utility.Vector3dVector(verts)
-                m_tmp.triangles = o3d.utility.Vector3iVector(tris)
-                m_tmp.vertex_colors = o3d.utility.Vector3dVector(cols)
-                m_dec = m_tmp.simplify_quadric_decimation(target_number_of_triangles=420)
-                if m_dec.has_vertices() and m_dec.has_triangles():
-                    verts = np.asarray(m_dec.vertices, dtype=np.float64)
-                    tris = np.asarray(m_dec.triangles, dtype=np.int32)
-                    cols = np.asarray(m_dec.vertex_colors, dtype=np.float64)
-                    fol = (cols[:, 1] > cols[:, 0] * 1.05) & (verts[:, 2] > 0.12)
-            except Exception:
-                pass
+        # Apply clean stylized GIS forest palette (replaces Kenney pastel cyan with crisp natural greens & warm bark)
+        # while adding subtle vertical shading so every low-poly facet reads clearly in 3D
+        z_shade = 0.82 + 0.28 * np.clip(verts[:, 2], 0.0, 1.0)
+        is_conifer = "conifer" in p.stem.lower()
+        is_shrub = "shrub" in p.stem.lower()
+        fol_rgb = np.array([0.18, 0.47, 0.23] if is_conifer else ([0.30, 0.60, 0.24] if is_shrub else [0.27, 0.57, 0.21]))
+        bark_rgb = np.array([0.46, 0.30, 0.18])
+        cols = np.where(fol[:, None], fol_rgb[None, :] * z_shade[:, None], bark_rgb[None, :] * (0.85 + 0.20 * z_shade)[:, None])
+        cols = np.clip(cols, 0.0, 1.0)
 
         # Pre-compute unit vertex normals ONCE per template so LOD rebuilds never stall on compute_vertex_normals()
         norms = None
@@ -1253,9 +1246,9 @@ class View3D(QWidget):
             t_c.append([i, j, k + j]); t_c.append([i, k + j, k + i])
             t_c.append([2 * k + i, 2 * k + j, 3 * k])
         c_c = np.vstack((
-            np.tile([0.385, 0.270, 0.251], (2 * k, 1)),
-            np.tile([0.280, 0.365, 0.238], (k, 1)),
-            np.array([[0.315, 0.402, 0.265]]),
+            np.tile([0.46, 0.30, 0.18], (2 * k, 1)),
+            np.tile([0.17, 0.44, 0.21], (k, 1)),
+            np.array([[0.21, 0.52, 0.26]]),
         ))
         f_c = np.array([False] * (2 * k) + [True] * (k + 1), dtype=bool)
         low_conifer = (v_c, np.asarray(t_c, dtype=np.int32), c_c, f_c)
@@ -1284,11 +1277,11 @@ class View3D(QWidget):
             t_d.append([9 + i, 15 + j, 15 + i])
             t_d.append([15 + i, 15 + j, 21])
         c_d = np.vstack((
-            np.tile([0.385, 0.270, 0.251], (2 * k4, 1)),
-            np.array([[0.255, 0.335, 0.215]]),
-            np.tile([0.292, 0.378, 0.246], (k6, 1)),
-            np.tile([0.305, 0.392, 0.258], (k6, 1)),
-            np.array([[0.320, 0.410, 0.268]]),
+            np.tile([0.46, 0.30, 0.18], (2 * k4, 1)),
+            np.array([[0.22, 0.48, 0.17]]),
+            np.tile([0.26, 0.56, 0.21], (k6, 1)),
+            np.tile([0.29, 0.60, 0.23], (k6, 1)),
+            np.array([[0.32, 0.65, 0.25]]),
         ))
         f_d = np.array([False] * (2 * k4) + [True] * (2 * k6 + 2), dtype=bool)
         low_deciduous = (v_d, np.asarray(t_d, dtype=np.int32), c_d, f_d)
@@ -1305,9 +1298,9 @@ class View3D(QWidget):
             t_s.append([0, 1 + j, 1 + i])
             t_s.append([1 + i, 1 + j, 7])
         c_s = np.vstack((
-            np.array([[0.260, 0.340, 0.220]]),
-            np.tile([0.298, 0.384, 0.251], (k6, 1)),
-            np.array([[0.315, 0.402, 0.265]]),
+            np.array([[0.25, 0.51, 0.20]]),
+            np.tile([0.30, 0.60, 0.24], (k6, 1)),
+            np.array([[0.34, 0.66, 0.27]]),
         ))
         f_s = np.ones(k6 + 2, dtype=bool)
         low_shrub = (v_s, np.asarray(t_s, dtype=np.int32), c_s, f_s)
@@ -1334,9 +1327,9 @@ class View3D(QWidget):
             if arr.ndim != 2 or arr.shape[1] < 5 or len(arr) == 0:
                 return False
 
-            # Support up to 60,000 trees simultaneously via 2-tier distance LOD
-            if len(arr) > 60_000:
-                idx = np.linspace(0, len(arr) - 1, 60_000, dtype=np.int64)
+            # Cap total trees to 12,000 uniformly sampled so total triangles stay <350k (instant 60+ FPS!)
+            if len(arr) > 12_000:
+                idx = np.linspace(0, len(arr) - 1, 12_000, dtype=np.int64)
                 arr = arr[idx]
 
             tx, ty, gz = arr[:, 0], arr[:, 1], arr[:, 2]
@@ -1383,8 +1376,8 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Screen-frustum LOD0 selection: up to 350 closest ON-SCREEN decimated CC0 GLB trees
-            # (~140k LOD0 tris + ~450k LOD1 tris = <600k tris total -> silky 60 FPS!)
+            # Screen-frustum LOD0 selection: up to 800 closest ON-SCREEN Kenney CC0 trees
+            # (~120k LOD0 tris + ~220k LOD1 tris = ~340k tris total -> instant 60+ FPS!)
             eye = self._cam_eye
             tz_mid = lz + 0.5 * h
             pts_mid = np.column_stack((lx, ly, tz_mid))
@@ -1393,7 +1386,7 @@ class View3D(QWidget):
             d_eye_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (tz_mid - eye[2]) ** 2
 
             high_mask = np.zeros(len(tx), dtype=bool)
-            if len(tx) <= 350:
+            if len(tx) <= 800:
                 high_mask[:] = True
             else:
                 scr = self._project_to_screen(pts_mid, vp_w, vp_h)
@@ -1404,14 +1397,14 @@ class View3D(QWidget):
                         & (scr[:, 1] >= -100.0) & (scr[:, 1] <= vp_h + 100.0)
                     )
                     vis_idx = np.flatnonzero(on_scr)
-                    if len(vis_idx) > 350:
+                    if len(vis_idx) > 800:
                         sub_d = d_eye_sq[vis_idx]
-                        top_k = vis_idx[np.argpartition(sub_d, 350)[:350]]
+                        top_k = vis_idx[np.argpartition(sub_d, 800)[:800]]
                         high_mask[top_k] = True
                     elif len(vis_idx) > 0:
                         high_mask[vis_idx] = True
                 if not np.any(high_mask):
-                    near_idx = np.argpartition(d_eye_sq, 350)[:350]
+                    near_idx = np.argpartition(d_eye_sq, 800)[:800]
                     high_mask[near_idx] = True
 
             low_mask = ~high_mask
