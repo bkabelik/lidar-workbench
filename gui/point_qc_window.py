@@ -763,7 +763,7 @@ class PointQCWindow(QMainWindow):
         bar3d.addWidget(btn_load_pts)
 
         btn_load_prod = QPushButton("Load Products (LOD/Lines)")
-        btn_load_prod.setToolTip("Overlay generated Contours, Breaklines, Powerlines, Clearance, Forestry, Hydrology, Road Markings, and LOD1/LOD2 Buildings in 3D")
+        btn_load_prod.setToolTip("Overlay generated Contours, Breaklines, Powerlines, Clearance, Forestry, Surface Runoff, Road Markings, and LOD1/LOD2 Buildings in 3D")
         btn_load_prod.clicked.connect(self._load_3d_qc_products)
         bar3d.addWidget(btn_load_prod)
 
@@ -1126,7 +1126,7 @@ class PointQCWindow(QMainWindow):
             ("Building Footprints", "buildings", "all_building_footprints.geojson", "*_building_footprints.geojson", (244, 63, 94)),
             ("Road Markings", "road_markings", "all_road_markings.geojson", "*_road_markings.geojson", (255, 255, 255)),
             ("Forestry / CHM", "forestry", "all_trees.geojson", "*_trees.geojson", (34, 197, 94)),
-            ("Hydrology", "hydrology", "all_hydrology.geojson", "*_hydrology.geojson", (14, 165, 233)),
+            ("Surface Runoff & Drainage", "hydrology", "all_hydrology.geojson", "*_hydrology.geojson", (14, 165, 233)),
         ]
 
         added = 0

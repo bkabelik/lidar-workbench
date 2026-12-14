@@ -322,7 +322,7 @@ class ProductsDialog(QDialog):
         tabs.addTab(self._build_buildings_tab(), "Buildings")
         tabs.addTab(self._build_road_markings_tab(), "Road Markings")
         tabs.addTab(self._build_forestry_tab(), "Forestry / CHM")
-        tabs.addTab(self._build_hydrology_tab(), "Hydrology")
+        tabs.addTab(self._build_hydrology_tab(), "Surface Runoff")
         layout.addWidget(tabs)
 
         # Progress & Log
@@ -610,7 +610,7 @@ class ProductsDialog(QDialog):
     def _build_hydrology_tab(self) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
-        self._chk_hydrology = QCheckBox("Hydrology: D8 Stream Network & River Cross-Sections (GeoJSON + DXF → hydrology/)")
+        self._chk_hydrology = QCheckBox("Surface Runoff & Drainage: D8 Flow Paths & Cross-Sections (GeoJSON + DXF → hydrology/)")
         self._chk_hydrology.setChecked(False)
         form.addRow(self._chk_hydrology)
 
@@ -786,7 +786,7 @@ class ProductsDialog(QDialog):
                 )
             elif k == "hydrology":
                 lines.append(
-                    f"• Hydrology: {v.get('streams', 0)} streams, {v.get('cross_sections', 0)} cross-sections "
+                    f"• Surface Runoff & Drainage: {v.get('streams', 0)} flow paths, {v.get('cross_sections', 0)} cross-sections "
                     f"across {v.get('tiles_exported', 0)} tile(s) → <code>hydrology/</code>"
                 )
         lines.append(f"<br>Saved to: <code>{self._out_dir}</code>")
