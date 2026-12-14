@@ -187,7 +187,7 @@ class CloudPublishDialog(QDialog):
         # ── Derived Products & Feature Extraction (selectable) ───────
         prod_group = QGroupBox("Derived Products & Feature Extraction (exports/products/)")
         prod_layout = QVBoxLayout(prod_group)
-        prod_dir = (self._pm.exports_dir / "products") if (self._pm and self._pm.exports_dir) else None
+        prod_dir = (self._pm.project_dir / "exports" / "products") if (self._pm and self._pm.project_dir) else None
 
         def _discover_prod_files(subdir: str, patterns: list[str]) -> list[Path]:
             if prod_dir is None or not prod_dir.is_dir():
@@ -634,33 +634,41 @@ class CloudPublishDialog(QDialog):
                 except Exception as e:
                     logger.warning("Error reading standalone vector file %s: %s", vf, e)
 
-        # 2c. Include selected derived product GeoJSONs in web viewer vectors (with clean styling)
-        prod_dir = (self._pm.exports_dir / "products") if (self._pm and self._pm.exports_dir) else None
+        # 2c. Prepare individual WGS84 GeoJSON web-viewer layers for each checked derived product
+        # (preferring merged all_*.geojson when present so features are never duplicated, and uploading
+        # each product as its own toggleable lazy-loaded layer in the 3D & FMV webviewers!)
+        prod_dir = (self._pm.project_dir / "exports" / "products") if (self._pm and self._pm.project_dir) else None
         src_crs_str = (
             f"EPSG:{proj_meta['crs_epsg']}"
             if proj_meta.get("crs_epsg")
             else proj_meta.get("crs", "EPSG:4326")
         )
+        per_product_wgs84_layers: list[tuple[str, bytes]] = []
         if prod_dir and prod_dir.is_dir() and read_vector_to_wgs84_geojson:
             _prod_vec_specs = [
-                (self._chk_prod_contours, "contours", ["*_contours.geojson", "contours.geojson"], "Contours", {"stroke": "#d97706", "stroke-width": 1.5}),
-                (self._chk_prod_breaklines, "breaklines", ["*_breaklines.geojson", "breaklines.geojson"], "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
-                (self._chk_prod_footprints, "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"], "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
-                (self._chk_prod_powerlines, "powerlines", ["*_powerlines.geojson", "powerlines.geojson"], "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
-                (self._chk_prod_clearance, "powerline_clearance", ["*_clearance.geojson"], "Powerline Clearance", {"stroke": "#ef4444", "stroke-width": 2.5}),
-                (self._chk_prod_road_markings, "road_markings", ["*_road_markings.geojson"], "Road Markings", {"stroke": "#ffffff", "fill": "#ffffff", "fill-opacity": 0.7}),
-                (self._chk_prod_forestry, "forestry", ["*_trees.geojson"], "Forestry Trees", {"stroke": "#16a34a", "fill": "#22c55e", "fill-opacity": 0.35}),
-                (self._chk_prod_hydrology, "hydrology", ["*_hydrology.geojson"], "Surface Runoff & Drainage", {"stroke": "#0ea5e9", "stroke-width": 2.0}),
+                (self._chk_prod_contours, "contours", "all_contours.geojson", ["*_contours.geojson", "contours.geojson"], "contours.geojson", "Contours", {"stroke": "#d97706", "stroke-width": 1.5}),
+                (self._chk_prod_breaklines, "breaklines", "all_breaklines.geojson", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines.geojson", "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
+                (self._chk_prod_footprints, "buildings", "all_building_footprints.geojson", ["*_building_footprints.geojson", "building_footprints.geojson"], "building_footprints.geojson", "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
+                (self._chk_prod_powerlines, "powerlines", "all_powerlines.geojson", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines.geojson", "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
+                (self._chk_prod_clearance, "powerline_clearance", "all_clearance.geojson", ["*_clearance.geojson"], "powerline_clearance.geojson", "Powerline Clearance", {"stroke": "#ef4444", "stroke-width": 2.5}),
+                (self._chk_prod_road_markings, "road_markings", "all_road_markings.geojson", ["*_road_markings.geojson"], "road_markings.geojson", "Road Markings", {"stroke": "#ffffff", "fill": "#ffffff", "fill-opacity": 0.7}),
+                (self._chk_prod_forestry, "forestry", "all_trees.geojson", ["*_trees.geojson"], "forestry_trees.geojson", "Forestry Trees", {"stroke": "#16a34a", "fill": "#22c55e", "fill-opacity": 0.35}),
+                (self._chk_prod_hydrology, "hydrology", "all_hydrology.geojson", ["*_hydrology.geojson"], "surface_runoff.geojson", "Surface Runoff & Drainage", {"stroke": "#0ea5e9", "stroke-width": 2.0}),
             ]
-            for chk, subdir, pats, lname, style in _prod_vec_specs:
+            for chk, subdir, merged_name, pats, out_fname, lname, style in _prod_vec_specs:
                 if not chk.isChecked():
                     continue
                 sub = prod_dir / subdir
-                fps = []
-                for pat in pats:
-                    if sub.is_dir():
-                        fps.extend(sorted(sub.glob(pat)))
-                    fps.extend(sorted(prod_dir.glob(pat)))
+                merged_fp = sub / merged_name if sub.is_dir() else None
+                if merged_fp and merged_fp.is_file():
+                    fps = [merged_fp]
+                else:
+                    fps = []
+                    for pat in pats:
+                        if sub.is_dir():
+                            fps.extend(sorted(p for p in sub.glob(pat) if not p.name.startswith("all_")))
+                        fps.extend(sorted(p for p in prod_dir.glob(pat) if not p.name.startswith("all_")))
+                prod_feats = []
                 seen_fp = set()
                 for fp in fps:
                     if not fp.is_file() or str(fp) in seen_fp:
@@ -668,9 +676,12 @@ class CloudPublishDialog(QDialog):
                     seen_fp.add(str(fp))
                     try:
                         fc = read_vector_to_wgs84_geojson(fp, source_crs=src_crs_str, style=style, layer_name=lname)
-                        all_vector_features.extend(fc.get("features", []))
+                        prod_feats.extend(fc.get("features", []))
                     except Exception as e:
                         logger.warning("Error reading product vector %s: %s", fp.name, e)
+                if prod_feats:
+                    fc_bytes = json.dumps({"type": "FeatureCollection", "features": prod_feats}).encode("utf-8")
+                    per_product_wgs84_layers.append((out_fname, fc_bytes))
 
         vectors_geojson_bytes = b""
         if all_vector_features:
@@ -772,18 +783,21 @@ class CloudPublishDialog(QDialog):
                         upload_tasks.append((f"QC Report {qcf.name}", "qc_report", qcf.name, qcf, "application/json", 60, False))
                         break
 
-            # Selected derived products (uploaded to server products/ folder)
+            # Individual WGS84 web-viewer product layers (auto-discovered as toggleable disabled layers in 3D & FMV viewers)
+            for out_fname, fc_bytes in per_product_wgs84_layers:
+                upload_tasks.append((f"Web Layer {out_fname}", "vector", out_fname, fc_bytes, "application/geo+json", 240, False))
+
+            # Selected derived product raw deliverables (DXF/QML/CSV/OBJ; skip redundant per-tile GeoJSONs)
             if prod_dir and prod_dir.is_dir():
                 _prod_uploads = [
-                    (self._chk_prod_contours, "contours", "contours", ["*_contours.geojson", "*_contours.dxf", "*_contours.qml", "contours.geojson", "contours.dxf", "contours.qml"]),
-                    (self._chk_prod_breaklines, "breaklines", "breaklines", ["*_breaklines.geojson", "*_breaklines.dxf", "breaklines.geojson", "breaklines.dxf"]),
-                    (self._chk_prod_footprints, "buildings_footprints", "buildings", ["*_building_footprints.geojson", "building_footprints.geojson"]),
+                    (self._chk_prod_contours, "contours", "contours", ["*_contours.dxf", "*_contours.qml", "contours.dxf", "contours.qml"]),
+                    (self._chk_prod_breaklines, "breaklines", "breaklines", ["*_breaklines.dxf", "breaklines.dxf"]),
                     (self._chk_prod_lods, "buildings_lod", "buildings", ["*_buildings_lod2.obj", "*_buildings_lod2.city.json", "*_buildings_lod1.obj", "*_buildings_lod1.city.json", "buildings_lod2.obj", "buildings_lod2.city.json", "buildings_lod1.obj", "buildings_lod1.city.json"]),
-                    (self._chk_prod_powerlines, "powerlines", "powerlines", ["*_powerlines.geojson", "*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.geojson", "powerlines.dxf", "powerlines_report.csv"]),
-                    (self._chk_prod_clearance, "powerline_clearance", "powerline_clearance", ["*_clearance.geojson", "*_clearance.dxf", "*_clearance.qml", "*_clearance_report.csv"]),
-                    (self._chk_prod_road_markings, "road_markings", "road_markings", ["*_road_markings.geojson", "*_road_markings.dxf", "*_road_markings.qml"]),
-                    (self._chk_prod_forestry, "forestry", "forestry", ["*_trees.geojson", "*_trees.dxf", "*_trees.qml", "*_trees_inventory.csv"]),
-                    (self._chk_prod_hydrology, "hydrology", "hydrology", ["*_hydrology.geojson", "*_hydrology.dxf", "*_hydrology.qml"]),
+                    (self._chk_prod_powerlines, "powerlines", "powerlines", ["*_powerlines.dxf", "*_powerlines_report.csv", "powerlines.dxf", "powerlines_report.csv"]),
+                    (self._chk_prod_clearance, "powerline_clearance", "powerline_clearance", ["*_clearance.dxf", "*_clearance.qml", "*_clearance_report.csv"]),
+                    (self._chk_prod_road_markings, "road_markings", "road_markings", ["*_road_markings.dxf", "*_road_markings.qml"]),
+                    (self._chk_prod_forestry, "forestry", "forestry", ["*_trees.dxf", "*_trees.qml", "*_trees_inventory.csv"]),
+                    (self._chk_prod_hydrology, "hydrology", "hydrology", ["*_hydrology.dxf", "*_hydrology.qml"]),
                     (self._chk_prod_volume, "volume_report", "volume", ["volume_report.json", "volume_report.csv"]),
                 ]
                 for chk, atype, subdir, pats in _prod_uploads:
