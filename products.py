@@ -1654,17 +1654,84 @@ def _regularize_building_polygon(pts_xy: np.ndarray, min_area_m2: float = 12.0):
     return simp
 
 
+def _compute_roof_ridge_points(
+    poly,
+    planes: List[Tuple[np.ndarray, float, np.ndarray]],
+) -> np.ndarray:
+    """
+    Compute exact 2D interior ridge / hip vertices from pairwise intersections of
+    fitted 3D RANSAC roof planes clipped to the building footprint *poly*.
+    Inserting these vertices into the constrained roof triangulation ensures
+    LOD2 gable, hipped, and complex roofs have crisp, true pitched ridge lines
+    instead of flattening across the eaves.
+    """
+    from shapely.geometry import LineString
+
+    if not planes or len(planes) < 2:
+        return np.empty((0, 2), dtype=np.float64)
+
+    minx, miny, maxx, maxy = poly.bounds
+    diag = math.hypot(maxx - minx, maxy - miny) + 10.0
+    cx, cy = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
+
+    ridge_pts: List[Tuple[float, float]] = []
+    n_pl = len(planes)
+    for i in range(n_pl):
+        n1, d1, _ = planes[i]
+        nz1 = max(float(n1[2]), 0.35)
+        for j in range(i + 1, n_pl):
+            n2, d2, _ = planes[j]
+            nz2 = max(float(n2[2]), 0.35)
+            # Plane i: z = a1*x + b1*y + c1 ; Plane j: z = a2*x + b2*y + c2
+            # Intersection line in XY: (a1 - a2)*x + (b1 - b2)*y + (c1 - c2) = 0
+            A = (-float(n1[0]) / nz1) - (-float(n2[0]) / nz2)
+            B = (-float(n1[1]) / nz1) - (-float(n2[1]) / nz2)
+            C = (-float(d1) / nz1) - (-float(d2) / nz2)
+            norm = math.hypot(A, B)
+            if norm < 1e-4:
+                continue  # parallel planes
+            # Point on line closest to polygon center (cx, cy)
+            val = A * cx + B * cy + C
+            px = cx - (val * A) / (norm * norm)
+            py = cy - (val * B) / (norm * norm)
+            dx, dy = -B / norm, A / norm
+            ls = LineString([(px - dx * diag, py - dy * diag), (px + dx * diag, py + dy * diag)])
+            inter = poly.intersection(ls)
+            if inter.is_empty:
+                continue
+            geoms = list(inter.geoms) if hasattr(inter, "geoms") else [inter]
+            for g in geoms:
+                if g.geom_type == "LineString" and g.length >= 0.5:
+                    coords = list(g.coords)
+                    # Add endpoints + evenly spaced ridge samples (~2 m) for crisp triangulation
+                    n_seg = max(2, int(math.ceil(g.length / 2.5)) + 1)
+                    for k in range(n_seg):
+                        pt = g.interpolate(k / (n_seg - 1), normalized=True)
+                        ridge_pts.append((float(pt.x), float(pt.y)))
+                elif g.geom_type == "Point":
+                    ridge_pts.append((float(g.x), float(g.y)))
+
+    if not ridge_pts:
+        return np.empty((0, 2), dtype=np.float64)
+    return np.asarray(ridge_pts, dtype=np.float64)
+
+
 def _extrude_polygon_mesh(
     ring_xy: np.ndarray,
     z_base: float,
     z_roof_fn: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    interior_pts_xy: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Build a watertight, concave-safe triangulated 3D mesh (vertices, faces) for
     any simple building footprint (including L/U/T-shaped concave polygons)
     extruded from ``z_base`` up to ``z_roof_fn(x, y)``.
+
+    When *interior_pts_xy* (e.g. exact 3D roof ridge/hip vertices) is supplied,
+    those points are included in the roof Delaunay triangulation so pitched
+    LOD2 roofs preserve crisp ridges and peaks.
     """
-    from shapely.geometry import Polygon
+    from shapely.geometry import MultiPoint, Polygon
     from shapely.ops import triangulate
 
     if len(ring_xy) > 2 and np.allclose(ring_xy[0], ring_xy[-1]):
@@ -1683,8 +1750,12 @@ def _extrude_polygon_mesh(
         if m < 3:
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int32)
 
-    # Constrained Delaunay triangulation of the polygon interior (concave-safe!)
-    tris = [t for t in triangulate(poly) if poly.contains(t.representative_point())]
+    # Constrained Delaunay triangulation of perimeter + interior ridge vertices (concave-safe!)
+    if interior_pts_xy is not None and len(interior_pts_xy) > 0:
+        tri_input = MultiPoint(np.vstack((ring_xy, interior_pts_xy)))
+    else:
+        tri_input = poly
+    tris = [t for t in triangulate(tri_input) if poly.contains(t.representative_point())]
 
     # Vertex table: [0..m-1] base perimeter, [m..2m-1] roof perimeter, + any interior vertices
     roof_z_ring = np.maximum(z_roof_fn(ring_xy[:, 0], ring_xy[:, 1]), z_base + 1.0)
@@ -3212,6 +3283,7 @@ def extract_buildings_and_lods_tiled(
                     "roof_z": round(roof_z, 3), "height_m": round(height_m, 2), "roof_type": "flat",
                 })
             if build_lod2:
+                ridge_pts = _compute_roof_ridge_points(poly, planes) if len(planes) >= 2 else None
                 if planes:
                     def _roof_fn(qx, qy, pl=planes, z_lo=eave_z, z_hi=float(sub[:, 2].max())):
                         z_cands = [-(n_vec[0] * qx + n_vec[1] * qy + d_val) / max(float(n_vec[2]), 0.4) for n_vec, d_val, _ in pl]
@@ -3220,7 +3292,7 @@ def extract_buildings_and_lods_tiled(
                 else:
                     def _roof_fn(qx, qy, rz=roof_z):
                         return np.full_like(qx, rz)
-                v2, f2 = _extrude_polygon_mesh(ring, ground_z, _roof_fn)
+                v2, f2 = _extrude_polygon_mesh(ring, ground_z, _roof_fn, interior_pts_xy=ridge_pts)
                 lod2_meshes.append((f"{tid}_building_{b_counter}", v2, f2))
                 lod2_cj.append({
                     "id": b_counter, "verts": v2, "faces": f2,
