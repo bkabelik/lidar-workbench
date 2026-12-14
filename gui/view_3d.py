@@ -1354,21 +1354,20 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Measure proximity to BOTH camera eye (foreground) and focus center (look-at target)
-            # so trees right in front of the camera AND at the center of view always get LOD0 CC0 GLB models
+            # Keep LOD0 to 600 closest CC0 GLB trees (~1.1M tris -> fast ~120ms rebuild, silky 60fps zoom)
             eye = self._cam_eye
             focus = self._cam_center
             tz_mid = lz + 0.5 * h
             d_eye_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (tz_mid - eye[2]) ** 2
             d_ctr_sq = (lx - focus[0]) ** 2 + (ly - focus[1]) ** 2 + (tz_mid - focus[2]) ** 2
             dist_sq = np.minimum(d_eye_sq, d_ctr_sq)
-            lod_radius_sq = 1200.0 ** 2
+            lod_radius_sq = 900.0 ** 2
             high_mask = dist_sq <= lod_radius_sq
-            if int(np.count_nonzero(high_mask)) > 2_500:
-                near_idx = np.argpartition(dist_sq, 2_500)[:2_500]
+            if int(np.count_nonzero(high_mask)) > 600:
+                near_idx = np.argpartition(dist_sq, 600)[:600]
                 high_mask = np.zeros(len(tx), dtype=bool)
                 high_mask[near_idx] = True
-            elif len(tx) <= 2_500:
+            elif len(tx) <= 600:
                 high_mask[:] = True
 
             low_mask = ~high_mask
@@ -1460,11 +1459,16 @@ class View3D(QWidget):
         sources = getattr(self, "_tree_lod_sources", None)
         if not sources:
             return
+        # Never interrupt an active mouse drag
+        if getattr(self._view, "_mouse_button", None) is not None:
+            if hasattr(self, "_tree_lod_timer"):
+                self._tree_lod_timer.start()
+            return
         last_ctr = getattr(self, "_last_tree_lod_center", None)
         last_eye = getattr(self, "_last_tree_lod_eye", None)
         ctr_d = float(np.linalg.norm(self._cam_center - last_ctr)) if last_ctr is not None else 9999.0
         eye_d = float(np.linalg.norm(self._cam_eye - last_eye)) if last_eye is not None else 9999.0
-        if ctr_d < 25.0 and eye_d < 25.0:
+        if ctr_d < 120.0 and eye_d < 120.0:
             return
         for name in list(sources.keys()):
             self._rebuild_tree_lod_mesh(name, auto_fit=False)
@@ -1994,7 +1998,7 @@ class View3D(QWidget):
             if not hasattr(self, "_tree_lod_timer"):
                 self._tree_lod_timer = QTimer(self)
                 self._tree_lod_timer.setSingleShot(True)
-                self._tree_lod_timer.setInterval(350)
+                self._tree_lod_timer.setInterval(700)
                 self._tree_lod_timer.timeout.connect(self._refresh_tree_lods_if_moved)
             self._tree_lod_timer.start()
 
