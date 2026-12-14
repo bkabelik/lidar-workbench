@@ -1354,13 +1354,12 @@ class View3D(QWidget):
                 self._fit_camera(lx, ly, lz + h * 0.5)
 
             # Distance from camera focus target (_cam_center) determines LOD0 (CC0 GLB) vs LOD1 (low-poly)
-            # Screen-frustum LOD0 selection: pick up to 800 closest ON-SCREEN trees
-            # so zero LOD0 budget is ever wasted on trees behind the camera or off-screen!
+            # Screen-frustum LOD0 selection using renderer's exact 800x600 projection aspect
             eye = self._cam_eye
             tz_mid = lz + 0.5 * h
             pts_mid = np.column_stack((lx, ly, tz_mid))
-            vp_w = max(self._view.width(), 1)
-            vp_h = max(self._view.height(), 1)
+            vp_w = int(getattr(self._renderer, "_width", 800)) or 800
+            vp_h = int(getattr(self._renderer, "_height", 600)) or 600
             d_eye_sq = (lx - eye[0]) ** 2 + (ly - eye[1]) ** 2 + (tz_mid - eye[2]) ** 2
 
             high_mask = np.zeros(len(tx), dtype=bool)
@@ -1371,8 +1370,8 @@ class View3D(QWidget):
                 if scr is not None:
                     on_scr = (
                         (scr[:, 2] > 0.5)
-                        & (scr[:, 0] >= -140.0) & (scr[:, 0] <= vp_w + 140.0)
-                        & (scr[:, 1] >= -140.0) & (scr[:, 1] <= vp_h + 140.0)
+                        & (scr[:, 0] >= -120.0) & (scr[:, 0] <= vp_w + 120.0)
+                        & (scr[:, 1] >= -120.0) & (scr[:, 1] <= vp_h + 120.0)
                     )
                     vis_idx = np.flatnonzero(on_scr)
                     if len(vis_idx) > 800:
@@ -1381,7 +1380,7 @@ class View3D(QWidget):
                         high_mask[top_k] = True
                     elif len(vis_idx) > 0:
                         high_mask[vis_idx] = True
-                else:
+                if not np.any(high_mask):
                     near_idx = np.argpartition(d_eye_sq, 800)[:800]
                     high_mask[near_idx] = True
 
@@ -1467,6 +1466,10 @@ class View3D(QWidget):
             fwd = self._cam_center - self._cam_eye
             fn = float(np.linalg.norm(fwd))
             self._last_tree_lod_fwd = (fwd / fn) if fn > 1e-6 else np.array([0.0, 1.0, 0.0])
+            logger.info(
+                "3D Tree LOD '%s': %d LOD0 (GLB) + %d LOD1 trees",
+                name, int(np.count_nonzero(high_mask)), int(np.count_nonzero(low_mask)),
+            )
             self._render()
             return True
         except Exception as exc:
@@ -1490,8 +1493,8 @@ class View3D(QWidget):
         fwd = self._cam_center - self._cam_eye
         fn = float(np.linalg.norm(fwd))
         fwd_dot = float(np.dot(fwd / max(fn, 1e-6), last_fwd)) if last_fwd is not None else 0.0
-        # Rebuild only after significant zoom/pan (>60m) or rotation (>15 deg, cos < 0.965)
-        if ctr_d < 60.0 and eye_d < 60.0 and fwd_dot > 0.965:
+        # Rebuild after moving >20m or rotating >8 deg (cos < 0.990)
+        if ctr_d < 20.0 and eye_d < 20.0 and fwd_dot > 0.990:
             return
         for name in list(sources.keys()):
             self._rebuild_tree_lod_mesh(name, auto_fit=False)
@@ -2021,7 +2024,7 @@ class View3D(QWidget):
             if not hasattr(self, "_tree_lod_timer"):
                 self._tree_lod_timer = QTimer(self)
                 self._tree_lod_timer.setSingleShot(True)
-                self._tree_lod_timer.setInterval(700)
+                self._tree_lod_timer.setInterval(400)
                 self._tree_lod_timer.timeout.connect(self._refresh_tree_lods_if_moved)
             self._tree_lod_timer.start()
 
