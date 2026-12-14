@@ -93,7 +93,7 @@ from .point_qc_layers import (
     load_layer_workspace,
     save_layer_workspace,
 )
-from .osm_basemap import OSMBasemapWorker
+from .osm_basemap import BASEMAP_PROVIDERS, OSMBasemapWorker
 
 logger = logging.getLogger(__name__)
 
@@ -556,10 +556,15 @@ class PointQCWindow(QMainWindow):
         self._active_raster_layer: Optional[RasterLayer] = None
         self._3d_synced_keys: set = set()
 
-        # OpenStreetMap basemap worker & layer
+        # Web Basemap worker & layer (Google Satellite, Austria basemap.at Ortho, ESRI, OSM)
+        self._basemap_provider: str = "google_satellite"
         self._osm_worker = OSMBasemapWorker(self)
         self._osm_worker.mosaic_ready.connect(self._on_osm_mosaic_ready)
-        self._osm_layer = OSMBasemapLayer("OpenStreetMap", crs=self._detect_project_crs(), visible=False)
+        self._osm_layer = OSMBasemapLayer(
+            BASEMAP_PROVIDERS[self._basemap_provider]["label"],
+            crs=self._detect_project_crs(),
+            visible=False,
+        )
         self.groups[-1].add_layer(self._osm_layer)
 
         # Graphics item caches
@@ -642,11 +647,19 @@ class PointQCWindow(QMainWindow):
 
         tb.addSeparator()
 
-        self._osm_action = QAction("🗺 OSM Basemap", self)
+        self._osm_action = QAction("🗺 Basemap", self)
         self._osm_action.setCheckable(True)
-        self._osm_action.setToolTip("Toggle OpenStreetMap basemap tiles behind project layers")
+        self._osm_action.setToolTip("Toggle Satellite / Orthophoto / OSM basemap behind project layers")
         self._osm_action.triggered.connect(self._on_toggle_osm_action)
         tb.addAction(self._osm_action)
+
+        self._basemap_combo = QComboBox()
+        self._basemap_combo.setToolTip("Select Basemap / Orthophoto Provider")
+        self._basemap_combo.setFixedWidth(185)
+        for pid, spec in BASEMAP_PROVIDERS.items():
+            self._basemap_combo.addItem(spec["label"], pid)
+        self._basemap_combo.currentIndexChanged.connect(self._on_basemap_provider_changed)
+        tb.addWidget(self._basemap_combo)
 
         tb.addSeparator()
 
@@ -1984,7 +1997,26 @@ class PointQCWindow(QMainWindow):
         )
         crs = self._detect_project_crs()
         self._osm_layer.crs = crs
-        self._osm_worker.request_mosaic((vx0, vy0, vx1, vy1), crs, target_size=target_size)
+        self._osm_worker.request_mosaic(
+            (vx0, vy0, vx1, vy1), crs, target_size=target_size, provider=self._basemap_provider
+        )
+
+    def _on_basemap_provider_changed(self, _idx: int) -> None:
+        pid = self._basemap_combo.currentData()
+        if not pid or pid == self._basemap_provider:
+            return
+        self._basemap_provider = str(pid)
+        self._osm_layer.name = BASEMAP_PROVIDERS[self._basemap_provider]["label"]
+        self._last_osm_raw_rgba = None
+        # Auto-enable basemap when user explicitly picks a new provider
+        if not self._osm_layer.visible:
+            self._osm_layer.visible = True
+            self._osm_action.setChecked(True)
+            grp = self._get_osm_group()
+            if grp:
+                grp.visible = True
+        self._populate_tree()
+        self._render_osm_basemap()
 
     def _on_osm_mosaic_ready(self, rgba: np.ndarray, bounds: Tuple[float, float, float, float]) -> None:
         if not hasattr(self, "_osm_item") or self._osm_item is None:

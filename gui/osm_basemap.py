@@ -27,28 +27,66 @@ logger = logging.getLogger(__name__)
 
 # Web Mercator constants
 ORIGIN_SHIFT = 20037508.342789244
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "lidar_workbench" / "osm_tiles"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "lidar_workbench" / "basemap_tiles"
 USER_AGENT = "LiDARWorkbench/1.0 (https://github.com/bkabelik/lidar-workbench)"
 
+# Supported XYZ Web Basemap Providers
+BASEMAP_PROVIDERS = {
+    "google_satellite": {
+        "label": "Google Satellite (High-Res)",
+        "url": "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
+        "ext": "jpg",
+        "max_zoom": 20,
+    },
+    "basemap_at_ortho": {
+        "label": "Austria basemap.at Orthophoto",
+        "url": "https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/{z}/{y}/{x}.jpeg",
+        "ext": "jpg",
+        "max_zoom": 19,
+    },
+    "google_hybrid": {
+        "label": "Google Hybrid (Sat + Labels)",
+        "url": "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+        "ext": "jpg",
+        "max_zoom": 20,
+    },
+    "esri_imagery": {
+        "label": "ESRI World Imagery",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "ext": "jpg",
+        "max_zoom": 19,
+    },
+    "osm": {
+        "label": "OpenStreetMap",
+        "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        "ext": "png",
+        "max_zoom": 19,
+    },
+}
 
-def _get_cache_path(z: int, x: int, y: int, cache_dir: Path) -> Path:
-    return cache_dir / str(z) / str(x) / f"{y}.png"
+
+def _get_cache_path(z: int, x: int, y: int, cache_dir: Path, provider: str = "osm") -> Path:
+    spec = BASEMAP_PROVIDERS.get(provider, BASEMAP_PROVIDERS["osm"])
+    return cache_dir / provider / str(z) / str(x) / f"{y}.{spec['ext']}"
 
 
-def fetch_osm_tile(z: int, x: int, y: int, cache_dir: Optional[Path] = None) -> Optional[Image.Image]:
-    """Fetch a single OSM tile from local disk cache or download via HTTP."""
+def fetch_osm_tile(
+    z: int, x: int, y: int, cache_dir: Optional[Path] = None, provider: str = "osm"
+) -> Optional[Image.Image]:
+    """Fetch a single XYZ basemap tile from local disk cache or download via HTTP."""
     cdir = cache_dir or DEFAULT_CACHE_DIR
-    tile_file = _get_cache_path(z, x, y, cdir)
+    spec = BASEMAP_PROVIDERS.get(provider, BASEMAP_PROVIDERS["osm"])
+    tile_file = _get_cache_path(z, x, y, cdir, provider=provider)
     if tile_file.is_file():
         try:
             return Image.open(tile_file).convert("RGBA")
         except Exception:
             pass
 
-    url = f"https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    url = spec["url"].format(z=z, x=x, y=y)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = resp.read()
             img = Image.open(io.BytesIO(data)).convert("RGBA")
             tile_file.parent.mkdir(parents=True, exist_ok=True)
@@ -59,7 +97,7 @@ def fetch_osm_tile(z: int, x: int, y: int, cache_dir: Optional[Path] = None) -> 
                 pass
             return img
     except Exception as exc:
-        logger.debug("Failed to fetch OSM tile %d/%d/%d: %s", z, x, y, exc)
+        logger.debug("Failed to fetch %s tile %d/%d/%d: %s", provider, z, x, y, exc)
         return None
 
 
@@ -69,6 +107,7 @@ def fetch_osm_mosaic(
     target_size: Tuple[int, int] = (800, 800),
     cache_dir: Optional[Path] = None,
     max_tiles: int = 49,
+    provider: str = "osm",
 ) -> Optional[Tuple[np.ndarray, Tuple[float, float, float, float]]]:
     """
     Fetch, stitch, and reproject OpenStreetMap tiles covering the viewport.
@@ -146,10 +185,11 @@ def fetch_osm_mosaic(
     target_w, target_h = max(200, target_size[0]), max(200, target_size[1])
     res_m = (m_maxx - m_minx) / float(target_w)
 
-    # Initial zoom estimate
-    # res = (2 * ORIGIN_SHIFT) / (256 * 2^z)  =>  2^z = (2 * ORIGIN_SHIFT) / (256 * res)
-    z_ideal = np.log2((2.0 * ORIGIN_SHIFT) / (256.0 * max(1.0, res_m)))
-    z = int(np.clip(np.round(z_ideal), 1, 19))
+    # Initial zoom estimate (allow high-res zoom up to provider max_zoom, e.g. 19-20 for orthophotos!)
+    spec = BASEMAP_PROVIDERS.get(provider, BASEMAP_PROVIDERS["osm"])
+    max_z = int(spec.get("max_zoom", 19))
+    z_ideal = np.log2((2.0 * ORIGIN_SHIFT) / (256.0 * max(0.15, res_m)))
+    z = int(np.clip(np.round(z_ideal), 1, max_z))
 
     # Compute tile bounds and adapt zoom if tile count exceeds max_tiles
     while z >= 1:
@@ -180,7 +220,7 @@ def fetch_osm_mosaic(
     results = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
         future_to_coord = {
-            pool.submit(fetch_osm_tile, cz, cx, cy, cdir): (cx, cy)
+            pool.submit(fetch_osm_tile, cz, cx, cy, cdir, provider): (cx, cy)
             for (cz, cx, cy) in tile_coords
         }
         for fut in future_to_coord:
@@ -214,9 +254,9 @@ def fetch_osm_mosaic(
     src_rgba = np.array(mosaic).transpose(2, 0, 1)  # (4, H, W)
     src_tf = from_bounds(st_minx, st_miny, st_maxx, st_maxy, mosaic_w, mosaic_h)
 
-    # Destination bounds in project CRS
-    dst_w = min(1200, target_w)
-    dst_h = min(1200, target_h)
+    # Destination bounds in project CRS (up to 1600 px for crisp high-res orthophotos)
+    dst_w = min(1600, target_w)
+    dst_h = min(1600, target_h)
     dst_tf = from_bounds(min_x, min_y, max_x, max_y, dst_w, dst_h)
     dst_rgba = np.zeros((4, dst_h, dst_w), dtype=np.uint8)
 
@@ -261,11 +301,12 @@ class OSMBasemapWorker(QThread):
         bounds: Tuple[float, float, float, float],
         crs: Union[str, int, pyproj.CRS],
         target_size: Tuple[int, int] = (800, 800),
+        provider: str = "osm",
     ) -> None:
         """Post a new viewport bounding box to fetch."""
         with self._cond:
             self._is_running = True
-            self._pending_request = (bounds, crs, target_size)
+            self._pending_request = (bounds, crs, target_size, provider)
             self._cond.notify_all()
         if not self.isRunning():
             self.start()
@@ -284,9 +325,9 @@ class OSMBasemapWorker(QThread):
                 req = self._pending_request
                 self._pending_request = None
 
-            bounds, crs, target_size = req
+            bounds, crs, target_size, provider = req
             try:
-                res = fetch_osm_mosaic(bounds, crs, target_size=target_size)
+                res = fetch_osm_mosaic(bounds, crs, target_size=target_size, provider=provider)
                 if res is not None:
                     with self._cond:
                         still_alive = self._is_running
