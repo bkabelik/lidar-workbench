@@ -345,8 +345,12 @@ class CompanyNodeWorker(QThread):
         las_path: Path,
         voxel_size: float = 0.15,
         smoothing: str = "yes",
+        min_confidence: float = 0.0,
+        tta: int = 1,
+        job_params: Optional[dict] = None,
     ) -> Tuple[bool, int]:
         """Run Pointcept AI inference on the specified tile using local GPU."""
+        job_params = job_params or {}
         try:
             pc_settings = load_pointcept_settings()
         except Exception:
@@ -373,7 +377,20 @@ class CompanyNodeWorker(QThread):
             env = os.environ.copy()
             env["PYTHONPATH"] = str(pointcept_path) + os.pathsep + env.get("PYTHONPATH", "")
 
-            intensity_scale = float(job_params.get("intensity_scale", 61430.0))
+            intensity_scale = float(job_params.get("intensity_scale") or 0.0)
+            if intensity_scale <= 0.0:
+                try:
+                    import laspy as _laspy
+                    import numpy as _np
+                    _las_i = _laspy.read(str(las_path))
+                    intensity_scale = float(_np.percentile(_np.asarray(_las_i.intensity, dtype=_np.float32), 97))
+                except Exception:
+                    intensity_scale = 0.0
+                if intensity_scale <= 0.0:
+                    intensity_scale = 61430.0
+
+            min_conf = max(0.0, min(0.99, float(min_confidence)))
+            tta_val = int(tta) if int(tta) in (1, 2, 4) else 1
             cmd = [
                 python_exe,
                 str(pred_script),
@@ -384,6 +401,8 @@ class CompanyNodeWorker(QThread):
                 "--smoothing", str(smoothing),
                 "--voxel_size", str(voxel_size),
                 "--intensity_scale", str(intensity_scale),
+                "--min_confidence", str(min_conf),
+                "--tta", str(tta_val),
             ]
 
             logger.info("Executing Pointcept on tile %s...", las_path.name)
@@ -433,6 +452,8 @@ class CompanyNodeWorker(QThread):
         proj_path = task.get("project_path") or job_params.get("project_path")
         voxel_sz = float(task.get("voxel_size", job_params.get("voxel_size", 0.15)))
         smoothing = str(task.get("smoothing", job_params.get("smoothing", "yes")))
+        min_conf = float(task.get("min_confidence", job_params.get("min_confidence", 0.0)))
+        tta = int(task.get("tta", job_params.get("tta", 1)))
 
         print(f"[*] Node '{self._node_name}' claimed cluster task [{job_type}]: Tile '{tile_id}' (Job #{job_id})")
         logger.info("Claimed cluster task [%s]: Tile '%s' (Job #%d)", job_type, tile_id, job_id)
@@ -455,7 +476,14 @@ class CompanyNodeWorker(QThread):
                 else:
                     ok, pt_count = _run_cpu_task_subprocess(job_type, tile_id, str(las_file), job_params)
             else:
-                ok, pt_count = self._run_pointcept_inference(las_file, voxel_size=voxel_sz, smoothing=smoothing)
+                ok, pt_count = self._run_pointcept_inference(
+                    las_file,
+                    voxel_size=voxel_sz,
+                    smoothing=smoothing,
+                    min_confidence=min_conf,
+                    tta=tta,
+                    job_params=job_params,
+                )
             if not ok:
                 print(f"[!] Warning: {job_type} encountered an issue on {las_file}.")
         else:

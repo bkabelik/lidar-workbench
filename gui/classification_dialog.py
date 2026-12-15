@@ -674,6 +674,7 @@ class ClassificationDialog(QDialog):
                 proj_name = self._tm._pm.metadata.get("name") or (proj_root.name if proj_root else "")
             proj_path = str(proj_root) if proj_root else ""
 
+            self._persist_settings()
             res = self._lic.dispatch_job(
                 self._tile_ids,
                 selected_node_ids,
@@ -681,6 +682,9 @@ class ClassificationDialog(QDialog):
                 project_path=proj_path,
                 voxel_size=self._voxel_spin.value(),
                 smoothing="yes" if self._smoothing_check.isChecked() else "no",
+                job_params={
+                    "min_confidence": self._conf_spin.value() / 100.0,
+                },
             )
             if not res.get("success"):
                 self._start_btn.setEnabled(True)
