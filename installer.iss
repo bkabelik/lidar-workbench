@@ -40,11 +40,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "install_qgis_plugin"; Description: "Install Kabelik GeoDataCloud Plugin for QGIS 3 (QGIS detected)"; GroupDescription: "GIS Plugins (Optional):"; Check: IsQgisInstalled
+Name: "install_arcgis_toolbox"; Description: "Install Kabelik GeoDataCloud Toolbox for ArcGIS Pro (ArcGIS Pro detected)"; GroupDescription: "GIS Plugins (Optional):"; Check: IsArcGISInstalled
 
 [Files]
 Source: "{#MyAppDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion signonce
 Source: "{#MyAppDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion signonce skipifsourcedoesntexist
 Source: "{#MyAppDir}\*"; DestDir: "{app}"; Excludes: "{#MyAppExeName},\*.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; Always bundle GIS plugins in {app}\plugins for manual / future installation
+Source: "plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+
+; Auto-install QGIS 3 Plugin into the user's default QGIS profile when selected
+Source: "plugins\kabelik_qgis_plugin\*"; DestDir: "{userappdata}\QGIS\QGIS3\profiles\default\python\plugins\kabelik_qgis_plugin"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: install_qgis_plugin
+
+; Auto-install ArcGIS Pro Python Toolbox (.pyt) into Documents\ArcGIS\Toolboxes when selected
+Source: "plugins\kabelik_arcgis_toolbox\*"; DestDir: "{userdocs}\ArcGIS\Toolboxes\KabelikGeoDataCloud"; Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: install_arcgis_toolbox
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -53,3 +64,52 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{userappdata}\QGIS\QGIS3\profiles\default\python\plugins\kabelik_qgis_plugin"
+Type: filesandordirs; Name: "{userdocs}\ArcGIS\Toolboxes\KabelikGeoDataCloud"
+
+[Code]
+function HasQgisProgramDir(): Boolean;
+var
+  FindRec: TFindRec;
+  PfDir: String;
+begin
+  Result := False;
+  PfDir := ExpandConstant('{commonpf}');
+  if FindFirst(PfDir + '\QGIS*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          Result := True;
+          Break;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function IsQgisInstalled(): Boolean;
+begin
+  Result :=
+    DirExists(ExpandConstant('{userappdata}\QGIS\QGIS3')) or
+    FileExists('C:\OSGeo4W\bin\qgis-bin.exe') or
+    FileExists('C:\OSGeo4W64\bin\qgis-bin.exe') or
+    HasQgisProgramDir() or
+    RegKeyExists(HKLM, 'SOFTWARE\QGIS') or
+    RegKeyExists(HKCU, 'SOFTWARE\QGIS');
+end;
+
+function IsArcGISInstalled(): Boolean;
+begin
+  Result :=
+    RegKeyExists(HKLM, 'SOFTWARE\ESRI\ArcGISPro') or
+    RegKeyExists(HKCU, 'SOFTWARE\ESRI\ArcGISPro') or
+    FileExists(ExpandConstant('{commonpf}\ArcGIS\Pro\bin\ArcGISPro.exe')) or
+    FileExists(ExpandConstant('{localappdata}\Programs\ArcGIS\Pro\bin\ArcGISPro.exe')) or
+    DirExists(ExpandConstant('{userdocs}\ArcGIS'));
+end;
