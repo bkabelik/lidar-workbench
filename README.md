@@ -44,15 +44,29 @@ Pre-built standalone Windows setup supporting NVIDIA RTX 30, RTX 40, and RTX 50 
 
 ## Features
 
-### Point Cloud Processing & AI
+### Point Cloud Processing, Auto-Filter & AI
 - **LAS/LAZ Preview** — standalone file inspector with bounding box, subsampled, and full-resolution LODs before import
-- **Drag-and-drop import** of `.las`/`.laz` flight strips with automatic spatial tiling
+- **Drag-and-drop import** of `.las`/`.laz` flight strips with automatic spatial tiling and overlap management
+- **Adaptive Auto-Filter (`adaptive_outlier.py`)** — automatic multi-stage LiDAR outlier/noise removal without manual parameter tuning
 - **Interactive noise filtering** — SOR, ROR, DBSCAN, isolated-point, low-point, and surface-proximity filters with real-time 3D preview
-- **Pointcept integration** — deep-learning classification via Point Transformer V3
+- **Pointcept AI integration** — deep-learning classification via Point Transformer V3 with configurable confidence-threshold fallback to Unclassified (Class 1)
+- **Distributed Company Compute Worker** — peer-to-peer multi-GPU / multi-CPU job execution across company nodes
 - **Manual editing & QC** — ultra-responsive profile-based inspection with brush, rect brush, line-above/below, and rectangle selection tools; class reassignment with full undo/redo stack
 
+### Derived Engineering Products (`exports/products/`)
+Parallel multi-core extraction of survey-grade deliverables (with merged project-wide GeoJSON + per-tile CAD/QGIS outputs):
+- **Contour Lines** — `.geojson`, `.dxf`, and `.qml` symbology
+- **3D Breaklines** — terrain breakline extraction with gap stitching and topology snapping (`.geojson`, `.dxf`)
+- **Building Footprints & 3D Buildings (LOD1 / LOD2)** — separated building footprints, roof-type classification (gable, hipped, flat), and 3D models (`.geojson`, `.city.json`, `.obj`)
+- **Powerlines & Poles (3D Catenary)** — conductor & guard wire catenary fitting + 3D pole extraction (`.geojson`, `.dxf`, `.csv`)
+- **Powerline Clearance & Danger Trees** — corridor vegetation encroachment and fall-in hazard analysis (`.geojson`, `.dxf`, `.csv`)
+- **Intensity Road Markings** — automated lane line & road marking extraction from LiDAR intensity (`.geojson`, `.dxf`, `.qml`)
+- **Single-Tree Forestry / CHM Inventory** — individual tree crown segmentation, height, crown diameter, and conifer/deciduous/shrub classification (`.geojson`, `.dxf`, `.csv`)
+- **Surface Runoff & Drainage** — terrain flow paths & drainage cross-sections (`.geojson`, `.dxf`, `.qml`)
+- **Volume Calculation** — cut/fill stockpile & surface volume reports (`.json`, `.csv`)
+
 ### Multi-View Workspace & Synchronized Inspection
-- **3D point cloud** — class/height/intensity/return/flightline coloured rendering with orbit/pan/zoom controls
+- **3D point cloud** — class/height/intensity/return/flightline coloured rendering with Google Earth-style cursor-pivot orbit, pan, and zoom
 - **DTM top-down** — hillshade DTM with interactive profile-line drawing and class/flightline point scatter
 - **2D profile side view** — high-performance offscreen-rendered cross-section corridor (120+ FPS) with live HUD overlay, mouse-wheel shortcuts, and DTM reference overlay
 - **Multi-Attribute LiDAR Colouring** — synchronized across 3D, DTM, and Profile views (By Class, By Height, By Intensity, By Return Number, By Flightline)
@@ -66,19 +80,27 @@ Pre-built standalone Windows setup supporting NVIDIA RTX 30, RTX 40, and RTX 50 
 - **Downstream monotonicity enforcement** — ensures physically realistic descending water surface elevations along the river reach
 - **GeoTIFF Export** — exports high-resolution 3D raster water surface models
 
-### Point QC & Flight Strip Alignment
-- **2D Difference Map** — pairwise and max strip difference rasters highlighting vertical misalignments across overlapping flightlines
-- **Dynamic Color Stretch** — custom min/max elevation difference clipping (e.g. 0.0 m to 0.3 m) with quick presets for sub-decimeter QA
-- **OpenStreetMap Basemap** — asynchronous multithreaded tile downloading, disk caching, and on-the-fly reprojection to project CRS (e.g. UTM EPSG:25833)
+### Point QC 2D / 3D Inspector & Flight Strip Alignment
+- **Synchronized 2D / 3D Split View** — overlay LAS/LAZ point clouds directly with exported products (`.dxf`, `.geojson`, `.city.json`, `.obj`) and switchable layer folders
+- **Stylized 3D Tree LOD** — species-matched conifer/deciduous/shrub `.glb` models (Kenney Nature Kit, CC0) scaled to tree height & crown diameter with frustum 2-tier LOD
+- **Multi-Provider Basemaps (2D & 3D Draped)** — Google Satellite High-Res, Google Hybrid, Austria basemap.at Orthophoto, ESRI World Imagery, and OpenStreetMap with local disk caching and on-the-fly CRS reprojection
+- **2D Strip Difference Maps** — pairwise and max strip difference rasters highlighting vertical misalignments across overlapping flightlines with dynamic color stretch
+
+### Cloud Publishing (GeoDataCloud) & GIS Plugins
+- **One-Click Cloud Publish (`lidar.kabelik.at`)** — publishes all engineering deliverables alongside lightweight web-streaming layers with 8 parallel streams, exponential-backoff retries, and persistent disk resume checkpointing (`.cloud_upload_checkpoint.json`)
+- **Full-Resolution OGC 3D Tiles (`3dtiles_pointcloud/`)** — out-of-core per-tile additive octree (`.pnts` in ECEF `EPSG:4978` with ASPRS RGB colors + coarse root overview `r.pnts`) plus evenly sampled `web_preview.bin`
+- **Cloud-Optimized GeoTIFFs (COG) + WebP Raster `.pmtiles`** — 512×512 tiled COGs with overview pyramids and direct HTTP Range `.pmtiles` for Orthophotos, DTM, DSM, and Hillshades
+- **Vector `.pmtiles` + Normalized 3D WGS84 GeoJSONs** — MVT 2.1 `.pmtiles` for dense layers (contours, breaklines, road markings, runoff, powerlines) and 3D-ready `trees.geojson`, `buildings.geojson`, and `powerlines.geojson`
+- **QGIS 3.x Plugin & ArcGIS Pro Toolbox (`plugins/`)** — publish directly from QGIS or ArcGIS Pro with built-in `lidar.kabelik.at` login and local COG / PMTiles pre-optimization (see [plugins/README.md](plugins/README.md))
 
 ### DTM / DSM Export
 - **DTM** — Delaunay-triangulation (TIN) interpolation of ground points (class 2) to a regular grid
 - **DSM** — highest-point-per-cell (max-Z) from user-selected ASPRS classes
 - **Hillshade** — Horn's method illumination raster exported as GeoTIFF (.tif) alongside every DTM/DSM
-- **Seamless tiling** — all tiles share a master grid with snapped origin; adjacent `.asc` files align perfectly with no gaps
-- **ESRI ASCII Grid** (`.asc`) output — readable by QGIS, ArcGIS, Global Mapper, and GDAL
+- **Seamless tiling** — all tiles share a master grid with snapped origin; adjacent `.asc`/`.tif` files align perfectly with no gaps
+- **ESRI ASCII Grid (`.asc`) & GeoTIFF (`.tif`)** output — readable by QGIS, ArcGIS, Global Mapper, and GDAL
 - **Configurable resolution** — from 0.05 m to 100 m, with common presets (0.25, 0.5, 1.0, 2.0, 5.0 m)
-- **Merged or tiled** — single large raster or one `.asc` per tile
+- **Merged or tiled** — single large raster or one file per tile
 
 ---
 
@@ -260,23 +282,35 @@ lidar_workbench/
 ├── import_wizard.py             # Guided import dialog (QWizard)
 ├── preview_dialog.py            # LAS/LAZ preview inspector
 ├── noise_filter.py              # SOR / ROR / DBSCAN / advanced filter algorithms
-├── pointcept_worker.py          # Background subprocess inference runner
+├── adaptive_outlier.py          # Automatic multi-stage adaptive outlier filter
+├── pointcept_worker.py          # Background subprocess inference runner (with confidence threshold)
+├── products.py                  # Derived products (contours, breaklines, buildings, powerlines, forestry, road markings, runoff)
+├── cloud_export.py              # Per-tile OGC 3D Tiles, COG rasters, raster/vector PMTiles v3, 3D GeoJSONs
+├── qgis_parser.py               # QGIS (.qgz/.qgs) project & symbology parser
+├── node_worker.py               # Distributed company compute worker
 ├── dtm_generator.py             # In-memory DTM interpolation
-├── export_manager.py            # DTM/DSM/Hillshade export engine
+├── export_manager.py            # DTM/DSM/Hillshade & non-overlapping LAS/LAZ export engine
 ├── manual_edit.py               # Profile extraction, selections, undo/redo
 ├── centerline_wsm.py            # River centerline extraction, interpolation & GeoTIFF export
+├── assets/trees/                # Stylized CC0 3D tree models (.glb) for 3D LOD rendering
+├── plugins/
+│   ├── kabelik_qgis_plugin/     # Installable QGIS 3.x GeoDataCloud Publisher plugin
+│   └── kabelik_arcgis_toolbox/  # ArcGIS Pro Python Toolbox (KabelikGeoDataCloud.pyt)
 ├── gui/
 │   ├── main_window.py           # QMainWindow (menus, toolbar, 3-panel splitter)
 │   ├── tile_list_widget.py      # Tile browser with status groups
 │   ├── multi_view_widget.py     # Synchronized 3D, DTM, and Profile view layout
-│   ├── view_3d.py               # Open3D 3D point cloud widget
+│   ├── view_3d.py               # Open3D 3D widget (Google Earth nav, 3D tree LOD, draped basemaps)
 │   ├── view_dtm.py              # 2D DTM view with profile drawing
 │   ├── view_profile.py          # 2D profile side view with 120+ FPS cache & HUD
 │   ├── view_profile_3d.py       # 3D profile corridor view
+│   ├── point_qc_window.py       # Synchronized 2D / 3D Split QC Inspector
+│   ├── products_dialog.py       # Derived products batch extraction dialog
+│   ├── cloud_publish_dialog.py  # Resumable multi-stream GeoDataCloud publisher
 │   ├── water_surface_dialog.py  # WSM generator (vertical 2D intensity map + 1D editor)
 │   ├── point_qc_layers.py       # Strip difference raster layers & min/max stretch
-│   ├── osm_basemap.py           # OSM tile downloader, disk cache & reprojection worker
-│   ├── filter_dialog.py         # Noise filter parameter dialog
+│   ├── osm_basemap.py           # Multi-provider basemap tile downloader, cache & CRS reprojection
+│   ├── filter_dialog.py         # Noise & adaptive auto-filter dialog
 │   ├── classification_dialog.py # Pointcept configuration dialog
 │   ├── export_dialog.py         # DTM/DSM export configuration dialog
 │   ├── preview_dialog.py        # LAS/LAZ preview with density analysis
@@ -350,8 +384,12 @@ my_project/
 | PySide6   | 6.5     | GUI framework (Qt 6)                 |
 | numpy     | 1.24    | Numerical operations                 |
 | scipy     | 1.10    | KDTree, Delaunay, spatial algorithms |
-| laspy     | 2.5     | LAS/LAZ read/write                   |
-| open3d    | 0.18    | 3D point cloud rendering             |
+| laspy     | 2.5     | LAS/LAZ read/write (+ `lazrs`)       |
+| open3d    | 0.18    | 3D point cloud & mesh rendering      |
+| rasterio  | 1.3     | GeoTIFF / COG / CRS reprojection     |
+| pyproj    | 3.6     | CRS & ECEF coordinate transforms     |
+| shapely   | 2.0     | Vector geometry & product processing |
+| Pillow    | 10.0    | WebP raster PMTiles & basemap tiles  |
 
 **Optional**: GDAL (for GeoTIFF output), matplotlib (height colour ramps).
 
