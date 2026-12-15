@@ -45,6 +45,27 @@ from ..licensing import DEFAULT_SERVER_URL, get_license_manager
 from ..project_manager import ProjectManager
 
 try:
+    from ..cloud_export import (
+        build_3dtiles_per_tile,
+        export_cog_raster,
+        merge_and_export_cog,
+        export_vector_pmtiles,
+        normalize_trees_wgs84_features,
+        normalize_buildings_wgs84_features,
+        normalize_powerlines_wgs84_features,
+    )
+except ImportError:
+    from cloud_export import (
+        build_3dtiles_per_tile,
+        export_cog_raster,
+        merge_and_export_cog,
+        export_vector_pmtiles,
+        normalize_trees_wgs84_features,
+        normalize_buildings_wgs84_features,
+        normalize_powerlines_wgs84_features,
+    )
+
+try:
     from ..qgis_parser import (
         QgisProjectParser,
         read_vector_to_wgs84_geojson,
@@ -143,9 +164,13 @@ class CloudPublishDialog(QDialog):
         server_layout.addWidget(self._server_input)
         opts_layout.addLayout(server_layout)
 
-        self._chk_globe = QCheckBox("Generate & Upload 3D GIS Globe Point Cloud (Open-Source Streaming)")
+        self._chk_globe = QCheckBox("Generate & Upload 3D GIS Globe Preview (web_preview.bin)")
         self._chk_globe.setChecked(True)
         opts_layout.addWidget(self._chk_globe)
+
+        self._chk_3dtiles = QCheckBox("Generate & Upload Full-Res OGC 3D Tiles Octree (3dtiles_pointcloud/)")
+        self._chk_3dtiles.setChecked(True)
+        opts_layout.addWidget(self._chk_3dtiles)
 
         self._chk_dtm = QCheckBox("Upload Exported DTM Rasters (from dtm/)")
         self._chk_dtm.setChecked(True)
@@ -625,10 +650,52 @@ class CloudPublishDialog(QDialog):
             if t.get("status") in ("CLASSIFIED", "GROUND", "BATHY", "EDITED") or t.get("classified")
         )
 
-        # 1. Generate Web Point Cloud Preview
+        # 1. Generate Evenly-Sampled Web Point Cloud Preview (~750k-1M pts across all tiles)
         preview_bytes, geo_stats = b"", {}
         if self._chk_globe.isChecked():
             preview_bytes, geo_stats = self._generate_web_pointcloud_preview(tiles)
+
+        # 1b. Generate Full-Resolution Per-Tile OGC 3D Tiles Octree (3dtiles_pointcloud/)
+        tiles3d_files: list[Path] = []
+        src_crs_str = (
+            f"EPSG:{proj_meta['crs_epsg']}"
+            if proj_meta.get("crs_epsg")
+            else proj_meta.get("crs", "EPSG:32633")
+        )
+        cloud_web_dir = (self._pm.project_dir / "exports" / "cloud_web") if (self._pm and self._pm.project_dir) else None
+        if self._chk_3dtiles.isChecked() and tiles and cloud_web_dir is not None and laspy is not None:
+            core_bboxes_3dt = self._compute_tile_core_bboxes(tiles)
+            tile_specs_3dt = []
+            seen_3dt = set()
+            for t in tiles:
+                tid = t.get("id", "")
+                exp_p = self._resolve_exported_tile_path(t)
+                if exp_p and str(exp_p) not in seen_3dt:
+                    seen_3dt.add(str(exp_p))
+                    tile_specs_3dt.append((tid, exp_p, None))
+                else:
+                    raw_p = self._resolve_tile_path(t)
+                    if raw_p and raw_p.is_file() and str(raw_p) not in seen_3dt:
+                        seen_3dt.add(str(raw_p))
+                        tile_specs_3dt.append((tid, raw_p, core_bboxes_3dt.get(tid)))
+            if tile_specs_3dt:
+                def _on_3dt_prog(i: int, tot: int, msg: str):
+                    self._status_lbl.setText(msg)
+                    self._prog_bar.setValue(10 + int((i / max(1, tot)) * 12))
+                    QApplication.processEvents()
+                res_3dt = build_3dtiles_per_tile(
+                    tile_specs=tile_specs_3dt,
+                    out_dir=cloud_web_dir / "3dtiles_pointcloud",
+                    crs_str=src_crs_str,
+                    max_pts_per_node=45_000,
+                    max_depth=8,
+                    root_overview_points=250_000,
+                    progress_cb=_on_3dt_prog,
+                )
+                if res_3dt.get("success"):
+                    tiles3d_files = list(res_3dt.get("files") or [])
+                    geo_stats["tiles3d_nodes"] = res_3dt.get("nodes", 0)
+                    geo_stats["tiles3d_points"] = res_3dt.get("points", 0)
 
         # 2. Inspect QGIS Project & External GIS Layers
         qgis_parser = None
@@ -703,28 +770,25 @@ class CloudPublishDialog(QDialog):
                 except Exception as e:
                     logger.warning("Error reading standalone vector file %s: %s", vf, e)
 
-        # 2c. Prepare individual WGS84 GeoJSON web-viewer layers for each checked derived product
-        # (preferring merged all_*.geojson when present so features are never duplicated, and uploading
-        # each product as its own toggleable lazy-loaded layer in the 3D & FMV webviewers!)
+        # 2c. Prepare individual WGS84 GeoJSON + Vector PMTiles web-viewer layers for each checked product
+        # (preferring merged all_*.geojson when present so features are never duplicated, normalizing
+        # 3D schemas for trees.geojson / buildings.geojson / powerlines.geojson, and exporting .pmtiles
+        # for dense vector layers so millions of features stream at 60 FPS via HTTP Range requests!)
         prod_dir = (self._pm.project_dir / "exports" / "products") if (self._pm and self._pm.project_dir) else None
-        src_crs_str = (
-            f"EPSG:{proj_meta['crs_epsg']}"
-            if proj_meta.get("crs_epsg")
-            else proj_meta.get("crs", "EPSG:4326")
-        )
         per_product_wgs84_layers: list[tuple[str, bytes]] = []
+        pmtiles_exports: list[tuple[str, Path]] = []
         if prod_dir and prod_dir.is_dir() and read_vector_to_wgs84_geojson:
             _prod_vec_specs = [
-                (self._chk_prod_contours, "contours", "all_contours.geojson", ["*_contours.geojson", "contours.geojson"], "contours.geojson", "Contours", {"stroke": "#d97706", "stroke-width": 1.5}),
-                (self._chk_prod_breaklines, "breaklines", "all_breaklines.geojson", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines.geojson", "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}),
-                (self._chk_prod_footprints, "buildings", "all_building_footprints.geojson", ["*_building_footprints.geojson", "building_footprints.geojson"], "building_footprints.geojson", "Building Footprints", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}),
-                (self._chk_prod_powerlines, "powerlines", "all_powerlines.geojson", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines.geojson", "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}),
-                (self._chk_prod_clearance, "powerline_clearance", "all_clearance.geojson", ["*_clearance.geojson"], "powerline_clearance.geojson", "Powerline Clearance", {"stroke": "#ef4444", "stroke-width": 2.5}),
-                (self._chk_prod_road_markings, "road_markings", "all_road_markings.geojson", ["*_road_markings.geojson"], "road_markings.geojson", "Road Markings", {"stroke": "#ffffff", "fill": "#ffffff", "fill-opacity": 0.7}),
-                (self._chk_prod_forestry, "forestry", "all_trees.geojson", ["*_trees.geojson"], "forestry_trees.geojson", "Forestry Trees", {"stroke": "#16a34a", "fill": "#22c55e", "fill-opacity": 0.35}),
-                (self._chk_prod_hydrology, "hydrology", "all_hydrology.geojson", ["*_hydrology.geojson"], "surface_runoff.geojson", "Surface Runoff & Drainage", {"stroke": "#0ea5e9", "stroke-width": 2.0}),
+                (self._chk_prod_contours, "contours", "all_contours.geojson", ["*_contours.geojson", "contours.geojson"], "contours.geojson", "Contours", {"stroke": "#d97706", "stroke-width": 1.5}, "contours.pmtiles", None),
+                (self._chk_prod_breaklines, "breaklines", "all_breaklines.geojson", ["*_breaklines.geojson", "breaklines.geojson"], "breaklines.geojson", "Breaklines", {"stroke": "#ec4899", "stroke-width": 2.2}, "breaklines.pmtiles", None),
+                (self._chk_prod_footprints, "buildings", "all_building_footprints.geojson", ["*_building_footprints.geojson", "building_footprints.geojson"], "buildings.geojson", "Buildings", {"stroke": "#ef4444", "fill": "#ef4444", "fill-opacity": 0.35}, None, "buildings"),
+                (self._chk_prod_powerlines, "powerlines", "all_powerlines.geojson", ["*_powerlines.geojson", "powerlines.geojson"], "powerlines.geojson", "Powerlines", {"stroke": "#facc15", "stroke-width": 2.5}, "powerlines.pmtiles", "powerlines"),
+                (self._chk_prod_clearance, "powerline_clearance", "all_clearance.geojson", ["*_clearance.geojson"], "powerline_clearance.geojson", "Powerline Clearance", {"stroke": "#ef4444", "stroke-width": 2.5}, None, None),
+                (self._chk_prod_road_markings, "road_markings", "all_road_markings.geojson", ["*_road_markings.geojson"], "road_markings.geojson", "Road Markings", {"stroke": "#ffffff", "fill": "#ffffff", "fill-opacity": 0.7}, "road_markings.pmtiles", None),
+                (self._chk_prod_forestry, "forestry", "all_trees.geojson", ["*_trees.geojson"], "trees.geojson", "Forestry Trees", {"stroke": "#16a34a", "fill": "#22c55e", "fill-opacity": 0.35}, None, "trees"),
+                (self._chk_prod_hydrology, "hydrology", "all_hydrology.geojson", ["*_hydrology.geojson"], "surface_runoff.geojson", "Surface Runoff & Drainage", {"stroke": "#0ea5e9", "stroke-width": 2.0}, "hydrology.pmtiles", None),
             ]
-            for chk, subdir, merged_name, pats, out_fname, lname, style in _prod_vec_specs:
+            for chk, subdir, merged_name, pats, out_fname, lname, style, pm_fname, norm_kind in _prod_vec_specs:
                 if not chk.isChecked():
                     continue
                 sub = prod_dir / subdir
@@ -748,12 +812,32 @@ class CloudPublishDialog(QDialog):
                         prod_feats.extend(fc.get("features", []))
                     except Exception as e:
                         logger.warning("Error reading product vector %s: %s", fp.name, e)
+                if not prod_feats:
+                    continue
+                if norm_kind == "trees":
+                    prod_feats = normalize_trees_wgs84_features(prod_feats)
+                elif norm_kind == "buildings":
+                    prod_feats = normalize_buildings_wgs84_features(prod_feats)
+                elif norm_kind == "powerlines":
+                    prod_feats = normalize_powerlines_wgs84_features(prod_feats)
                 if prod_feats:
                     fc_bytes = json.dumps(
                         {"type": "FeatureCollection", "features": prod_feats},
                         separators=(",", ":"),
                     ).encode("utf-8")
                     per_product_wgs84_layers.append((out_fname, fc_bytes))
+                    if pm_fname and cloud_web_dir is not None:
+                        self._status_lbl.setText(f"Building vector PMTiles: {pm_fname}...")
+                        QApplication.processEvents()
+                        pm_path = export_vector_pmtiles(
+                            prod_feats,
+                            cloud_web_dir / "pmtiles" / pm_fname,
+                            layer_name=Path(pm_fname).stem,
+                            min_zoom=10,
+                            max_zoom=16,
+                        )
+                        if pm_path and pm_path.is_file():
+                            pmtiles_exports.append((pm_fname, pm_path))
 
         vectors_geojson_bytes = b""
         if all_vector_features:
@@ -821,38 +905,69 @@ class CloudPublishDialog(QDialog):
             # Build list of (label, asset_type, filename, payload_or_path, mime_type, timeout_s, critical)
             upload_tasks = []
             if preview_bytes:
-                upload_tasks.append(("3D GIS Globe point cloud", "pointcloud", "web_preview.bin", preview_bytes, "application/octet-stream", 120, True))
+                upload_tasks.append(("3D GIS Globe preview", "pointcloud", "web_preview.bin", preview_bytes, "application/octet-stream", 120, True))
+            for f3d in tiles3d_files:
+                mime3d = "application/json" if f3d.name.endswith(".json") else "application/octet-stream"
+                upload_tasks.append((f"3D Tiles {f3d.name}", "3dtiles_pointcloud", f3d.name, f3d, mime3d, 180, False))
+            if ortho_file and ortho_file.exists():
+                if cloud_web_dir is not None and ortho_file.suffix.lower() in (".tif", ".tiff"):
+                    self._status_lbl.setText(f"Converting orthophoto to Cloud-Optimized GeoTIFF: {ortho_file.name}...")
+                    QApplication.processEvents()
+                    ortho_cog = export_cog_raster(ortho_file, cloud_web_dir / "cog" / "ortho.tif", fallback_crs=src_crs_str)
+                    if ortho_cog:
+                        upload_tasks.append((f"Orthophoto COG {ortho_cog.name}", "orthophoto", ortho_cog.name, ortho_cog, "image/tiff", 300, True))
+                elif not ortho_webp_bytes:
+                    upload_tasks.append((f"orthophoto {ortho_file.name}", "orthophoto", ortho_file.name, ortho_file, "image/tiff", 300, True))
             if ortho_webp_bytes:
                 upload_tasks.append(("web-optimized orthophoto", "orthophoto", "orthophoto.webp", ortho_webp_bytes, "image/webp", 120, True))
-            elif ortho_file and ortho_file.exists():
-                upload_tasks.append((f"orthophoto {ortho_file.name}", "orthophoto", ortho_file.name, ortho_file, "image/tiff", 300, True))
             if vectors_geojson_bytes:
                 upload_tasks.append(("styled vector layers", "vector", "vectors.geojson", vectors_geojson_bytes, "application/geo+json", 120, True))
             if qgis_path_str and os.path.isfile(qgis_path_str):
                 qp = Path(qgis_path_str)
                 upload_tasks.append((f"QGIS project {qp.name}", "qgis_project", qp.name, qp, "application/octet-stream", 120, True))
 
+            def _queue_cog_rasters(candidates: list[Path], atype: str, label_prefix: str):
+                """Convert & queue Cloud-Optimized GeoTIFFs (512x512 tiled + overviews + EPSG)."""
+                seen_r = set()
+                uniq = []
+                for rf in candidates:
+                    if rf.name not in seen_r and rf.is_file():
+                        seen_r.add(rf.name)
+                        uniq.append(rf)
+                if not uniq:
+                    return
+                shd_files = [p for p in uniq if "hillshade" in p.name.lower() or "_shd" in p.name.lower()]
+                elev_files = [p for p in uniq if p not in shd_files]
+                for group_files, merged_stem in ((elev_files, f"{atype}.tif"), (shd_files, f"{atype}_hillshade.tif")):
+                    if not group_files:
+                        continue
+                    if cloud_web_dir is not None:
+                        self._status_lbl.setText(f"Building Cloud-Optimized GeoTIFF: {merged_stem}...")
+                        QApplication.processEvents()
+                        cog_out = merge_and_export_cog(
+                            group_files,
+                            cloud_web_dir / "cog" / merged_stem,
+                            fallback_crs=src_crs_str,
+                        )
+                        if cog_out and cog_out.is_file():
+                            upload_tasks.append((f"{label_prefix} COG {merged_stem}", atype, merged_stem, cog_out, "image/tiff", 300, False))
+                            continue
+                    for rf in group_files:
+                        upload_tasks.append((f"{label_prefix} {rf.name}", atype, rf.name, rf, "image/tiff", 300, False))
+
             if self._chk_dtm.isChecked() and self._pm.project_dir:
                 dtm_candidates = []
                 for d_sub in (self._pm.project_dir / "exports" / "dtm", self._pm.project_dir / "dtm"):
                     if d_sub.is_dir():
                         dtm_candidates.extend(sorted(d_sub.glob("*.tif")))
-                seen_dtm = set()
-                for dtmf in dtm_candidates:
-                    if dtmf.name not in seen_dtm:
-                        seen_dtm.add(dtmf.name)
-                        upload_tasks.append((f"DTM {dtmf.name}", "dtm", dtmf.name, dtmf, "image/tiff", 300, False))
+                _queue_cog_rasters(dtm_candidates, "dtm", "DTM")
 
             if self._chk_dsm.isChecked() and self._pm.project_dir:
                 dsm_candidates = []
                 for d_sub in (self._pm.project_dir / "exports" / "dsm", self._pm.project_dir / "dsm"):
                     if d_sub.is_dir():
                         dsm_candidates.extend(sorted(d_sub.glob("*.tif")))
-                seen_dsm = set()
-                for dsmf in dsm_candidates:
-                    if dsmf.name not in seen_dsm:
-                        seen_dsm.add(dsmf.name)
-                        upload_tasks.append((f"DSM {dsmf.name}", "dsm", dsmf.name, dsmf, "image/tiff", 300, False))
+                _queue_cog_rasters(dsm_candidates, "dsm", "DSM")
 
             if self._chk_qc.isChecked() and self._pm.project_dir:
                 qc_dir = self._pm.project_dir / "qc"
@@ -861,9 +976,11 @@ class CloudPublishDialog(QDialog):
                         upload_tasks.append((f"QC Report {qcf.name}", "qc_report", qcf.name, qcf, "application/json", 60, False))
                         break
 
-            # Individual WGS84 web-viewer product layers (auto-discovered as toggleable disabled layers in 3D & FMV viewers)
+            # Individual WGS84 web-viewer product layers + Vector PMTiles (60 FPS HTTP Range streaming)
             for out_fname, fc_bytes in per_product_wgs84_layers:
                 upload_tasks.append((f"Web Layer {out_fname}", "vector", out_fname, fc_bytes, "application/geo+json", 240, False))
+            for pm_fname, pm_path in pmtiles_exports:
+                upload_tasks.append((f"Vector PMTiles {pm_fname}", "vector", pm_fname, pm_path, "application/octet-stream", 240, False))
 
             # Selected derived product raw deliverables (DXF/QML/CSV/OBJ; skip redundant per-tile GeoJSONs)
             if prod_dir and prod_dir.is_dir():
@@ -972,6 +1089,7 @@ class CloudPublishDialog(QDialog):
                 "dsm": "dsm",
                 "orthophoto": "orthophoto",
                 "pointcloud": "pointcloud",
+                "3dtiles_pointcloud": "3dtiles_pointcloud",
                 "vector": "vectors",
                 "contours": "products/contours",
                 "breaklines": "products/breaklines",
@@ -1036,6 +1154,7 @@ class CloudPublishDialog(QDialog):
                         tfolder = "" if fname.lower() == "web_preview.bin" else _ASSET_TARGET_FOLDERS.get(atype, "")
                         if tfolder:
                             form_fields["target_folder"] = tfolder
+                            form_fields["rel_path"] = f"{tfolder}/{fname}"
                         try:
                             if isinstance(upload_src, (bytes, bytearray)):
                                 nbytes = len(upload_src)
