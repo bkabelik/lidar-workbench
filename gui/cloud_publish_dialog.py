@@ -49,6 +49,7 @@ try:
         build_3dtiles_per_tile,
         export_cog_raster,
         merge_and_export_cog,
+        export_raster_pmtiles,
         export_vector_pmtiles,
         normalize_trees_wgs84_features,
         normalize_buildings_wgs84_features,
@@ -59,6 +60,7 @@ except ImportError:
         build_3dtiles_per_tile,
         export_cog_raster,
         merge_and_export_cog,
+        export_raster_pmtiles,
         export_vector_pmtiles,
         normalize_trees_wgs84_features,
         normalize_buildings_wgs84_features,
@@ -911,11 +913,14 @@ class CloudPublishDialog(QDialog):
                 upload_tasks.append((f"3D Tiles {f3d.name}", "3dtiles_pointcloud", f3d.name, f3d, mime3d, 180, False))
             if ortho_file and ortho_file.exists():
                 if cloud_web_dir is not None and ortho_file.suffix.lower() in (".tif", ".tiff"):
-                    self._status_lbl.setText(f"Converting orthophoto to Cloud-Optimized GeoTIFF: {ortho_file.name}...")
+                    self._status_lbl.setText(f"Converting orthophoto to COG + PMTiles: {ortho_file.name}...")
                     QApplication.processEvents()
                     ortho_cog = export_cog_raster(ortho_file, cloud_web_dir / "cog" / "ortho.tif", fallback_crs=src_crs_str)
                     if ortho_cog:
                         upload_tasks.append((f"Orthophoto COG {ortho_cog.name}", "orthophoto", ortho_cog.name, ortho_cog, "image/tiff", 300, True))
+                    ortho_pm = export_raster_pmtiles(ortho_cog or ortho_file, cloud_web_dir / "pmtiles" / "ortho.pmtiles", fallback_crs=src_crs_str, mode="rgb")
+                    if ortho_pm:
+                        upload_tasks.append(("Orthophoto PMTiles ortho.pmtiles", "orthophoto", "ortho.pmtiles", ortho_pm, "application/octet-stream", 300, False))
                 elif not ortho_webp_bytes:
                     upload_tasks.append((f"orthophoto {ortho_file.name}", "orthophoto", ortho_file.name, ortho_file, "image/tiff", 300, True))
             if ortho_webp_bytes:
@@ -942,7 +947,7 @@ class CloudPublishDialog(QDialog):
                     if not group_files:
                         continue
                     if cloud_web_dir is not None:
-                        self._status_lbl.setText(f"Building Cloud-Optimized GeoTIFF: {merged_stem}...")
+                        self._status_lbl.setText(f"Building COG + PMTiles: {merged_stem}...")
                         QApplication.processEvents()
                         cog_out = merge_and_export_cog(
                             group_files,
@@ -951,6 +956,16 @@ class CloudPublishDialog(QDialog):
                         )
                         if cog_out and cog_out.is_file():
                             upload_tasks.append((f"{label_prefix} COG {merged_stem}", atype, merged_stem, cog_out, "image/tiff", 300, False))
+                            pm_name = f"{Path(merged_stem).stem}.pmtiles"
+                            pm_mode = "hillshade" if "hillshade" in pm_name else "elevation"
+                            pm_out = export_raster_pmtiles(
+                                cog_out,
+                                cloud_web_dir / "pmtiles" / pm_name,
+                                fallback_crs=src_crs_str,
+                                mode=pm_mode,
+                            )
+                            if pm_out and pm_out.is_file():
+                                upload_tasks.append((f"{label_prefix} PMTiles {pm_name}", atype, pm_name, pm_out, "application/octet-stream", 300, False))
                             continue
                     for rf in group_files:
                         upload_tasks.append((f"{label_prefix} {rf.name}", atype, rf.name, rf, "image/tiff", 300, False))

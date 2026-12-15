@@ -1,0 +1,14 @@
+[general]
+name=Kabelik GeoDataCloud Publisher
+qgisMinimumVersion=3.22
+description=Pre-optimize and publish QGIS layers (COG + Raster PMTiles, Styled GeoJSON + Vector PMTiles, and OGC 3D Tiles LiDAR) directly to Kabelik GeoDataCloud (lidar.kabelik.at).
+version=1.0.0
+author=Kabelik GmbH
+email=info@kabelik.at
+about=One-click publishing from QGIS to Kabelik GeoDataCloud. Converts rasters to Cloud-Optimized GeoTIFFs and WebP PMTiles, exports vector layers with QGIS symbology to WGS84 GeoJSON and Vector PMTiles, and uploads LAS/LAZ point clouds with parallel resumable streaming.
+tracker=https://lidar.kabelik.at
+repository=https://github.com/bkabelik/lidar-workbench
+tags=cloud,3dtiles,pmtiles,cog,lidar,orthophoto,geodatacloud,publish
+category=Web
+experimental=False
+deprecated=False

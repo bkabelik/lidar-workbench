@@ -518,6 +518,252 @@ def merge_and_export_cog(
 
 
 # =============================================================================
+# 2b. RASTER PMTILES v3 EXPORTER (256x256 WEBP PYRAMIDS FOR 60 FPS STREAMING)
+# =============================================================================
+
+_TERRAIN_STOPS = np.array([
+    [0.00, 34, 120, 34],
+    [0.22, 120, 185, 60],
+    [0.48, 230, 215, 140],
+    [0.70, 180, 110, 50],
+    [0.86, 120, 70, 35],
+    [0.95, 175, 180, 185],
+    [1.00, 255, 255, 255],
+], dtype=np.float32)
+
+
+def _apply_terrain_ramp(arr: np.ndarray, vmin: float, vmax: float, valid: np.ndarray) -> np.ndarray:
+    """Map single-band elevation array to 256x256x4 RGBA uint8 with hypsometric terrain ramp."""
+    h, w = arr.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    if not np.any(valid):
+        return rgba
+    span = max(1e-3, vmax - vmin)
+    t = np.clip((arr[valid].astype(np.float32) - vmin) / span, 0.0, 1.0)
+    r = np.interp(t, _TERRAIN_STOPS[:, 0], _TERRAIN_STOPS[:, 1]).astype(np.uint8)
+    g = np.interp(t, _TERRAIN_STOPS[:, 0], _TERRAIN_STOPS[:, 2]).astype(np.uint8)
+    b = np.interp(t, _TERRAIN_STOPS[:, 0], _TERRAIN_STOPS[:, 3]).astype(np.uint8)
+    rgba[valid, 0] = r
+    rgba[valid, 1] = g
+    rgba[valid, 2] = b
+    rgba[valid, 3] = 255
+    return rgba
+
+
+def export_raster_pmtiles(
+    src_path: Path,
+    dst_pmtiles: Path,
+    fallback_crs: Optional[str] = None,
+    mode: str = "auto",
+    min_zoom: Optional[int] = None,
+    max_zoom: Optional[int] = None,
+    webp_quality: int = 85,
+    max_tiles_total: int = 12_000,
+) -> Optional[Path]:
+    """
+    Build a standards-compliant PMTiles v3 WebP raster pyramid archive (tile_type=4 WebP,
+    tile_compression=1 NONE) from a GeoTIFF (Orthophoto, DTM, DSM, or Hillshade) so
+    MapLibre & Cesium stream it directly from the storage node via HTTP Range requests.
+    """
+    import io
+    import rasterio
+    from PIL import Image
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_bounds as transform_from_bounds
+    from rasterio.vrt import WarpedVRT
+
+    src_path = Path(src_path)
+    if not src_path.is_file():
+        return None
+
+    low_name = src_path.name.lower()
+    if mode == "auto":
+        if "hillshade" in low_name or "_shd" in low_name or "shaded" in low_name:
+            mode = "hillshade"
+        elif any(k in low_name for k in ("dtm", "dsm", "dem", "chm")):
+            mode = "elevation"
+        else:
+            mode = "rgb"
+
+    ORIGIN_SHIFT = 20037508.342789244
+
+    def _merc_to_lonlat(mx: float, my: float) -> Tuple[float, float]:
+        lon = (mx / ORIGIN_SHIFT) * 180.0
+        lat = (180.0 / math.pi) * (2.0 * math.atan(math.exp((my / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
+        return lon, lat
+
+    try:
+        with rasterio.open(src_path) as src:
+            vrt_kwargs: dict = {"crs": "EPSG:3857", "resampling": Resampling.bilinear}
+            if src.crs is None and fallback_crs:
+                vrt_kwargs["src_crs"] = fallback_crs
+            with WarpedVRT(src, **vrt_kwargs) as vrt:
+                left, bottom, right, top = vrt.bounds
+                if right <= left or top <= bottom:
+                    return None
+                lon_min, lat_min = _merc_to_lonlat(left, bottom)
+                lon_max, lat_max = _merc_to_lonlat(right, top)
+
+                # Estimate native Web Mercator zoom from pixel size
+                gsd_m = max(0.02, min(abs(vrt.res[0]), abs(vrt.res[1])))
+                nat_z = int(round(math.log2(156543.03392804097 / gsd_m)))
+                z_max = max_zoom if max_zoom is not None else max(13, min(19, nat_z))
+                z_min = min_zoom if min_zoom is not None else max(10, z_max - 5)
+
+                # Precompute robust elevation stretch for single-band DTM/DSM
+                vmin, vmax = 0.0, 255.0
+                nodata = vrt.nodata
+                is_rgb = (vrt.count >= 3 and mode == "rgb")
+                if not is_rgb and mode == "elevation":
+                    ov = vrt.read(1, out_shape=(min(512, vrt.height), min(512, vrt.width))).astype(np.float32)
+                    m = np.isfinite(ov)
+                    if nodata is not None:
+                        m &= (ov != nodata)
+                    m &= (ov > -5000.0) & (ov < 9000.0)
+                    if np.any(m):
+                        vmin = float(np.percentile(ov[m], 2.0))
+                        vmax = float(np.percentile(ov[m], 98.0))
+                        if vmax <= vmin:
+                            vmax = vmin + 1.0
+
+                tiles_dict: Dict[int, bytes] = {}
+                for z in range(z_min, z_max + 1):
+                    n_tiles = 1 << z
+                    tile_span = (2.0 * ORIGIN_SHIFT) / n_tiles
+                    tx0 = max(0, min(n_tiles - 1, int(math.floor((left + ORIGIN_SHIFT) / tile_span))))
+                    tx1 = max(0, min(n_tiles - 1, int(math.floor((right + ORIGIN_SHIFT) / tile_span))))
+                    ty0 = max(0, min(n_tiles - 1, int(math.floor((ORIGIN_SHIFT - top) / tile_span))))
+                    ty1 = max(0, min(n_tiles - 1, int(math.floor((ORIGIN_SHIFT - bottom) / tile_span))))
+
+                    # Prevent runaway tile explosion on huge multi-cm mosaics
+                    if len(tiles_dict) + (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > max_tiles_total:
+                        z_max = z - 1
+                        break
+
+                    for tx in range(tx0, tx1 + 1):
+                        minx = -ORIGIN_SHIFT + tx * tile_span
+                        maxx = minx + tile_span
+                        for ty in range(ty0, ty1 + 1):
+                            maxy = ORIGIN_SHIFT - ty * tile_span
+                            miny = maxy - tile_span
+                            tile_tf = transform_from_bounds(minx, miny, maxx, maxy, 256, 256)
+                            tile_vrt_kw = {
+                                "crs": "EPSG:3857",
+                                "transform": tile_tf,
+                                "width": 256,
+                                "height": 256,
+                                "resampling": Resampling.bilinear,
+                            }
+                            if src.crs is None and fallback_crs:
+                                tile_vrt_kw["src_crs"] = fallback_crs
+                            with WarpedVRT(src, **tile_vrt_kw) as tvrt:
+                                if is_rgb:
+                                    bands = tvrt.read([1, 2, 3] if tvrt.count == 3 else [1, 2, 3, 4])
+                                    if bands.dtype != np.uint8:
+                                        bands = np.clip(bands, 0, 255).astype(np.uint8)
+                                    if bands.shape[0] == 4:
+                                        rgba = np.transpose(bands, (1, 2, 0))
+                                    else:
+                                        alpha = np.where((bands[0] > 0) | (bands[1] > 0) | (bands[2] > 0), 255, 0).astype(np.uint8)
+                                        rgba = np.dstack((bands[0], bands[1], bands[2], alpha))
+                                else:
+                                    b1 = tvrt.read(1)
+                                    valid = np.isfinite(b1)
+                                    if nodata is not None:
+                                        valid &= (b1 != nodata)
+                                    else:
+                                        valid &= (b1 != 0)
+                                    if mode == "hillshade" or b1.dtype == np.uint8:
+                                        valid &= (b1 > 0)
+                                        g8 = np.clip(b1, 0, 255).astype(np.uint8)
+                                        rgba = np.zeros((256, 256, 4), dtype=np.uint8)
+                                        rgba[valid, 0] = g8[valid]
+                                        rgba[valid, 1] = g8[valid]
+                                        rgba[valid, 2] = g8[valid]
+                                        rgba[valid, 3] = 255
+                                    else:
+                                        valid &= (b1 > -5000.0) & (b1 < 9000.0)
+                                        rgba = _apply_terrain_ramp(b1, vmin, vmax, valid)
+
+                            if not np.any(rgba[..., 3] > 0):
+                                continue
+
+                            buf = io.BytesIO()
+                            Image.fromarray(rgba, mode="RGBA").save(buf, format="WEBP", quality=webp_quality, method=4)
+                            tid = _zxy_to_pmtiles_id(z, tx, ty)
+                            tiles_dict[tid] = buf.getvalue()
+
+        if not tiles_dict:
+            return None
+
+        sorted_tids = sorted(tiles_dict.keys())
+        tile_data = bytearray()
+        dir_entries: List[Tuple[int, int, int, int]] = []
+        for tid in sorted_tids:
+            blob = tiles_dict[tid]
+            offset = len(tile_data)
+            tile_data += blob
+            dir_entries.append((tid, offset, len(blob), 1))
+
+        root_dir_gz = gzip.compress(_encode_pmtiles_directory(dir_entries), compresslevel=6)
+        meta_obj = {"name": dst_pmtiles.stem, "format": "webp", "type": "overlay"}
+        meta_gz = gzip.compress(json.dumps(meta_obj, separators=(",", ":")).encode("utf-8"), compresslevel=6)
+
+        root_dir_offset = 127
+        root_dir_len = len(root_dir_gz)
+        meta_offset = root_dir_offset + root_dir_len
+        meta_len = len(meta_gz)
+        leaf_offset = meta_offset + meta_len
+        tile_data_offset = leaf_offset
+        tile_data_len = len(tile_data)
+
+        cx = (lon_min + lon_max) * 0.5
+        cy = (lat_min + lat_max) * 0.5
+        cz = min(z_max, max(z_min, (z_min + z_max) // 2))
+
+        header = struct.pack(
+            "<7sBQQQQQQQQQQQBBBBBBiiiiBii",
+            b"PMTiles",
+            3,
+            root_dir_offset,
+            root_dir_len,
+            meta_offset,
+            meta_len,
+            leaf_offset,
+            0,
+            tile_data_offset,
+            tile_data_len,
+            len(sorted_tids),
+            len(sorted_tids),
+            len(sorted_tids),
+            1,   # clustered
+            2,   # internal_compression = gzip
+            1,   # tile_compression = NONE (WebP already compressed)
+            4,   # tile_type = WEBP
+            z_min,
+            max(z_min, z_max),
+            int(round(lon_min * 1e7)),
+            int(round(lat_min * 1e7)),
+            int(round(lon_max * 1e7)),
+            int(round(lat_max * 1e7)),
+            cz,
+            int(round(cx * 1e7)),
+            int(round(cy * 1e7)),
+        )
+        dst_pmtiles = Path(dst_pmtiles)
+        dst_pmtiles.parent.mkdir(parents=True, exist_ok=True)
+        with open(dst_pmtiles, "wb") as fout:
+            fout.write(header)
+            fout.write(root_dir_gz)
+            fout.write(meta_gz)
+            fout.write(tile_data)
+        return dst_pmtiles
+    except Exception as exc:
+        logger.warning("Raster PMTiles export failed for %s: %s", src_path.name, exc)
+        return None
+
+
+# =============================================================================
 # 3. PURE-PYTHON VECTOR PMTILES v3 + MVT 2.1 PROTOBUF ENCODER
 # =============================================================================
 
