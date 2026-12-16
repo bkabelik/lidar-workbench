@@ -215,11 +215,11 @@ def read_vector_to_wgs84_geojson(
 
                 # Inject QGIS styling properties
                 props["_layer"] = layer_name
-                props["stroke"] = style["stroke"]
-                props["stroke-width"] = style["stroke-width"]
-                props["stroke-opacity"] = style["stroke-opacity"]
-                props["fill"] = style["fill"]
-                props["fill-opacity"] = style["fill-opacity"]
+                props.setdefault("stroke", style.get("stroke", "#ef4444"))
+                props.setdefault("stroke-width", style.get("stroke-width", 2.0))
+                props.setdefault("stroke-opacity", style.get("stroke-opacity", 1.0))
+                props.setdefault("fill", style.get("fill", style.get("stroke", "#38bdf8")))
+                props.setdefault("fill-opacity", style.get("fill-opacity", 0.35))
 
                 # Transform coordinates to WGS84 if needed
                 if transformer:
@@ -243,11 +243,11 @@ def read_vector_to_wgs84_geojson(
                 geom = rf.get("geometry", {})
                 props = rf.get("properties", {}) or {}
                 props["_layer"] = layer_name
-                props["stroke"] = style["stroke"]
-                props["stroke-width"] = style["stroke-width"]
-                props["stroke-opacity"] = style["stroke-opacity"]
-                props["fill"] = style["fill"]
-                props["fill-opacity"] = style["fill-opacity"]
+                props.setdefault("stroke", style.get("stroke", "#ef4444"))
+                props.setdefault("stroke-width", style.get("stroke-width", 2.0))
+                props.setdefault("stroke-opacity", style.get("stroke-opacity", 1.0))
+                props.setdefault("fill", style.get("fill", style.get("stroke", "#38bdf8")))
+                props.setdefault("fill-opacity", style.get("fill-opacity", 0.35))
 
                 if transformer:
                     geom = _transform_geom_coords(geom, transformer)
