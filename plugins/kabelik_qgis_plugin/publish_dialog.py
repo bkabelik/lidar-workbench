@@ -445,9 +445,10 @@ class KabelikPublishDialog(QDialog):
                         cog_path = convert_raster_to_cog_gdal(src_file, tmp_dir / f"{safe_stem}.tif")
                         if cog_path:
                             upload_tasks.append((f"COG {safe_stem}.tif", atype, tfolder, f"{safe_stem}.tif", cog_path, "image/tiff"))
-                        pm_path = export_raster_pmtiles_gdal(cog_path or src_file, tmp_dir / f"{safe_stem}.pmtiles")
+                        pm_stem = safe_stem if any(k in safe_stem.lower() for k in ("dsm", "dtm", "dem", "chm", "hillshade", "_shd", "shaded", "ortho", "raster")) else f"raster_{safe_stem}"
+                        pm_path = export_raster_pmtiles_gdal(cog_path or src_file, tmp_dir / f"{pm_stem}.pmtiles")
                         if pm_path:
-                            upload_tasks.append((f"PMTiles {safe_stem}.pmtiles", atype, tfolder, f"{safe_stem}.pmtiles", pm_path, "application/octet-stream"))
+                            upload_tasks.append((f"PMTiles {pm_stem}.pmtiles", atype, tfolder, f"{pm_stem}.pmtiles", pm_path, "application/octet-stream"))
                     else:
                         upload_tasks.append((src_file.name, atype, tfolder, src_file.name, src_file, "image/tiff"))
 

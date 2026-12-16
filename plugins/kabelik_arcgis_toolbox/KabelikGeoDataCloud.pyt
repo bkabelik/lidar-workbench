@@ -219,9 +219,10 @@ class PublishToGeoDataCloud:
 
                 if cog_out.is_file():
                     upload_tasks.append((f"COG {safe_stem}.tif", atype, tfolder, f"{safe_stem}.tif", cog_out, "image/tiff"))
-                    pm_r = export_raster_pmtiles_gdal(cog_out, tmp_dir / f"{safe_stem}.pmtiles")
+                    pm_stem = safe_stem if any(k in safe_stem.lower() for k in ("dsm", "dtm", "dem", "chm", "hillshade", "_shd", "shaded", "ortho", "raster")) else f"raster_{safe_stem}"
+                    pm_r = export_raster_pmtiles_gdal(cog_out, tmp_dir / f"{pm_stem}.pmtiles")
                     if pm_r and pm_r.is_file():
-                        upload_tasks.append((f"PMTiles {safe_stem}.pmtiles", atype, tfolder, f"{safe_stem}.pmtiles", pm_r, "application/octet-stream"))
+                        upload_tasks.append((f"PMTiles {pm_stem}.pmtiles", atype, tfolder, f"{pm_stem}.pmtiles", pm_r, "application/octet-stream"))
 
             # 2. Vectors (only rebuild & upload changed ones)
             for idx, v_item in enumerate(vectors_raw):
