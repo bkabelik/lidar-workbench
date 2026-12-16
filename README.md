@@ -16,24 +16,21 @@ Merbotogasse 58D, 2700 Wiener Neustadt, Austria · [office@kabelik.at](mailto:of
 
 Built with PySide6, Open3D, laspy, NumPy/SciPy, and [Pointcept](https://github.com/bkabelik/PointceptALS.git).
 
-## Cloud Portal &amp; WebGIS
+[![Download LiDAR Workbench](https://img.shields.io/badge/Download-LiDAR_Workbench_(Windows)-0284c7?style=for-the-badge&logo=windows&logoColor=white)](https://lidar.kabelik.at/static/downloads/LiDAR_Workbench_Setup_v1.0_RTX30_40_50.exe)
 [![LiDAR Cloud Portal](https://img.shields.io/badge/Cloud_Portal-lidar.kabelik.at-1a73e8?style=for-the-badge&logo=googlecloud&logoColor=white)](https://lidar.kabelik.at/)
-[![Download GIS Plugins Installer](https://img.shields.io/badge/Download-QGIS_%26_ArcGIS_Plugins_Setup-16a34a?style=for-the-badge&logo=qgis&logoColor=white)](https://lidar.kabelik.at/static/downloads/Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe)
-
-Publish, delta-sync, and download GIS projects directly between **QGIS 3 / ArcGIS Pro** and **lidar.kabelik.at**:
-- **GIS Plugins Windows Setup (~2 MB, auto-detects QGIS 3 & ArcGIS Pro):** [Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe](https://lidar.kabelik.at/static/downloads/Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe)
-- **QGIS 3 Plugin (Direct ZIP — Windows/Linux/macOS):** [kabelik_qgis_plugin_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_qgis_plugin_v1.0.zip)
-- **ArcGIS Pro Python Toolbox (Direct ZIP):** [kabelik_arcgis_toolbox_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_arcgis_toolbox_v1.0.zip)
-
-## Video Tutorials:  
-[![Watch on YouTube](https://img.shields.io/badge/YouTube-Course_Playlist-red?style=for-the-badge&logo=youtube)](https://www.youtube.com/playlist?list=PLG8LnhTJkPGI)
+[![Download GIS Plugins](https://img.shields.io/badge/GIS_Plugins-QGIS_%26_ArcGIS_Pro-16a34a?style=for-the-badge&logo=qgis&logoColor=white)](https://lidar.kabelik.at/static/downloads/Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe)
+[![Watch on YouTube](https://img.shields.io/badge/YouTube-Tutorials-red?style=for-the-badge&logo=youtube)](https://www.youtube.com/playlist?list=PLG8LnhTJkPGI)
 
 ## Download (Windows Standalone)
-[![Download Windows Installer](https://img.shields.io/badge/Download-LiDAR_Workbench_Setup_(64--bit)-0284c7?style=for-the-badge&logo=windows&logoColor=white)](https://lidar.kabelik.at/static/downloads/LiDAR_Workbench_Setup_v1.0_RTX30_40_50.exe)
-
 Pre-built standalone Windows setup supporting NVIDIA RTX 30, RTX 40, and RTX 50 (Blackwell) Series GPUs:
 - **Direct Download:** [LiDAR_Workbench_Setup_v1.0_RTX30_40_50.exe](https://lidar.kabelik.at/static/downloads/LiDAR_Workbench_Setup_v1.0_RTX30_40_50.exe) *(auto-detects QGIS 3 & ArcGIS Pro and offers optional plugin installation)*
 - **Features included:** Self-contained executable, Pointcept deep-learning classification, Adaptive Auto-Filter, 9 derived engineering products, 2D/3D QC & profile editors, Water Surface Modeler (WSM), QGIS/ArcGIS bidirectional cloud sync plugins, and automatic peer-to-peer compute worker. No prior Python or manual CUDA compilation required.
+
+## Cloud Portal &amp; WebGIS (incl. QGIS &amp; ArcGIS Pro Plugins)
+Stream, share, and sync 3D point clouds, rasters, vector products, and FMV video on **[lidar.kabelik.at](https://lidar.kabelik.at/)**:
+- **GIS Plugins Windows Setup (~2 MB, auto-detects QGIS 3 & ArcGIS Pro):** [Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe](https://lidar.kabelik.at/static/downloads/Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe)
+- **QGIS 3 Plugin (Direct ZIP — Windows/Linux/macOS):** [kabelik_qgis_plugin_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_qgis_plugin_v1.0.zip)
+- **ArcGIS Pro Python Toolbox (Direct ZIP):** [kabelik_arcgis_toolbox_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_arcgis_toolbox_v1.0.zip)
 
 ---
 
