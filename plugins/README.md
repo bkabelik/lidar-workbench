@@ -1,5 +1,10 @@
 # Kabelik GeoDataCloud — QGIS & ArcGIS Pro Plugins (Bidirectional Cloud Sync)
 
+### Direct Downloads
+- **Windows Setup Installer (QGIS 3 + ArcGIS Pro, auto-detects installed GIS):** [Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe](https://lidar.kabelik.at/static/downloads/Kabelik_GeoDataCloud_GIS_Plugins_Setup_v1.0.exe)
+- **QGIS 3 Plugin ZIP (Windows / Linux / macOS — *Plugins → Install from ZIP*):** [kabelik_qgis_plugin_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_qgis_plugin_v1.0.zip)
+- **ArcGIS Pro Python Toolbox ZIP:** [kabelik_arcgis_toolbox_v1.0.zip](https://lidar.kabelik.at/static/downloads/kabelik_arcgis_toolbox_v1.0.zip)
+
 Work on GIS projects like a true cloud workspace with **Kabelik GeoDataCloud** (`https://lidar.kabelik.at`):
 
 - **Publish & Delta Sync**: Uploads the project file (`.qgz`/`.qgs` or `.aprx`), raw source layers (`source_data/`), and `sync/project_sync_manifest.json` alongside web-optimized streaming layers.
