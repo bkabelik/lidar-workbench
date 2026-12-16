@@ -55,6 +55,9 @@ Source: "plugins\kabelik_arcgis_toolbox\*"; DestDir: "{userdocs}\ArcGIS\Toolboxe
 Name: "{group}\GIS Plugins Guide"; Filename: "{app}\README.md"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
+[INI]
+Filename: "{userappdata}\QGIS\QGIS3\profiles\default\QGIS\QGIS3.ini"; Section: "PythonPlugins"; Key: "kabelik_qgis_plugin"; String: "true"; Tasks: install_qgis_plugin
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\QGIS\QGIS3\profiles\default\python\plugins\kabelik_qgis_plugin"
 Type: filesandordirs; Name: "{userdocs}\ArcGIS\Toolboxes\KabelikGeoDataCloud"

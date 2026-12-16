@@ -62,6 +62,9 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
+[INI]
+Filename: "{userappdata}\QGIS\QGIS3\profiles\default\QGIS\QGIS3.ini"; Section: "PythonPlugins"; Key: "kabelik_qgis_plugin"; String: "true"; Tasks: install_qgis_plugin
+
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
