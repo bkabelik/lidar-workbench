@@ -1,25 +1,33 @@
-# Kabelik GeoDataCloud — QGIS & ArcGIS Pro Plugins
+# Kabelik GeoDataCloud — QGIS & ArcGIS Pro Plugins (Bidirectional Cloud Sync)
 
-Pre-optimize and publish GIS projects directly to **Kabelik GeoDataCloud** (`https://lidar.kabelik.at`) with zero server CPU overhead:
+Work on GIS projects like a true cloud workspace with **Kabelik GeoDataCloud** (`https://lidar.kabelik.at`):
 
-- **Rasters (Orthophoto / DTM / DSM / Hillshade):** Converted locally to **Cloud-Optimized GeoTIFF (COG)** + **WebP `.pmtiles`** (60 FPS HTTP Range streaming).
-- **Vectors:** Exported to **WGS84 `.geojson`** (preserving QGIS symbology) + **Vector `.pmtiles`** (MVT 2.1 with zoom-level simplification).
-- **Point Clouds (`.las`/`.laz`):** Uploaded in parallel (8 streams, auto-retry) and automatically indexed into Full-Res OGC 3D Tiles.
+- **Publish & Delta Sync**: Uploads the project file (`.qgz`/`.qgs` or `.aprx`), raw source layers (`source_data/`), and `sync/project_sync_manifest.json` alongside web-optimized streaming layers.
+- **Check Changes (Diff)**: Compares local SHA-256 hashes against the cloud manifest and tells you exactly which files are **New**, **Modified**, or **Unchanged** — skipping unchanged layers and only rebuilding COG / `.pmtiles` / GeoJSON / 3D Tiles for what actually changed!
+- **Download & Open Locally**: Pulls any cloud project + its source layers into a local workspace (skipping files already up-to-date) and opens it directly in QGIS or ArcGIS Pro.
 
 ---
 
 ## 1. QGIS 3.x Plugin (`kabelik_qgis_plugin/`)
 
 ### Install
-1. Zip the `kabelik_qgis_plugin/` folder into `kabelik_qgis_plugin.zip` (or copy the folder directly into `%APPDATA%\QGIS\QGIS3\profiles\default\python\plugins\`).
-2. In QGIS: **Plugins → Manage and Install Plugins → Install from ZIP** (or enable **Kabelik GeoDataCloud Publisher** under Installed).
-3. Click **Web → Kabelik GeoDataCloud → Publish to Kabelik GeoDataCloud** (or the toolbar button).
+- **Automatic**: Installed automatically by the LiDAR Workbench Windows Setup when QGIS 3 is detected.
+- **Manual**: Zip `kabelik_qgis_plugin/` and install via **Plugins → Manage and Install Plugins → Install from ZIP** (or copy into `%APPDATA%\QGIS\QGIS3\profiles\default\python\plugins\`).
+
+### Usage
+Open **Web → Kabelik GeoDataCloud → Publish to Kabelik GeoDataCloud**:
+- **☁️ Publish / Sync Changes tab**: Click **🔍 Check Changes** to inspect deltas, then **☁️ Sync / Publish Changes to Cloud** to upload only modified files and rebuild their web layers.
+- **⬇️ Download & Open Cloud Project tab**: Click **🔄 Refresh Cloud Projects**, pick a project and local folder, and click **⬇️ Download / Update Local Project & Open**.
 
 ---
 
 ## 2. ArcGIS Pro Python Toolbox (`kabelik_arcgis_toolbox/`)
 
 ### Install
-1. In ArcGIS Pro, open the **Catalog** pane.
-2. Right-click **Toolboxes → Add Toolbox** and select `KabelikGeoDataCloud.pyt`.
-3. Double-click **Publish to Kabelik GeoDataCloud**, select your open Raster/Vector layers (and optional LAS/LAZ folder), enter your account & project name, and click **Run**.
+- **Automatic**: Installed automatically into `Documents\ArcGIS\Toolboxes\KabelikGeoDataCloud\` by the LiDAR Workbench Windows Setup when ArcGIS Pro is detected.
+- **Manual**: In ArcGIS Pro **Catalog → Toolboxes → Add Toolbox → `KabelikGeoDataCloud.pyt`**.
+
+### Tools Included
+1. **Publish / Sync Changes to Kabelik GeoDataCloud** — delta-syncs `.aprx` + changed layers + rebuilt COG/PMTiles/GeoJSON.
+2. **Check Cloud Sync Changes (Dry Run)** — lists New / Modified / Unchanged files before uploading.
+3. **Download Cloud Project to Local Workspace** — downloads `.aprx` + `source_data/` (skipping unchanged files).

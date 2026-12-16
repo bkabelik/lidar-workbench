@@ -7,6 +7,7 @@ Zero exotic dependencies: pure-Python PMTiles v3 (MVT 2.1 + WebP) + optional GDA
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import math
@@ -17,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote as _url_quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -634,3 +636,208 @@ class GeoDataCloudClient:
                 if progress_cb:
                     progress_cb(done, total, f"{'Uploaded' if err is None else 'Failed'} {done}/{total}: {label}")
         return ok, failed
+
+    # ── Bidirectional Cloud Project Sync & Download ──────────────────────
+
+    def list_projects(self) -> List[dict]:
+        """List all cloud projects accessible to the logged-in user."""
+        resp = self.session.get(
+            f"{self.server_url}/api/v1/projects/",
+            headers=self._auth_headers(),
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+    def find_project_by_name(self, project_name: str) -> Optional[dict]:
+        """Return existing cloud project dict matching project_name (case-insensitive), or None."""
+        target = project_name.strip().lower()
+        try:
+            for p in self.list_projects():
+                if str(p.get("project_name", "")).strip().lower() == target:
+                    return p
+        except Exception:
+            pass
+        return None
+
+    def _candidate_asset_urls(self, project: dict, rel_path: str) -> List[str]:
+        pid = project.get("id") or project.get("project_id")
+        clean = rel_path.replace("\\", "/").lstrip("/")
+        q = _url_quote(clean, safe="/")
+        urls: List[str] = []
+        node = (project.get("storage_node_url") or "").strip().rstrip("/")
+        if node:
+            urls.append(f"{node}/assets/{pid}/{q}")
+        urls.append(f"{self.server_url}/api/v1/projects/{pid}/assets/{q}")
+        return urls
+
+    def fetch_sync_manifest(self, project: Optional[dict]) -> dict:
+        """Download sync/project_sync_manifest.json from a cloud project (empty dict if new)."""
+        empty = {"version": 1, "project_type": "", "project_file_rel": "", "files": {}}
+        if not project:
+            return empty
+        for url in self._candidate_asset_urls(project, "sync/project_sync_manifest.json"):
+            try:
+                headers = {} if (":9000" in url) else self._auth_headers()
+                r = self.session.get(url, headers=headers, timeout=15)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and isinstance(data.get("files"), dict):
+                        return data
+            except Exception:
+                continue
+        return empty
+
+    def download_cloud_project(
+        self,
+        project: dict,
+        dest_dir: Path,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    ) -> dict:
+        """
+        Download a cloud GIS project (.qgz/.qgs/.aprx + all source_data layers) into dest_dir,
+        skipping files that already match the cloud SHA-256 locally.
+        """
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        manifest = self.fetch_sync_manifest(project)
+        files_map: dict = manifest.get("files") or {}
+        if not files_map:
+            return {
+                "success": False,
+                "error": "No sync manifest found in this cloud project yet. Publish it from QGIS/ArcGIS first.",
+                "project_file": None,
+                "downloaded": 0,
+                "skipped": 0,
+                "failed": [],
+            }
+
+        items = list(files_map.items())
+        total = len(items)
+        downloaded = 0
+        skipped = 0
+        failed: List[Tuple[str, str]] = []
+
+        def _dl_one(entry_tuple):
+            local_rel, meta = entry_tuple
+            cloud_rel = meta.get("cloud_rel") or local_rel
+            expected_sha = meta.get("sha256", "")
+            dst_path = (dest_dir / local_rel).resolve()
+            if not str(dst_path).startswith(str(dest_dir.resolve())):
+                return ("failed", local_rel, "Unsafe relative path")
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if dst_path.is_file() and expected_sha and compute_file_sha256(dst_path) == expected_sha:
+                return ("skipped", local_rel, None)
+
+            last_err = "Not found on server or storage node"
+            for url in self._candidate_asset_urls(project, cloud_rel):
+                headers = {} if (":9000" in url) else self._auth_headers()
+                try:
+                    with self.session.get(url, headers=headers, stream=True, timeout=180) as r:
+                        if r.status_code != 200:
+                            last_err = f"HTTP {r.status_code}"
+                            continue
+                        tmp_p = dst_path.with_suffix(dst_path.suffix + ".part")
+                        with open(tmp_p, "wb", buffering=4 * 1024 * 1024) as fout:
+                            for chunk in r.iter_content(chunk_size=1024 * 512):
+                                if chunk:
+                                    fout.write(chunk)
+                        tmp_p.replace(dst_path)
+                        return ("downloaded", local_rel, None)
+                except Exception as exc:
+                    last_err = str(exc)
+            return ("failed", local_rel, last_err)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=min(6, max(1, total))) as pool:
+            for kind, rel, err in pool.map(_dl_one, items):
+                done += 1
+                if kind == "downloaded":
+                    downloaded += 1
+                elif kind == "skipped":
+                    skipped += 1
+                else:
+                    failed.append((rel, str(err)))
+                if progress_cb:
+                    progress_cb(done, total, f"{kind.capitalize()} {done}/{total}: {rel}")
+
+        proj_rel = manifest.get("project_file_rel", "")
+        proj_file = (dest_dir / proj_rel) if proj_rel else None
+        if proj_file and not proj_file.is_file():
+            proj_file = None
+
+        return {
+            "success": len(failed) == 0,
+            "project_file": proj_file,
+            "manifest": manifest,
+            "downloaded": downloaded,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Fast streaming SHA-256 hash of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb", buffering=4 * 1024 * 1024) as fh:
+        while True:
+            buf = fh.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def diff_local_vs_manifest(
+    local_files: Dict[str, Path],
+    remote_manifest: dict,
+) -> dict:
+    """
+    Compare local project files ({local_rel: Path}) against cloud sync manifest.
+    Returns:
+      {
+        "new": [local_rel, ...],
+        "modified": [local_rel, ...],
+        "unchanged": [local_rel, ...],
+        "hashes": {local_rel: {"size": int, "mtime": int, "sha256": str}},
+      }
+    """
+    remote_files = (remote_manifest or {}).get("files") or {}
+    new_list: List[str] = []
+    mod_list: List[str] = []
+    unchanged_list: List[str] = []
+    hashes: Dict[str, dict] = {}
+
+    for rel, fp in local_files.items():
+        if not fp.is_file():
+            continue
+        st = fp.stat()
+        size = int(st.st_size)
+        mtime = int(st.st_mtime)
+        rem = remote_files.get(rel)
+        if rem is None:
+            sha = compute_file_sha256(fp)
+            hashes[rel] = {"size": size, "mtime": mtime, "sha256": sha}
+            new_list.append(rel)
+            continue
+
+        # Fast path: identical size + mtime -> unchanged without re-hashing
+        if int(rem.get("size", -1)) == size and int(rem.get("mtime", -1)) == mtime and rem.get("sha256"):
+            hashes[rel] = {"size": size, "mtime": mtime, "sha256": rem["sha256"]}
+            unchanged_list.append(rel)
+            continue
+
+        sha = compute_file_sha256(fp)
+        hashes[rel] = {"size": size, "mtime": mtime, "sha256": sha}
+        if sha == rem.get("sha256"):
+            unchanged_list.append(rel)
+        else:
+            mod_list.append(rel)
+
+    return {
+        "new": new_list,
+        "modified": mod_list,
+        "unchanged": unchanged_list,
+        "hashes": hashes,
+    }
