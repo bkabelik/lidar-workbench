@@ -526,8 +526,9 @@ class _ApplyAdjustmentWorker(QThread):
 
                 return (tid, bbox, n_pts_out)
 
-            # Cap at 2 workers so 20M+ point tiles never exhaust Windows RAM simultaneously
-            n_workers = min(2, max(1, os.cpu_count() or 1), n_tiles)
+            # Run Apply sequentially in this QThread (disk I/O already saturates at 1 stream on
+            # 20M+ point LAS tiles and avoids any OpenBLAS/laspy multi-thread contention).
+            n_workers = 1
             done_cnt = 0
             try:
                 with ThreadPoolExecutor(max_workers=n_workers) as pool:

@@ -18,6 +18,12 @@ import argparse
 import logging
 import sys
 import os
+# Prevent Windows OpenBLAS/MKL threadpool 0xc0000005 access violations when NumPy/SciPy
+# are called concurrently from ThreadPoolExecutor workers (we parallelize at the tile level).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 if "__EGL_VENDOR_LIBRARY_DIRS" not in os.environ and "EGL_VENDOR_LIBRARY_DIRS" not in os.environ:
     for _egl_dir in ("/usr/lib/x86_64-linux-gnu/GL/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d"):
         if os.path.isdir(_egl_dir):
