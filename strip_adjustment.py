@@ -456,6 +456,12 @@ class StripAdjustmentSolver:
             A[i, ib * 3 : ib * 3 + 3] = -ts.normal_b
             b[i] = -ts.residual
 
+        # Count tie-surface support per strip (under-observed strips stay at 0)
+        strip_tie_counts = np.zeros(n_strips, dtype=np.int32)
+        for ts in valid_ties:
+            strip_tie_counts[self.strip_idx_map[ts.strip_a]] += 1
+            strip_tie_counts[self.strip_idx_map[ts.strip_b]] += 1
+
         # Fix the reference strip to 0 with high weight
         ref_idx = self.strip_idx_map[self.ref_strip_id]
         fix_A = np.zeros((3, n_params), dtype=np.float64)
@@ -463,21 +469,39 @@ class StripAdjustmentSolver:
             fix_A[k, ref_idx * 3 + k] = 1e4
         fix_b = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-        # Regularization (small ridge penalty to prevent singular horizontal drift)
-        ridge = 1e-2
-        reg_A = np.eye(n_params, dtype=np.float64) * ridge
+        # Anisotropic Tikhonov regularization: stronger XY damping prevents horizontal
+        # drift on flat/valley terrain where normals are mostly vertical.
+        reg_diag = np.empty(n_params, dtype=np.float64)
+        for idx in range(n_strips):
+            weak = strip_tie_counts[idx] < 15
+            reg_diag[idx * 3 + 0] = 1e3 if weak else 0.35
+            reg_diag[idx * 3 + 1] = 1e3 if weak else 0.35
+            reg_diag[idx * 3 + 2] = 1e3 if weak else 0.05
+        reg_A = np.diag(reg_diag)
         reg_b = np.zeros(n_params, dtype=np.float64)
 
-        A_full = np.vstack((A, fix_A, reg_A))
-        b_full = np.concatenate((b, fix_b, reg_b))
-
-        solution, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
+        # Huber IRLS (3 iterations) rejects canopy / water / bank outlier tie-surfaces
+        huber_delta = 0.08
+        weights = np.ones(n_ties, dtype=np.float64)
+        solution = np.zeros(n_params, dtype=np.float64)
+        for _ in range(3):
+            sw = np.sqrt(weights)
+            A_w = A * sw[:, None]
+            b_w = b * sw
+            A_full = np.vstack((A_w, fix_A, reg_A))
+            b_full = np.concatenate((b_w, fix_b, reg_b))
+            solution, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
+            res = np.abs(A @ solution - b)
+            weights = np.where(res <= huber_delta, 1.0, huber_delta / np.maximum(res, 1e-6))
 
         results = {}
         for sid, idx in self.strip_idx_map.items():
-            dx = float(solution[idx * 3 + 0])
-            dy = float(solution[idx * 3 + 1])
-            dz = float(solution[idx * 3 + 2])
+            if strip_tie_counts[idx] < 15:
+                results[sid] = (0.0, 0.0, 0.0)
+                continue
+            dx = float(np.clip(solution[idx * 3 + 0], -2.0, 2.0))
+            dy = float(np.clip(solution[idx * 3 + 1], -2.0, 2.0))
+            dz = float(np.clip(solution[idx * 3 + 2], -1.0, 1.0))
             results[sid] = (dx, dy, dz)
 
         return results
@@ -559,20 +583,24 @@ class StripAdjustmentSolver:
             # Strip A occurrences
             if sid in strip_a_map:
                 items_a = strip_a_map[sid]
+                sa = np.array(shifts.get(sid, (0.0, 0.0, 0.0)))
                 if has_traj:
+                    t_lo, t_hi = float(traj.times[0]) - 5.0, float(traj.times[-1]) + 5.0
                     q_times_a = np.array([t for _, t in items_a], dtype=np.float64)
                     xs, ys, zs = traj.interpolate_position(q_times_a)
                     _, _, yaws = traj.interpolate_attitude(q_times_a)
                     rads = np.deg2rad(yaws)
                     sin_y = np.sin(rads)
                     cos_y = np.cos(rads)
-                    for k, (ts_idx, _) in enumerate(items_a):
+                    for k, (ts_idx, tv) in enumerate(items_a):
+                        pa = valid_ties[ts_idx].point_a + sa
                         sp = np.array([xs[k], ys[k], zs[k]])
-                        ar = np.array([sin_y[k], cos_y[k], 0.0])
-                        ap = np.array([cos_y[k], -sin_y[k], 0.0])
-                        poses_a[ts_idx] = (sp, ar, ap)
+                        # Guard against mismatched trajectory (time outside traj or > 3 km away)
+                        if tv < t_lo or tv > t_hi or float(np.linalg.norm(pa - sp)) > 3000.0:
+                            poses_a[ts_idx] = (pa + np.array([0.0, 0.0, 400.0]), np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0]))
+                        else:
+                            poses_a[ts_idx] = (sp, np.array([sin_y[k], cos_y[k], 0.0]), np.array([cos_y[k], -sin_y[k], 0.0]))
                 else:
-                    sa = np.array(shifts.get(sid, (0.0, 0.0, 0.0)))
                     for ts_idx, _ in items_a:
                         pa = valid_ties[ts_idx].point_a + sa
                         sp = pa + np.array([0.0, 0.0, 400.0])
@@ -581,20 +609,23 @@ class StripAdjustmentSolver:
             # Strip B occurrences
             if sid in strip_b_map:
                 items_b = strip_b_map[sid]
+                sb = np.array(shifts.get(sid, (0.0, 0.0, 0.0)))
                 if has_traj:
+                    t_lo, t_hi = float(traj.times[0]) - 5.0, float(traj.times[-1]) + 5.0
                     q_times_b = np.array([t for _, t in items_b], dtype=np.float64)
                     xs, ys, zs = traj.interpolate_position(q_times_b)
                     _, _, yaws = traj.interpolate_attitude(q_times_b)
                     rads = np.deg2rad(yaws)
                     sin_y = np.sin(rads)
                     cos_y = np.cos(rads)
-                    for k, (ts_idx, _) in enumerate(items_b):
+                    for k, (ts_idx, tv) in enumerate(items_b):
+                        cb = valid_ties[ts_idx].centroid_b + sb
                         sp = np.array([xs[k], ys[k], zs[k]])
-                        ar = np.array([sin_y[k], cos_y[k], 0.0])
-                        ap = np.array([cos_y[k], -sin_y[k], 0.0])
-                        poses_b[ts_idx] = (sp, ar, ap)
+                        if tv < t_lo or tv > t_hi or float(np.linalg.norm(cb - sp)) > 3000.0:
+                            poses_b[ts_idx] = (cb + np.array([0.0, 0.0, 400.0]), np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0]))
+                        else:
+                            poses_b[ts_idx] = (sp, np.array([sin_y[k], cos_y[k], 0.0]), np.array([cos_y[k], -sin_y[k], 0.0]))
                 else:
-                    sb = np.array(shifts.get(sid, (0.0, 0.0, 0.0)))
                     for ts_idx, _ in items_b:
                         cb = valid_ties[ts_idx].centroid_b + sb
                         sp = cb + np.array([0.0, 0.0, 400.0])
@@ -631,6 +662,12 @@ class StripAdjustmentSolver:
 
             b[i] = -float(np.dot(pa - cb, ts.normal_b))
 
+        # Count tie-surface support per strip (require >= 25 ties for 3-DOF boresight)
+        strip_tie_counts = np.zeros(n_strips, dtype=np.int32)
+        for ts in valid_ties:
+            strip_tie_counts[self.strip_idx_map[ts.strip_a]] += 1
+            strip_tie_counts[self.strip_idx_map[ts.strip_b]] += 1
+
         # Fix reference strip rotation to 0
         ref_idx = self.strip_idx_map[self.ref_strip_id]
         fix_A = np.zeros((3, n_params), dtype=np.float64)
@@ -638,22 +675,39 @@ class StripAdjustmentSolver:
             fix_A[k, ref_idx * 3 + k] = 1e5
         fix_b = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-        # Damping regularization on angles
-        ridge = 1e-1
-        reg_A = np.eye(n_params, dtype=np.float64) * ridge
+        # Radian-scaled Tikhonov damping (1 rad = 57.3 deg; strong yaw damping prevents ±30° blowups)
+        reg_diag = np.empty(n_params, dtype=np.float64)
+        for idx in range(n_strips):
+            weak = strip_tie_counts[idx] < 25
+            reg_diag[idx * 3 + 0] = 1e4 if weak else 15.0   # Roll (rad)
+            reg_diag[idx * 3 + 1] = 1e4 if weak else 15.0   # Pitch (rad)
+            reg_diag[idx * 3 + 2] = 1e4 if weak else 45.0   # Yaw (rad)
+        reg_A = np.diag(reg_diag)
         reg_b = np.zeros(n_params, dtype=np.float64)
 
-        A_full = np.vstack((A, fix_A, reg_A))
-        b_full = np.concatenate((b, fix_b, reg_b))
-
-        solution, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
+        # Huber IRLS (3 iterations) rejects outlier tie-surfaces
+        huber_delta = 0.08
+        weights = np.ones(n_ties, dtype=np.float64)
+        solution = np.zeros(n_params, dtype=np.float64)
+        for _ in range(3):
+            sw = np.sqrt(weights)
+            A_w = A * sw[:, None]
+            b_w = b * sw
+            A_full = np.vstack((A_w, fix_A, reg_A))
+            b_full = np.concatenate((b_w, fix_b, reg_b))
+            solution, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
+            res = np.abs(A @ solution - b)
+            weights = np.where(res <= huber_delta, 1.0, huber_delta / np.maximum(res, 1e-6))
 
         results = {}
         for sid, idx in self.strip_idx_map.items():
-            # Convert solved radians to degrees
-            droll = float(np.rad2deg(solution[idx * 3 + 0]))
-            dpitch = float(np.rad2deg(solution[idx * 3 + 1]))
-            dyaw = float(np.rad2deg(solution[idx * 3 + 2]))
+            if strip_tie_counts[idx] < 25:
+                results[sid] = (0.0, 0.0, 0.0)
+                continue
+            # Convert solved radians to degrees with physical boresight sanity bounds
+            droll = float(np.clip(np.rad2deg(solution[idx * 3 + 0]), -1.0, 1.0))
+            dpitch = float(np.clip(np.rad2deg(solution[idx * 3 + 1]), -1.0, 1.0))
+            dyaw = float(np.clip(np.rad2deg(solution[idx * 3 + 2]), -1.5, 1.5))
             results[sid] = (droll, dpitch, dyaw)
 
         return results
