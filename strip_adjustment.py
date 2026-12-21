@@ -1059,10 +1059,6 @@ def apply_strip_corrections(
         out_y = out_y + (wz * rx - wx * rz)
         out_z = out_z + (wx * ry - wy * rx)
 
-        out_x = tx + pts_rot[:, 0]
-        out_y = ty + pts_rot[:, 1]
-        out_z = tz + pts_rot[:, 2]
-
     # Step 1: Bulk XYZ shift
     out_x += correction.dx
     out_y += correction.dy
