@@ -152,8 +152,12 @@ class _StripAdjustmentWorker(QThread):
                     tile_path = self.tile_manager.tile_las_path(tid)
                     if not tile_path or not os.path.exists(tile_path):
                         return []
+                    # If original .bak exists from a previous Apply, always calculate from .bak
+                    # so Calculation and Apply use the exact same pre-adjustment coordinates!
+                    bak_path = str(tile_path) + ".bak"
+                    src_path = bak_path if os.path.isfile(bak_path) else str(tile_path)
                     try:
-                        las = laspy.read(str(tile_path))
+                        las = laspy.read(src_path)
                     except Exception:
                         return []
                     if len(las.x) == 0 or not hasattr(las, "point_source_id"):
