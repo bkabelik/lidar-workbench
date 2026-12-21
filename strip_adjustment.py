@@ -732,133 +732,187 @@ class StripAdjustmentSolver:
         results: Dict[int, List[Tuple[float, ...]]] = {}
         shifts = current_shifts or {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
         boresight = current_boresight or {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
+        from scipy import sparse
+        from scipy.sparse.linalg import lsqr
+
         ayaw = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
+        # 1. Allocate joint spline knot layout across all non-reference strips simultaneously
+        # (Solving strips jointly eliminates the 2x overshoot bug where independent strips
+        # both move toward each other's unadjusted positions!)
+        strip_layout: Dict[int, dict] = {}
+        col_cursor = 0
         for sid in self.strip_ids:
+            results[sid] = []
             if sid == self.ref_strip_id:
-                results[sid] = []
                 continue
-
             obs = [ts for ts in tie_surfaces if ts.strip_a == sid or ts.strip_b == sid]
-            if not obs:
-                results[sid] = []
+            if len(obs) < 15:
                 continue
-
             times = [ts.time_a if ts.strip_a == sid else ts.time_b for ts in obs]
             t_min, t_max = min(times), max(times)
             duration = t_max - t_min
             if duration < max(time_knot_interval * 0.5, 1e-3):
-                results[sid] = []
                 continue
-
             traj = self.trajectories.get(sid)
             has_traj = (traj is not None and len(traj.times) > 0)
             dof = 6 if has_traj else 3
             n_knots = max(2, min(60, int(math.ceil(duration / max(time_knot_interval, 1.0))) + 1))
-            knot_times = np.linspace(t_min, t_max, n_knots)
-            n_params = n_knots * dof
+            strip_layout[sid] = {
+                "col0": col_cursor,
+                "dof": dof,
+                "has_traj": has_traj,
+                "n_knots": n_knots,
+                "t_min": t_min,
+                "t_max": t_max,
+                "knot_times": np.linspace(t_min, t_max, n_knots),
+            }
+            col_cursor += n_knots * dof
 
-            n_obs = len(obs)
-            A_obs = np.zeros((n_obs, n_params), dtype=np.float64)
-            b_obs = np.zeros(n_obs, dtype=np.float64)
+        total_cols = col_cursor
+        if total_cols == 0:
+            return results
 
-            for row_i, ts in enumerate(obs):
-                is_a = (ts.strip_a == sid)
-                t_obs = ts.time_a if is_a else ts.time_b
-                sign = +1.0 if is_a else -1.0
+        # 2. Build joint observation sparse matrix A_obs and RHS b_obs
+        valid_ties = [
+            ts for ts in tie_surfaces
+            if (ts.strip_a in strip_layout or ts.strip_b in strip_layout)
+        ]
+        n_obs = len(valid_ties)
+        if n_obs == 0:
+            return results
 
-                pos = (t_obs - t_min) / (t_max - t_min + 1e-9) * (n_knots - 1)
-                k0 = min(max(0, int(math.floor(pos))), n_knots - 2)
+        obs_rows: List[int] = []
+        obs_cols: List[int] = []
+        obs_vals: List[float] = []
+        b_obs = np.zeros(n_obs, dtype=np.float64)
+
+        def _safe_sensor_pose(sid: int, t_val: float, pt: np.ndarray):
+            traj = self.trajectories.get(sid)
+            if traj is not None and len(traj.times) > 0:
+                if float(traj.times[0]) - 5.0 <= t_val <= float(traj.times[-1]) + 5.0:
+                    sp, ar, ap, _ = self._get_sensor_pose(sid, t_val, pt)
+                    if float(np.linalg.norm(pt - sp)) <= 3000.0:
+                        return sp, ar, ap
+            return pt + np.array([0.0, 0.0, 400.0]), np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0])
+
+        for row_i, ts in enumerate(valid_ties):
+            sa = np.array(shifts.get(ts.strip_a, (0.0, 0.0, 0.0)))
+            sb = np.array(shifts.get(ts.strip_b, (0.0, 0.0, 0.0)))
+            pa = ts.point_a + sa
+            cb = ts.centroid_b + sb
+
+            ba = boresight.get(ts.strip_a, (0.0, 0.0, 0.0))
+            if abs(ba[0]) > 1e-6 or abs(ba[1]) > 1e-6 or abs(ba[2]) > 1e-6:
+                sensor_a, ar_a, ap_a = _safe_sensor_pose(ts.strip_a, ts.time_a, pa)
+                ra = pa - sensor_a
+                pa += np.cross(math.radians(ba[0]) * ar_a + math.radians(ba[1]) * ap_a + math.radians(ba[2]) * ayaw, ra)
+
+            bb = boresight.get(ts.strip_b, (0.0, 0.0, 0.0))
+            if abs(bb[0]) > 1e-6 or abs(bb[1]) > 1e-6 or abs(bb[2]) > 1e-6:
+                sensor_b, ar_b, ap_b = _safe_sensor_pose(ts.strip_b, ts.time_b, cb)
+                rb = cb - sensor_b
+                cb += np.cross(math.radians(bb[0]) * ar_b + math.radians(bb[1]) * ap_b + math.radians(bb[2]) * ayaw, rb)
+
+            n_vec = ts.normal_b
+            b_obs[row_i] = -float(np.dot(pa - cb, n_vec))
+
+            for sid, t_obs, sign, pt_ref in (
+                (ts.strip_a, ts.time_a, +1.0, pa),
+                (ts.strip_b, ts.time_b, -1.0, cb),
+            ):
+                lay = strip_layout.get(sid)
+                if lay is None:
+                    continue
+                n_k = lay["n_knots"]
+                dof = lay["dof"]
+                c0 = lay["col0"]
+                pos = (t_obs - lay["t_min"]) / (lay["t_max"] - lay["t_min"] + 1e-9) * (n_k - 1)
+                k0 = min(max(0, int(math.floor(pos))), n_k - 2)
                 alpha = pos - k0
                 w0, w1 = 1.0 - alpha, alpha
+                base0 = c0 + k0 * dof
+                base1 = c0 + (k0 + 1) * dof
 
-                sa = np.array(shifts.get(ts.strip_a, (0.0, 0.0, 0.0)))
-                sb = np.array(shifts.get(ts.strip_b, (0.0, 0.0, 0.0)))
-                pa = ts.point_a + sa
-                cb = ts.centroid_b + sb
-
-                ba = boresight.get(ts.strip_a, (0.0, 0.0, 0.0))
-                if abs(ba[0]) > 1e-6 or abs(ba[1]) > 1e-6 or abs(ba[2]) > 1e-6:
-                    sensor_a, ar_a, ap_a, _ = self._get_sensor_pose(ts.strip_a, ts.time_a, ts.point_a)
-                    ra = pa - sensor_a
-                    pa += np.cross(math.radians(ba[0]) * ar_a + math.radians(ba[1]) * ap_a + math.radians(ba[2]) * ayaw, ra)
-
-                bb = boresight.get(ts.strip_b, (0.0, 0.0, 0.0))
-                if abs(bb[0]) > 1e-6 or abs(bb[1]) > 1e-6 or abs(bb[2]) > 1e-6:
-                    sensor_b, ar_b, ap_b, _ = self._get_sensor_pose(ts.strip_b, ts.time_b, ts.centroid_b)
-                    rb = cb - sensor_b
-                    cb += np.cross(math.radians(bb[0]) * ar_b + math.radians(bb[1]) * ap_b + math.radians(bb[2]) * ayaw, rb)
-
-                n_vec = ts.normal_b
-                # Translation partials: dx, dy, dz
                 for c in range(3):
-                    A_obs[row_i, k0 * dof + c] = sign * w0 * n_vec[c]
-                    A_obs[row_i, (k0 + 1) * dof + c] = sign * w1 * n_vec[c]
+                    nv = float(n_vec[c])
+                    if nv != 0.0:
+                        obs_rows.append(row_i); obs_cols.append(base0 + c); obs_vals.append(sign * w0 * nv)
+                        obs_rows.append(row_i); obs_cols.append(base1 + c); obs_vals.append(sign * w1 * nv)
 
-                # Attitude partials: droll, dpitch, dyaw (radians) around trajectory pose
-                if has_traj:
-                    pt_ref = pa if is_a else cb
-                    sensor_p, ar, ap, _ = self._get_sensor_pose(sid, t_obs, pt_ref)
+                if lay["has_traj"]:
+                    sensor_p, ar, ap = _safe_sensor_pose(sid, t_obs, pt_ref)
                     r_vec = pt_ref - sensor_p
-                    g_roll = float(np.dot(np.cross(ar, r_vec), n_vec))
-                    g_pitch = float(np.dot(np.cross(ap, r_vec), n_vec))
-                    g_yaw = float(np.dot(np.cross(ayaw, r_vec), n_vec))
-                    A_obs[row_i, k0 * dof + 3] = sign * w0 * g_roll
-                    A_obs[row_i, k0 * dof + 4] = sign * w0 * g_pitch
-                    A_obs[row_i, k0 * dof + 5] = sign * w0 * g_yaw
-                    A_obs[row_i, (k0 + 1) * dof + 3] = sign * w1 * g_roll
-                    A_obs[row_i, (k0 + 1) * dof + 4] = sign * w1 * g_pitch
-                    A_obs[row_i, (k0 + 1) * dof + 5] = sign * w1 * g_yaw
+                    g_r = float(np.dot(np.cross(ar, r_vec), n_vec))
+                    g_p = float(np.dot(np.cross(ap, r_vec), n_vec))
+                    g_y = float(np.dot(np.cross(ayaw, r_vec), n_vec))
+                    for d_off, g_val in ((3, g_r), (4, g_p), (5, g_y)):
+                        if g_val != 0.0:
+                            obs_rows.append(row_i); obs_cols.append(base0 + d_off); obs_vals.append(sign * w0 * g_val)
+                            obs_rows.append(row_i); obs_cols.append(base1 + d_off); obs_vals.append(sign * w1 * g_val)
 
-                b_obs[row_i] = -float(np.dot(pa - cb, n_vec))
+        A_obs = sparse.csr_matrix((obs_vals, (obs_rows, obs_cols)), shape=(n_obs, total_cols), dtype=np.float64)
 
-            # Smoothness (2nd derivative) + ridge regularization rows
-            n_smooth = max(0, n_knots - 2) * dof
-            A_reg = np.zeros((n_smooth + n_params, n_params), dtype=np.float64)
-            b_reg = np.zeros(n_smooth + n_params, dtype=np.float64)
+        # 3. Build joint smoothness (2nd derivative) + physical Tikhonov ridge matrix
+        reg_rows: List[int] = []
+        reg_cols: List[int] = []
+        reg_vals: List[float] = []
+        r_cur = 0
+        dof_smooth = [smooth_weight * 3.0, smooth_weight * 3.0, smooth_weight * 1.5,
+                      smooth_weight * 50.0, smooth_weight * 50.0, smooth_weight * 50.0]
+        dof_ridge = [0.8, 0.8, 0.25, 25.0, 25.0, 45.0]
 
-            # Stronger smoothness & damping on XY and angles than Z
-            dof_smooth = [smooth_weight * 2.0, smooth_weight * 2.0, smooth_weight,
-                          smooth_weight * 40.0, smooth_weight * 40.0, smooth_weight * 40.0]
-            dof_ridge = [0.5, 0.5, 0.05, 10.0, 10.0, 10.0]
-
-            r_cur = 0
-            for k in range(max(0, n_knots - 2)):
+        for sid, lay in strip_layout.items():
+            n_k = lay["n_knots"]
+            dof = lay["dof"]
+            c0 = lay["col0"]
+            for k in range(max(0, n_k - 2)):
                 for d in range(dof):
                     sw = dof_smooth[d]
-                    A_reg[r_cur, k * dof + d] = sw
-                    A_reg[r_cur, (k + 1) * dof + d] = -2.0 * sw
-                    A_reg[r_cur, (k + 2) * dof + d] = sw
+                    reg_rows.extend((r_cur, r_cur, r_cur))
+                    reg_cols.extend((c0 + k * dof + d, c0 + (k + 1) * dof + d, c0 + (k + 2) * dof + d))
+                    reg_vals.extend((sw, -2.0 * sw, sw))
                     r_cur += 1
-            for k in range(n_knots):
+            for k in range(n_k):
                 for d in range(dof):
-                    A_reg[r_cur, k * dof + d] = dof_ridge[d]
+                    reg_rows.append(r_cur)
+                    reg_cols.append(c0 + k * dof + d)
+                    reg_vals.append(dof_ridge[d])
                     r_cur += 1
 
-            # Robust Huber IRLS (3 iterations)
-            weights = np.ones(n_obs, dtype=np.float64)
-            sol = np.zeros(n_params, dtype=np.float64)
-            for _ in range(3):
-                sw_obs = np.sqrt(weights)
-                A_full = np.vstack((A_obs * sw_obs[:, None], A_reg))
-                b_full = np.concatenate((b_obs * sw_obs, b_reg))
-                sol, _, _, _ = np.linalg.lstsq(A_full, b_full, rcond=None)
-                res = np.abs(A_obs @ sol - b_obs)
-                weights = np.where(res <= huber_delta, 1.0, huber_delta / np.maximum(res, 1e-9))
+        A_reg = sparse.csr_matrix((reg_vals, (reg_rows, reg_cols)), shape=(r_cur, total_cols), dtype=np.float64)
+        b_reg = np.zeros(r_cur, dtype=np.float64)
 
+        # 4. Joint Robust Huber IRLS via sparse LSQR (3 iterations)
+        weights = np.ones(n_obs, dtype=np.float64)
+        sol = np.zeros(total_cols, dtype=np.float64)
+        for _ in range(3):
+            sw_diag = sparse.diags(np.sqrt(weights))
+            A_full = sparse.vstack((sw_diag @ A_obs, A_reg), format="csc")
+            b_full = np.concatenate((np.sqrt(weights) * b_obs, b_reg))
+            sol = lsqr(A_full, b_full, atol=1e-7, btol=1e-7, iter_lim=400)[0]
+            res = np.abs(A_obs @ sol - b_obs)
+            weights = np.where(res <= huber_delta, 1.0, huber_delta / np.maximum(res, 1e-9))
+
+        # 5. Extract per-strip bounded spline knots
+        for sid, lay in strip_layout.items():
+            n_k = lay["n_knots"]
+            dof = lay["dof"]
+            c0 = lay["col0"]
+            k_times = lay["knot_times"]
             nodes: List[Tuple[float, ...]] = []
-            for k in range(n_knots):
-                base = k * dof
-                dx_k = float(sol[base + 0])
-                dy_k = float(sol[base + 1])
-                dz_k = float(sol[base + 2])
-                if has_traj:
-                    dr_k = float(np.rad2deg(sol[base + 3]))
-                    dp_k = float(np.rad2deg(sol[base + 4]))
-                    dyw_k = float(np.rad2deg(sol[base + 5]))
-                    nodes.append((float(knot_times[k]), dx_k, dy_k, dz_k, dr_k, dp_k, dyw_k))
+            for k in range(n_k):
+                base = c0 + k * dof
+                dx_k = float(np.clip(sol[base + 0], -0.25, 0.25))
+                dy_k = float(np.clip(sol[base + 1], -0.25, 0.25))
+                dz_k = float(np.clip(sol[base + 2], -0.15, 0.15))
+                if lay["has_traj"]:
+                    dr_k = float(np.clip(np.rad2deg(sol[base + 3]), -0.25, 0.25))
+                    dp_k = float(np.clip(np.rad2deg(sol[base + 4]), -0.25, 0.25))
+                    dyw_k = float(np.clip(np.rad2deg(sol[base + 5]), -0.25, 0.25))
+                    nodes.append((float(k_times[k]), dx_k, dy_k, dz_k, dr_k, dp_k, dyw_k))
                 else:
-                    nodes.append((float(knot_times[k]), dx_k, dy_k, dz_k))
+                    nodes.append((float(k_times[k]), dx_k, dy_k, dz_k))
             results[sid] = nodes
 
         return results
