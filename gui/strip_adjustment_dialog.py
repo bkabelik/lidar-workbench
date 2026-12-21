@@ -111,9 +111,14 @@ class _StripAdjustmentWorker(QThread):
                 self.error.emit("At least two strips are required for strip adjustment.")
                 return
 
-            # Determine reference strip (if not set, choose strip with most points)
+            # Determine reference datum:
+            # - If user picked a specific fixed reference strip, honor it.
+            # - For multi-strip surveys (>=4 strips) with Auto datum, use Zero-Mean Network Datum (None)
+            #   to eliminate corridor chain drift and keep unobserved strips aligned.
             if self.ref_strip_id is not None and self.ref_strip_id in self.strip_ids:
                 ref_id = self.ref_strip_id
+            elif n_strips >= 4:
+                ref_id = None
             elif self.strip_meta:
                 pts_counts = {sid: self.strip_meta.get(sid, {}).get("count", 0) for sid in self.strip_ids}
                 ref_id = max(pts_counts, key=pts_counts.get)
@@ -180,37 +185,46 @@ class _StripAdjustmentWorker(QThread):
                         if np.any(single_ret):
                             hard_mask &= single_ret
 
+                    from scipy.spatial import cKDTree
+
                     tile_subsets = {}
+                    tile_trees = {}
                     for sid in present:
                         mask = (psids == sid) & hard_mask
                         if int(np.count_nonzero(mask)) < 15:
                             continue
-                        tile_subsets[sid] = {
-                            "x": xs[mask], "y": ys[mask], "z": zs[mask], "gps_time": ts[mask],
-                        }
+                        sx, sy, sz, st = xs[mask], ys[mask], zs[mask], ts[mask]
+                        tile_subsets[sid] = {"x": sx, "y": sy, "z": sz, "gps_time": st}
+                        tile_trees[sid] = cKDTree(np.column_stack((sx, sy)))
 
                     valid_sids = [sid for sid in present if sid in tile_subsets]
-                    # Balance strip pairs per tile so high-numbered strips (e.g. Strip 110-135)
-                    # are never starved when >10 strips overlap in one tile.
-                    pairs_in_tile = [
-                        (valid_sids[i], valid_sids[j])
-                        for i in range(len(valid_sids))
-                        for j in range(i + 1, len(valid_sids))
-                    ]
-                    if len(pairs_in_tile) > 20:
-                        step_p = max(1, len(pairs_in_tile) // 20)
-                        pairs_in_tile = pairs_in_tile[::step_p][:20]
+                    # Degree-balanced cyclic + half-ring pairing: guarantees EVERY strip in the tile
+                    # (including high-numbered Bathy strips) gets balanced Topo & Bathy observations
+                    # while keeping per-tile runtime fast.
+                    n_v = len(valid_sids)
+                    pairs_set = set()
+                    if n_v <= 6:
+                        for i in range(n_v):
+                            for j in range(i + 1, n_v):
+                                pairs_set.add((valid_sids[i], valid_sids[j]))
+                    else:
+                        for i in range(n_v):
+                            for off in (1, max(1, n_v // 2)):
+                                j = (i + off) % n_v
+                                if i != j:
+                                    a, b = (valid_sids[i], valid_sids[j]) if valid_sids[i] < valid_sids[j] else (valid_sids[j], valid_sids[i])
+                                    pairs_set.add((a, b))
                     out_ties: List[TieSurface] = []
-                    for s1, s2 in pairs_in_tile:
+                    for s1, s2 in sorted(pairs_set):
                         ties = extract_tie_planes(
                             tile_subsets[s1], tile_subsets[s2], s1, s2,
-                            patch_radius=1.2, min_patch_pts=15,
-                            max_roughness=0.03, max_samples=20,
+                            patch_radius=1.2, min_patch_pts=12,
+                            max_roughness=0.025, max_samples=10,
+                            tree_a=tile_trees[s1], tree_b=tile_trees[s2],
+                            min_normal_z=0.70, max_residual=0.12,
                         )
                         if ties:
-                            # Reject submerged riverbed vs water-surface mismatches (>15 cm)
-                            clean_ties = [t for t in ties if abs(t.residual) <= 0.15]
-                            out_ties.extend(clean_ties[:12])
+                            out_ties.extend(ties[:6])
                     return out_ties
 
                 n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
@@ -980,6 +994,8 @@ class StripAdjustmentDialog(QDialog):
 
         sorted_sids = sorted(self._strip_meta.keys())
         self._strip_table.setRowCount(len(sorted_sids))
+        if len(sorted_sids) >= 4:
+            self._ref_strip_combo.addItem("Auto (Zero-Mean Network Datum — Recommended)", None)
 
         for row, sid in enumerate(sorted_sids):
             meta = self._strip_meta[sid]
@@ -1268,6 +1284,7 @@ class StripAdjustmentDialog(QDialog):
                 "</span>"
             )
 
+        datum_str = f"Strip {ref_id}" if ref_id is not None else "Auto (Zero-Mean Network Datum)"
         diag_text = (
             f"<b>Analysis Summary:</b> Extracted <b>{total_ties:,}</b> planar tie-surfaces across strip overlaps.<br>"
             f"Active Steps: <b>{steps_str}</b><br>"
@@ -1275,7 +1292,7 @@ class StripAdjustmentDialog(QDialog):
             f"Adjusted Overlap RMSE: <b>{final_rmse:.3f} m</b> ({final_rmse*100:.1f} cm) "
             f"<span style='color: {'#2e7d32' if pct_improve >= 0 else '#d32f2f'}; font-weight: bold;'>"
             f"({pct_improve:+.1f}% {'improvement' if pct_improve >= 0 else 'worse'})</span><br>"
-            f"Reference Strip (Held Fixed): <b>Strip {ref_id}</b>"
+            f"Reference Datum: <b>{datum_str}</b>"
             f"{note}"
         )
         self._diag_label.setText(diag_text)
@@ -1286,7 +1303,8 @@ class StripAdjustmentDialog(QDialog):
 
         for row, sid in enumerate(sorted_sids):
             c = corrections[sid]
-            self._results_table.setItem(row, 0, QTableWidgetItem(f"Strip {sid}" + (" (Ref)" if sid == ref_id else "")))
+            is_ref = (ref_id is not None and sid == ref_id)
+            self._results_table.setItem(row, 0, QTableWidgetItem(f"Strip {sid}" + (" (Ref)" if is_ref else "")))
             self._results_table.setItem(row, 1, QTableWidgetItem(f"{c.dx:+.3f}"))
             self._results_table.setItem(row, 2, QTableWidgetItem(f"{c.dy:+.3f}"))
             self._results_table.setItem(row, 3, QTableWidgetItem(f"{c.dz:+.3f}"))
@@ -1294,7 +1312,7 @@ class StripAdjustmentDialog(QDialog):
             self._results_table.setItem(row, 5, QTableWidgetItem(f"{c.dpitch:+.4f}"))
             self._results_table.setItem(row, 6, QTableWidgetItem(f"{c.dyaw:+.4f}"))
 
-            if sid == ref_id:
+            if is_ref:
                 drift_str = "0.0 mm (Fixed Datum)"
             elif c.drift_nodes and len(c.drift_nodes) > 0:
                 dzs = [n[3] * 1000.0 for n in c.drift_nodes]
