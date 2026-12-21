@@ -282,9 +282,9 @@ def extract_tie_planes(
         if normal_b[2] < 0.5:
             continue
 
-        # Check initial point-to-plane residual
+        # Check initial point-to-plane residual (reject vegetation/water/roof-edge mismatches > 0.40 m)
         res = float(np.dot(pa - centroid_b, normal_b))
-        if abs(res) > 1.5:  # discard wild gross outliers (> 1.5m)
+        if abs(res) > 0.40:
             continue
 
         t_b = float(np.median(sub_tb[b_indices]))
@@ -439,9 +439,9 @@ class StripAdjustmentSolver:
         if n_ties == 0:
             return {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
 
-        if n_ties > 10000:
-            step = n_ties // 10000
-            valid_ties = valid_ties[::step][:10000]
+        if n_ties > 25000:
+            step = n_ties // 25000
+            valid_ties = valid_ties[::step][:25000]
             n_ties = len(valid_ties)
 
         n_params = 3 * n_strips
@@ -561,9 +561,9 @@ class StripAdjustmentSolver:
             return {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
 
         # Subsample if excessively large to keep solving instantaneous (max 10,000)
-        if n_ties > 10000:
-            step = n_ties // 10000
-            valid_ties = valid_ties[::step][:10000]
+        if n_ties > 25000:
+            step = n_ties // 25000
+            valid_ties = valid_ties[::step][:25000]
             n_ties = len(valid_ties)
 
         # Vectorized batch-interpolation of sensor poses grouped by strip
