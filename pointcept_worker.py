@@ -297,13 +297,21 @@ class PointceptWorker(QThread):
         """
         Compute the exact 97th percentile intensity across all selected tiles using
         a streaming 65536-bin uint16 histogram (512 KB RAM instead of GBs).
+
+        When a project mixes Topo (IR) and Bathy (green) flightlines, Bathy points
+        are excluded from the intensity histogram so high-reflectance green-laser
+        returns do not inflate the scale and squash Topo intensities.  Falls back
+        to all points if no Topo points are present.
         """
         logger.info("Computing 97th-percentile intensity across %d tile(s)…",
                      len(self._tile_ids))
-        hist = np.zeros(65536, dtype=np.int64)
-        total_pts = 0
+        hist_topo = np.zeros(65536, dtype=np.int64)
+        total_topo = 0
+        hist_all = np.zeros(65536, dtype=np.int64)
+        total_all = 0
         n_tiles_ok = 0
 
+        import json as _json
         import laspy
         for tile_id in self._tile_ids:
             tile_info = self._db.get_tile(tile_id)
@@ -312,16 +320,48 @@ class PointceptWorker(QThread):
             las_path = tiles_dir / tile_info["filename"]
             if not las_path.is_file():
                 continue
+
+            # Identify bathy flightline IDs for this tile from DB metadata
+            bathy_sids = set()
+            fl_raw = tile_info.get("flightline_sensor_types")
+            if fl_raw:
+                try:
+                    fl_map = _json.loads(fl_raw) if isinstance(fl_raw, str) else fl_raw
+                    if isinstance(fl_map, dict):
+                        for k, v in fl_map.items():
+                            if "bathy" in str(v).lower():
+                                bathy_sids.add(int(k))
+                except Exception:
+                    pass
+            tile_is_pure_bathy = (str(tile_info.get("sensor_type", "")).lower() == "bathy") and not fl_raw
+            bathy_arr = np.array(sorted(bathy_sids), dtype=np.uint16) if bathy_sids else None
+
             try:
                 with laspy.open(las_path) as reader:
                     for chunk in reader.chunk_iterator(1_000_000):
                         inten = np.asarray(chunk.intensity, dtype=np.uint16)
-                        if len(inten):
-                            hist += np.bincount(inten, minlength=65536)
-                            total_pts += len(inten)
+                        if not len(inten):
+                            continue
+                        hist_all += np.bincount(inten, minlength=65536)
+                        total_all += len(inten)
+                        if tile_is_pure_bathy:
+                            continue
+                        if bathy_arr is not None and hasattr(chunk, "point_source_id"):
+                            ps = np.asarray(chunk.point_source_id, dtype=np.uint16)
+                            topo_inten = inten[~np.isin(ps, bathy_arr)]
+                            if len(topo_inten):
+                                hist_topo += np.bincount(topo_inten, minlength=65536)
+                                total_topo += len(topo_inten)
+                        else:
+                            hist_topo += np.bincount(inten, minlength=65536)
+                            total_topo += len(inten)
                 n_tiles_ok += 1
             except Exception as exc:
                 logger.warning("Could not read intensities from %s: %s", las_path, exc)
+
+        use_topo = total_topo > 0
+        hist = hist_topo if use_topo else hist_all
+        total_pts = total_topo if use_topo else total_all
 
         if total_pts == 0:
             logger.warning("No intensity data found — using default 65535.0")
@@ -332,7 +372,8 @@ class PointceptWorker(QThread):
         p97 = float(np.searchsorted(cdf, target))
         nz = np.flatnonzero(hist)
         logger.info(
-            "Intensity scale (97th pctl): %.1f  (min=%d, max=%d, n=%d tiles, %d pts)",
+            "Intensity scale (97th pctl, %s): %.1f  (min=%d, max=%d, n=%d tiles, %d pts)",
+            "topo-only" if use_topo and total_topo < total_all else "all",
             p97, int(nz[0]), int(nz[-1]), n_tiles_ok, total_pts,
         )
         return max(p97, 1.0)  # never zero
