@@ -443,15 +443,20 @@ class _ApplyAdjustmentWorker(QThread):
                     else:
                         return None
                 tile_path = Path(tile_path)
+                bak_path = Path(str(tile_path) + ".bak")
+                # If a .bak already exists (e.g. re-applying after an interrupted run),
+                # always read from the original .bak so adjustments are NEVER double-applied.
+                src_las_path = bak_path if bak_path.is_file() else tile_path
 
                 try:
-                    las = laspy.read(str(tile_path))
+                    las = laspy.read(str(src_las_path))
                 except Exception as exc:
                     logger.error("Failed to read tile %s: %s", tid, exc)
                     return None
 
                 psids = np.asarray(las.point_source_id) if hasattr(las, "point_source_id") else None
                 if psids is None or len(psids) == 0:
+                    del las
                     return None
 
                 xs = np.array(las.x, dtype=np.float64)
@@ -460,32 +465,42 @@ class _ApplyAdjustmentWorker(QThread):
                 ts = np.array(las.gps_time, dtype=np.float64) if hasattr(las, "gps_time") else np.zeros_like(zs)
 
                 needs_update = False
+                _APPLY_CHUNK = 2_000_000
                 for sid, corr in self.corrections.items():
-                    mask = (psids == sid)
-                    if not mask.any():
+                    idx_sid = np.flatnonzero(psids == sid)
+                    if len(idx_sid) == 0:
                         continue
                     strip_origin = self.strip_origins.get(sid)
-                    sub_x, sub_y, sub_z = apply_strip_corrections(
-                        xs[mask], ys[mask], zs[mask], ts[mask],
-                        corr, self.trajectories.get(sid),
-                        strip_origin=strip_origin,
-                    )
-                    xs[mask] = sub_x
-                    ys[mask] = sub_y
-                    zs[mask] = sub_z
+                    traj_sid = self.trajectories.get(sid)
+                    for c0 in range(0, len(idx_sid), _APPLY_CHUNK):
+                        c_idx = idx_sid[c0 : c0 + _APPLY_CHUNK]
+                        sub_x, sub_y, sub_z = apply_strip_corrections(
+                            xs[c_idx], ys[c_idx], zs[c_idx], ts[c_idx],
+                            corr, traj_sid,
+                            strip_origin=strip_origin,
+                        )
+                        xs[c_idx] = sub_x
+                        ys[c_idx] = sub_y
+                        zs[c_idx] = sub_z
                     needs_update = True
 
                 if not needs_update:
+                    del las, xs, ys, zs, ts, psids
                     return None
 
-                # Write adjusted LAS locally on SSD, instant-rename original to .bak, then 8 MB stream copy
+                # Write adjusted LAS locally on SSD, preserve original as .bak, then atomic swap
                 local_tmp = tmp_root / f"{tid}.las"
                 las.x = xs
                 las.y = ys
                 las.z = zs
                 las.write(str(local_tmp))
 
-                bak_path = Path(str(tile_path) + ".bak")
+                bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+                n_pts_out = len(xs)
+                del las, xs, ys, zs, ts, psids
+                import gc
+                gc.collect()
+
                 if not bak_path.exists():
                     try:
                         os.replace(str(tile_path), str(bak_path))
@@ -499,18 +514,20 @@ class _ApplyAdjustmentWorker(QThread):
                 if same_drv:
                     os.replace(str(local_tmp), str(tile_path))
                 else:
+                    stage_path = Path(str(tile_path) + ".tmp")
                     with open(local_tmp, "rb", buffering=_COPY_BUF) as fsrc, \
-                         open(tile_path, "wb", buffering=_COPY_BUF) as fdst:
+                         open(stage_path, "wb", buffering=_COPY_BUF) as fdst:
                         shutil.copyfileobj(fsrc, fdst, length=_COPY_BUF)
+                    os.replace(str(stage_path), str(tile_path))
                     try:
                         local_tmp.unlink()
                     except OSError:
                         pass
 
-                bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
-                return (tid, bbox, len(xs))
+                return (tid, bbox, n_pts_out)
 
-            n_workers = min(4, max(1, os.cpu_count() or 2), n_tiles)
+            # Cap at 2 workers so 20M+ point tiles never exhaust Windows RAM simultaneously
+            n_workers = min(2, max(1, os.cpu_count() or 1), n_tiles)
             done_cnt = 0
             try:
                 with ThreadPoolExecutor(max_workers=n_workers) as pool:
