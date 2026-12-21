@@ -197,13 +197,32 @@ class MultiViewWidget(QWidget):
 
         toolbar.addSpacing(12)
 
-        # Flightline toggle checkboxes (populated on load)
-        self._fl_toggle_layout = QHBoxLayout()
-        self._fl_toggle_layout.setContentsMargins(0, 0, 0, 0)
-        self._fl_toggle_layout.setSpacing(4)
-        toolbar.addLayout(self._fl_toggle_layout)
+        # Flightline visibility dropdown button (stays compact even with 50+ flightlines,
+        # preventing MultiViewWidget's minimumWidth from exploding and glitching the left splitter!)
+        self._fl_btn = QPushButton("FL ▾")
+        self._fl_btn.setFlat(True)
+        self._fl_btn.setVisible(False)
+        self._fl_btn.setToolTip("Toggle flightline visibility in the 3D view")
+        self._fl_btn.setStyleSheet(
+            "QPushButton { padding: 2px 6px; font-weight: bold; }"
+            "QPushButton::menu-indicator { image: none; }"
+        )
+        self._fl_menu = QMenu(self._fl_btn)
+        self._fl_menu.setStyleSheet("QMenu { menu-scrollable: 1; }")
+        self._fl_btn.setMenu(self._fl_menu)
+        self._fl_menu.triggered.connect(self._on_fl_menu_triggered)
+        self._fl_menu.aboutToShow.connect(self._populate_fl_menu)
+        toolbar.addWidget(self._fl_btn)
         toolbar.addStretch()
-        main_layout.addLayout(toolbar)
+
+        # Put toolbar in a container with Ignored horizontal size policy so it NEVER forces
+        # a wide minimumSizeHint on MultiViewWidget when resizing the left/right splitters.
+        from PySide6.QtWidgets import QSizePolicy
+        tb_container = QWidget()
+        tb_container.setLayout(toolbar)
+        tb_container.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        main_layout.addWidget(tb_container)
+        self.setMinimumWidth(220)
 
         # ── views ──────────────────────────────────────────────────
         self._view_3d = View3D()
@@ -369,6 +388,7 @@ class MultiViewWidget(QWidget):
         self._view_3d.clear()
         self._view_dtm.clear()
         self._view_profile.clear()
+        self._fl_btn.setVisible(False)
 
     def cleanup(self) -> None:
         """Release Open3D resources held by the views before Qt shutdown."""
@@ -377,31 +397,47 @@ class MultiViewWidget(QWidget):
             self._view_3d._cleanup_renderer()
 
     def _rebuild_flightline_toggles(self) -> None:
-        """Create/update flightline visibility checkboxes in the toolbar."""
-        # Remove old toggles
-        while self._fl_toggle_layout.count():
-            item = self._fl_toggle_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
+        """Update the compact flightline visibility dropdown button in the toolbar."""
         fls = self._view_3d.flightlines
         if len(fls) <= 1:
-            return  # only one or zero flightlines — no need for toggles
+            self._fl_btn.setVisible(False)
+            return
+        hidden = getattr(self._view_3d, "_hidden_flightlines", set())
+        vis_cnt = len(fls) - len(hidden)
+        self._fl_btn.setText(f"FL ({vis_cnt}/{len(fls)}) ▾")
+        self._fl_btn.setVisible(True)
 
-        # Add "All" checkbox
-        all_cb = QCheckBox("FL:All")
-        all_cb.setChecked(True)
-        all_cb.setToolTip("Show/hide all flightlines")
-        all_cb.toggled.connect(self._on_fl_all_toggled)
-        self._fl_toggle_layout.addWidget(all_cb)
+    def _populate_fl_menu(self) -> None:
+        """Build the scrollable checkable flightline popup menu on demand."""
+        self._fl_menu.clear()
+        fls = self._view_3d.flightlines
+        if len(fls) <= 1:
+            return
+        hidden = getattr(self._view_3d, "_hidden_flightlines", set())
 
-        # Add per-flightline checkboxes
+        all_act = self._fl_menu.addAction("▸ Show All Flightlines")
+        all_act.setData(("all", True))
+        none_act = self._fl_menu.addAction("▸ Hide All Flightlines")
+        none_act.setData(("all", False))
+        self._fl_menu.addSeparator()
+
         for fl in fls:
-            cb = QCheckBox(str(fl))
-            cb.setChecked(True)
-            cb.setToolTip(f"Toggle flightline {fl}")
-            cb.toggled.connect(lambda checked, f=fl: self._view_3d.toggle_flightline(f, checked))
-            self._fl_toggle_layout.addWidget(cb)
+            act = self._fl_menu.addAction(f"Strip {fl}")
+            act.setCheckable(True)
+            act.setChecked(fl not in hidden)
+            act.setData(("fl", fl))
+
+    def _on_fl_menu_triggered(self, action) -> None:
+        """Handle flightline menu selection."""
+        data = action.data()
+        if not data:
+            return
+        kind, val = data
+        if kind == "all":
+            self._on_fl_all_toggled(bool(val))
+        elif kind == "fl":
+            self._view_3d.toggle_flightline(val, action.isChecked())
+        self._rebuild_flightline_toggles()
 
     def _on_fl_all_toggled(self, checked: bool) -> None:
         """Show or hide all flightlines."""
