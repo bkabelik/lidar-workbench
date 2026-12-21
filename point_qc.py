@@ -26,6 +26,15 @@ from rasterio.transform import from_origin
 logger = logging.getLogger(__name__)
 
 
+def _get_real_tiles(database: Any) -> List[Dict[str, Any]]:
+    """Return real project tiles, excluding NOISE / *_noise companion pseudo-tiles."""
+    return [
+        t for t in database.get_all_tiles()
+        if str(t.get("status", "")).upper() != "NOISE"
+        and "_noise" not in str(t.get("id", "")).lower()
+    ]
+
+
 def get_project_crs_string(database: Any) -> str:
     """Retrieve the project CRS as an EPSG or WKT string."""
     if database is None:
@@ -165,7 +174,7 @@ def generate_density_raster(
     if database is None or tile_manager is None:
         raise ValueError("Both tile_manager and database must be provided.")
 
-    all_tiles = database.get_all_tiles()
+    all_tiles = _get_real_tiles(database)
     tile_dict = {t["id"]: t for t in all_tiles}
 
     if tile_ids is None or len(tile_ids) == 0:
@@ -382,7 +391,7 @@ def generate_strip_difference_raster(
     if database is None or tile_manager is None:
         raise ValueError("Both tile_manager and database must be provided.")
 
-    all_tiles = database.get_all_tiles()
+    all_tiles = _get_real_tiles(database)
     tile_dict = {t["id"]: t for t in all_tiles}
 
     if tile_ids is None or len(tile_ids) == 0:
@@ -548,7 +557,7 @@ def generate_max_strip_difference_raster(
     if database is None or tile_manager is None:
         raise ValueError("Both tile_manager and database must be provided.")
 
-    all_tiles = database.get_all_tiles()
+    all_tiles = _get_real_tiles(database)
     tile_dict = {t["id"]: t for t in all_tiles}
 
     if tile_ids is None or len(tile_ids) == 0:
@@ -698,7 +707,7 @@ def batch_export_all_strip_differences(
 
     from collections import defaultdict
 
-    all_tiles = database.get_all_tiles()
+    all_tiles = _get_real_tiles(database)
     strip_to_tiles = defaultdict(set)
 
     for t in all_tiles:
