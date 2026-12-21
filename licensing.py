@@ -341,7 +341,7 @@ class LicenseManager:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             return {"success": False, "error": str(e)}
@@ -440,7 +440,7 @@ class LicenseManager:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             return {"success": False, "error": str(e)}
