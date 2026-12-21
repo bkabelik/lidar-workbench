@@ -190,19 +190,25 @@ class _StripAdjustmentWorker(QThread):
                         }
 
                     valid_sids = [sid for sid in present if sid in tile_subsets]
+                    # Balance strip pairs per tile so high-numbered strips (e.g. Strip 110-135)
+                    # are never starved when >10 strips overlap in one tile.
+                    pairs_in_tile = [
+                        (valid_sids[i], valid_sids[j])
+                        for i in range(len(valid_sids))
+                        for j in range(i + 1, len(valid_sids))
+                    ]
+                    if len(pairs_in_tile) > 20:
+                        step_p = max(1, len(pairs_in_tile) // 20)
+                        pairs_in_tile = pairs_in_tile[::step_p][:20]
                     out_ties: List[TieSurface] = []
-                    for i in range(len(valid_sids)):
-                        for j in range(i + 1, len(valid_sids)):
-                            if len(out_ties) >= 150:
-                                break
-                            s1, s2 = valid_sids[i], valid_sids[j]
-                            ties = extract_tie_planes(
-                                tile_subsets[s1], tile_subsets[s2], s1, s2,
-                                patch_radius=1.2, min_patch_pts=15,
-                                max_roughness=0.03, max_samples=25,
-                            )
-                            if ties:
-                                out_ties.extend(ties[:18])
+                    for s1, s2 in pairs_in_tile:
+                        ties = extract_tie_planes(
+                            tile_subsets[s1], tile_subsets[s2], s1, s2,
+                            patch_radius=1.2, min_patch_pts=15,
+                            max_roughness=0.03, max_samples=20,
+                        )
+                        if ties:
+                            out_ties.extend(ties[:12])
                     return out_ties
 
                 n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
