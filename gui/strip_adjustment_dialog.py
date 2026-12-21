@@ -454,6 +454,8 @@ class _ApplyAdjustmentWorker(QThread):
             db_updates = []
 
             def _apply_one_tile(tid: str):
+                import time as _time
+                _t0 = _time.perf_counter()
                 if self._is_cancelled:
                     return None
                 tile_path = self.tile_manager.tile_las_path(tid) if self.tile_manager else None
@@ -545,7 +547,7 @@ class _ApplyAdjustmentWorker(QThread):
                     except OSError:
                         pass
 
-                return (tid, bbox, n_pts_out)
+                return (tid, bbox, n_pts_out, round(_time.perf_counter() - _t0, 3))
 
             # 4x parallel Apply is now safe with OPENBLAS_NUM_THREADS=1 + 2M-point chunking
             n_workers = min(4, max(1, os.cpu_count() or 4), n_tiles)
@@ -564,20 +566,32 @@ class _ApplyAdjustmentWorker(QThread):
                         )
                         res = fut.result()
                         if res is not None:
-                            tid, bbox, n_pts = res
+                            tid, bbox, n_pts, dur_s = res
                             modified_count += 1
                             if hasattr(self.tile_manager, "_point_cache"):
                                 self.tile_manager._point_cache.pop(tid, None)
-                            db_updates.append((tid, bbox, n_pts))
+                            db_updates.append((tid, bbox, n_pts, dur_s))
             finally:
                 shutil.rmtree(tmp_root, ignore_errors=True)
 
-            # Batch update database bounding boxes
+            # Batch update database bounding boxes & record per-tile StripAdj timing/history
             if self.database and db_updates:
+                import datetime as _dt
+                batch_id = f"stripadj_{_dt.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
                 try:
                     with self.database.connect() as conn:
-                        for tid, bbox, pt_cnt in db_updates:
+                        for tid, bbox, pt_cnt, dur_s in db_updates:
                             self.database.update_tile_bbox(conn, tid, bbox, point_count=pt_cnt)
+                            try:
+                                self.database.record_processing_time(
+                                    conn, tid, "stripadj",
+                                    duration_seconds=float(dur_s),
+                                    point_count=pt_cnt,
+                                    params={"steps": "Strip Adjustment"},
+                                    batch_id=batch_id,
+                                )
+                            except Exception:
+                                pass
                 except Exception as exc:
                     logger.warning("Failed to batch update tile bboxes in DB: %s", exc)
 

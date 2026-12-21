@@ -62,7 +62,7 @@ CREATE INDEX IF NOT EXISTS idx_edit_tile   ON edit_history(tile_id);
 CREATE TABLE IF NOT EXISTS processing_times (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tile_id         TEXT    NOT NULL,
-    step            TEXT    NOT NULL CHECK(step IN ('filter','pointcept','ground')),
+    step            TEXT    NOT NULL,
     duration_seconds REAL   NOT NULL,
     point_count     INTEGER,
     params          TEXT,   -- JSON with step-specific parameters
@@ -208,13 +208,13 @@ class Database:
         # Migrate: add NOISE to status CHECK constraint (v0.2)
         self._migrate_status_constraint(conn)
 
-        # Ensure processing_times table exists (v0.3+)
+        # Ensure processing_times table exists (v0.3+) and relax legacy step CHECK constraint
         self._ensure_table(
             conn, "processing_times",
             """CREATE TABLE IF NOT EXISTS processing_times (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 tile_id         TEXT    NOT NULL,
-                step            TEXT    NOT NULL CHECK(step IN ('filter','pointcept','ground')),
+                step            TEXT    NOT NULL,
                 duration_seconds REAL   NOT NULL,
                 point_count     INTEGER,
                 params          TEXT,
@@ -223,6 +223,7 @@ class Database:
                 FOREIGN KEY (tile_id) REFERENCES tiles(id)
             )""",
         )
+        self._migrate_processing_times_constraint(conn)
         self._ensure_table(
             conn, "idx_pt_tile", "CREATE INDEX IF NOT EXISTS idx_pt_tile ON processing_times(tile_id)",
         )
@@ -232,6 +233,46 @@ class Database:
         self._ensure_table(
             conn, "idx_pt_batch", "CREATE INDEX IF NOT EXISTS idx_pt_batch ON processing_times(batch_id)",
         )
+
+    def _migrate_processing_times_constraint(self, conn: sqlite3.Connection) -> None:
+        """Relax legacy CHECK(step IN ('filter','pointcept','ground')) so any step (stripadj, bathy, edit, etc.) can be logged."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='processing_times'"
+        ).fetchone()
+        if not row or not row[0] or "CHECK" not in row[0].upper():
+            return
+        try:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript(
+                """
+                CREATE TABLE processing_times_new (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tile_id          TEXT    NOT NULL,
+                    step             TEXT    NOT NULL,
+                    duration_seconds REAL    NOT NULL,
+                    point_count      INTEGER,
+                    params           TEXT,
+                    batch_id         TEXT,
+                    timestamp        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (tile_id) REFERENCES tiles(id)
+                );
+                INSERT INTO processing_times_new (id, tile_id, step, duration_seconds, point_count, params, batch_id, timestamp)
+                SELECT id, tile_id, step, duration_seconds, point_count, params, batch_id, timestamp FROM processing_times;
+                DROP TABLE processing_times;
+                ALTER TABLE processing_times_new RENAME TO processing_times;
+                CREATE INDEX IF NOT EXISTS idx_pt_tile ON processing_times(tile_id);
+                CREATE INDEX IF NOT EXISTS idx_pt_step ON processing_times(step);
+                CREATE INDEX IF NOT EXISTS idx_pt_batch ON processing_times(batch_id);
+                """
+            )
+            conn.execute("PRAGMA foreign_keys=ON")
+            logger.info("Migrated processing_times table: relaxed step CHECK constraint")
+        except Exception as exc:
+            logger.warning("Could not migrate processing_times constraint: %s", exc)
+            try:
+                conn.execute("PRAGMA foreign_keys=ON")
+            except Exception:
+                pass
 
     def _ensure_table(self, conn: sqlite3.Connection, name: str, sql: str) -> None:
         """Create a table/index if it does not already exist."""
@@ -770,3 +811,77 @@ class Database:
                    ORDER BY first_ts DESC"""
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_tile_history_map(self) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Return a chronological per-tile modification & processing history combining
+        `processing_times` (with durations & timestamps) and `edit_history` (manual edits).
+        """
+        history: Dict[str, List[Dict[str, Any]]] = {}
+        with self.connect() as conn:
+            try:
+                pt_rows = conn.execute(
+                    """SELECT tile_id, step, duration_seconds, point_count, params, batch_id, timestamp
+                       FROM processing_times
+                       ORDER BY timestamp ASC, id ASC"""
+                ).fetchall()
+                for r in pt_rows:
+                    tid = r["tile_id"]
+                    details = ""
+                    if r["params"]:
+                        try:
+                            p = json.loads(r["params"])
+                            if isinstance(p, dict):
+                                parts = []
+                                if p.get("mode"):
+                                    parts.append(str(p["mode"]))
+                                if p.get("preset"):
+                                    parts.append(str(p["preset"]))
+                                if p.get("steps"):
+                                    parts.append(str(p["steps"]))
+                                if p.get("model"):
+                                    parts.append(str(p["model"]))
+                                details = " · ".join(parts)
+                        except Exception:
+                            pass
+                    history.setdefault(tid, []).append({
+                        "step": str(r["step"]),
+                        "timestamp": str(r["timestamp"] or ""),
+                        "duration_s": round(float(r["duration_seconds"] or 0.0), 2),
+                        "point_count": int(r["point_count"]) if r["point_count"] is not None else None,
+                        "details": details,
+                    })
+            except Exception:
+                pass
+
+            try:
+                ed_rows = conn.execute(
+                    """SELECT tile_id, timestamp, command
+                       FROM edit_history
+                       ORDER BY timestamp ASC, id ASC"""
+                ).fetchall()
+                for r in ed_rows:
+                    tid = r["tile_id"]
+                    details = "Manual edit"
+                    if r["command"]:
+                        try:
+                            cmd = json.loads(r["command"])
+                            if isinstance(cmd, dict):
+                                action = cmd.get("action") or cmd.get("type") or "edit"
+                                cnt = cmd.get("count") or cmd.get("n_points")
+                                target = cmd.get("new_class") or cmd.get("target_class")
+                                details = f"{action}" + (f" ({cnt:,} pts)" if isinstance(cnt, int) else "") + (f" -> class {target}" if target is not None else "")
+                        except Exception:
+                            pass
+                    history.setdefault(tid, []).append({
+                        "step": "edited",
+                        "timestamp": str(r["timestamp"] or ""),
+                        "duration_s": 0.0,
+                        "details": details,
+                    })
+            except Exception:
+                pass
+
+        for tid, items in history.items():
+            items.sort(key=lambda x: x.get("timestamp") or "")
+        return history

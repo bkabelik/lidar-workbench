@@ -2514,15 +2514,24 @@ class MainWindow(QMainWindow):
             try:
                 tiles_data = []
                 tile_steps = defaultdict(set)
+                tile_history_map = {}
                 try:
-                    with db_ref.connect() as conn:
-                        pt_rows = conn.execute("SELECT tile_id, step FROM processing_times").fetchall()
-                        for pt_tid, pt_step in pt_rows:
-                            tile_steps[pt_tid].add(pt_step)
+                    tile_history_map = db_ref.get_tile_history_map()
+                    for pt_tid, hist_list in tile_history_map.items():
+                        for h_item in hist_list:
+                            if h_item.get("step"):
+                                tile_steps[pt_tid].add(h_item["step"])
                 except Exception:
-                    pass
+                    try:
+                        with db_ref.connect() as conn:
+                            pt_rows = conn.execute("SELECT tile_id, step FROM processing_times").fetchall()
+                            for pt_tid, pt_step in pt_rows:
+                                tile_steps[pt_tid].add(pt_step)
+                    except Exception:
+                        pass
 
                 tiles = db_ref.get_all_tiles()
+                node_label = platform.node()
                 for t in tiles:
                     tid = t["id"]
                     status = t.get("status", "IMPORTED")
@@ -2537,6 +2546,8 @@ class MainWindow(QMainWindow):
                     steps = ["import"]
                     if "filter" in actual or status in ("FILTERED", "GROUND", "CLASSIFIED", "BATHY", "EDITED"):
                         steps.append("filter")
+                    if "stripadj" in actual:
+                        steps.append("stripadj")
                     if "ground" in actual or status == "GROUND":
                         steps.append("ground")
                     if "pointcept" in actual or status == "CLASSIFIED":
@@ -2546,6 +2557,15 @@ class MainWindow(QMainWindow):
                     if "edited" in actual or status == "EDITED":
                         steps.append("edited")
 
+                    hist_items = tile_history_map.get(tid, [])
+                    # Keep up to the 50 most recent history entries per tile with node info
+                    hist_payload = [
+                        {**item, "node": item.get("node") or node_label}
+                        for item in hist_items[-50:]
+                    ]
+                    total_dur = round(sum(float(it.get("duration_s") or 0.0) for it in hist_items), 2)
+                    last_mod = t.get("last_modified") or (hist_items[-1].get("timestamp") if hist_items else None)
+
                     tiles_data.append({
                         "tile_id": tid,
                         "status": status,
@@ -2553,6 +2573,9 @@ class MainWindow(QMainWindow):
                         "qc_status": qc_status,
                         "qc_comment": qc_comment,
                         "processing_steps": steps,
+                        "processing_history": hist_payload,
+                        "total_processing_seconds": total_dur,
+                        "last_modified": str(last_mod) if last_mod else None,
                     })
 
                 res = lic.sync_project(
