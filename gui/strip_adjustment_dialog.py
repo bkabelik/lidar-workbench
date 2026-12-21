@@ -208,7 +208,9 @@ class _StripAdjustmentWorker(QThread):
                             max_roughness=0.03, max_samples=20,
                         )
                         if ties:
-                            out_ties.extend(ties[:12])
+                            # Reject submerged riverbed vs water-surface mismatches (>15 cm)
+                            clean_ties = [t for t in ties if abs(t.residual) <= 0.15]
+                            out_ties.extend(clean_ties[:12])
                     return out_ties
 
                 n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
@@ -526,9 +528,8 @@ class _ApplyAdjustmentWorker(QThread):
 
                 return (tid, bbox, n_pts_out)
 
-            # Run Apply sequentially in this QThread (disk I/O already saturates at 1 stream on
-            # 20M+ point LAS tiles and avoids any OpenBLAS/laspy multi-thread contention).
-            n_workers = 1
+            # 4x parallel Apply is now safe with OPENBLAS_NUM_THREADS=1 + 2M-point chunking
+            n_workers = min(4, max(1, os.cpu_count() or 4), n_tiles)
             done_cnt = 0
             try:
                 with ThreadPoolExecutor(max_workers=n_workers) as pool:

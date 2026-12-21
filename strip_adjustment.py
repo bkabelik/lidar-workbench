@@ -1018,45 +1018,46 @@ def apply_strip_corrections(
     out_y = ys.copy()
     out_z = zs.copy()
 
-    # Step 2: Boresight rotations around scanner center
+    # Step 2: Boresight rotations around scanner center (per-point heading, matches Step 2 Jacobian exactly)
     if abs(correction.droll) > 1e-6 or abs(correction.dpitch) > 1e-6 or abs(correction.dyaw) > 1e-6:
         roll_rad = math.radians(correction.droll)
         pitch_rad = math.radians(correction.dpitch)
         yaw_rad = math.radians(correction.dyaw)
 
-        if trajectory is not None and len(times) > 0:
+        if trajectory is not None and len(times) > 0 and len(trajectory.times) > 0:
             tx, ty, tz = trajectory.interpolate_position(times)
             _, _, q_yaw = trajectory.interpolate_attitude(times)
-            # Compute average heading for strip rotation
-            mean_yaw_rad = math.radians(float(q_yaw.mean()))
-            a_roll = np.array([math.sin(mean_yaw_rad), math.cos(mean_yaw_rad), 0.0])
-            a_pitch = np.array([math.cos(mean_yaw_rad), -math.sin(mean_yaw_rad), 0.0])
-        elif strip_origin is not None:
-            tx = np.full_like(out_x, strip_origin[0])
-            ty = np.full_like(out_y, strip_origin[1])
-            tz = np.full_like(out_z, strip_origin[2])
-            a_roll = np.array([0.0, 1.0, 0.0])
-            a_pitch = np.array([1.0, 0.0, 0.0])
+            t_lo, t_hi = float(trajectory.times[0]) - 5.0, float(trajectory.times[-1]) + 5.0
+            dist_sq = (out_x - tx) ** 2 + (out_y - ty) ** 2 + (out_z - tz) ** 2
+            bad = (times < t_lo) | (times > t_hi) | (dist_sq > 9_000_000.0)
+            if np.any(bad):
+                tx = np.where(bad, out_x, tx)
+                ty = np.where(bad, out_y, ty)
+                tz = np.where(bad, out_z + 400.0, tz)
+                q_yaw = np.where(bad, 0.0, q_yaw)
+            y_rad = np.deg2rad(q_yaw)
+            sin_y = np.sin(y_rad)
+            cos_y = np.cos(y_rad)
         else:
-            tx = np.full_like(out_x, out_x.mean())
-            ty = np.full_like(out_y, out_y.mean())
-            tz = np.full_like(out_z, out_z.max() + 400.0)
-            a_roll = np.array([0.0, 1.0, 0.0])
-            a_pitch = np.array([1.0, 0.0, 0.0])
+            tx = out_x.copy()
+            ty = out_y.copy()
+            tz = out_z + 400.0
+            sin_y = np.zeros_like(out_x)
+            cos_y = np.ones_like(out_x)
 
-        a_yaw = np.array([0.0, 0.0, 1.0])
+        # Small-angle rotation vector ω = roll*a_roll + pitch*a_pitch + yaw*a_yaw
+        # Matches Step 2 Jacobian: δp = ω × r (exact per-point heading, zero 0°/360° wraparound bug)
+        wx = roll_rad * sin_y + pitch_rad * cos_y
+        wy = roll_rad * cos_y - pitch_rad * sin_y
+        wz = np.full_like(out_x, yaw_rad)
 
-        R_roll = rodrigues_rotation(a_roll, roll_rad)
-        R_pitch = rodrigues_rotation(a_pitch, pitch_rad)
-        R_yaw = rodrigues_rotation(a_yaw, yaw_rad)
-        R_total = R_yaw @ R_pitch @ R_roll
+        rx = out_x - tx
+        ry = out_y - ty
+        rz = out_z - tz
 
-        dx_rel = out_x - tx
-        dy_rel = out_y - ty
-        dz_rel = out_z - tz
-
-        pts_rel = np.column_stack((dx_rel, dy_rel, dz_rel))
-        pts_rot = np.dot(pts_rel, R_total.T)
+        out_x = out_x + (wy * rz - wz * ry)
+        out_y = out_y + (wz * rx - wx * rz)
+        out_z = out_z + (wx * ry - wy * rx)
 
         out_x = tx + pts_rot[:, 0]
         out_y = ty + pts_rot[:, 1]
