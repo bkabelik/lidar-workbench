@@ -165,26 +165,44 @@ class _StripAdjustmentWorker(QThread):
                     zs = np.asarray(las.z, dtype=np.float64)
                     ts = np.asarray(las.gps_time, dtype=np.float64) if hasattr(las, "gps_time") else np.zeros_like(zs)
 
+                    # Hard-surface pre-filter for sub-cm tie-planes (beats rigid RIEGL calibration):
+                    # 1. Exclude noise (7, 18), vegetation (3, 4, 5), and water/bathy (9, 40, 41, 42)
+                    # 2. Prefer single-return points (number_of_returns == 1) to eliminate tree canopy
+                    #    and water-column returns even on unclassified tiles.
+                    hard_mask = np.ones(len(zs), dtype=bool)
+                    if hasattr(las, "classification"):
+                        cls = np.asarray(las.classification, dtype=np.uint8)
+                        hard_mask &= ~np.isin(cls, [3, 4, 5, 7, 9, 18, 40, 41, 42])
+                    if hasattr(las, "number_of_returns"):
+                        num_ret = np.asarray(las.number_of_returns, dtype=np.uint8)
+                        single_ret = (num_ret == 1)
+                        # Only apply single-return gate when single returns exist (guards synthetic/stripped LAS)
+                        if np.any(single_ret):
+                            hard_mask &= single_ret
+
                     tile_subsets = {}
                     for sid in present:
-                        mask = (psids == sid)
+                        mask = (psids == sid) & hard_mask
+                        if int(np.count_nonzero(mask)) < 15:
+                            continue
                         tile_subsets[sid] = {
                             "x": xs[mask], "y": ys[mask], "z": zs[mask], "gps_time": ts[mask],
                         }
 
+                    valid_sids = [sid for sid in present if sid in tile_subsets]
                     out_ties: List[TieSurface] = []
-                    for i in range(len(present)):
-                        for j in range(i + 1, len(present)):
-                            if len(out_ties) >= 50:
+                    for i in range(len(valid_sids)):
+                        for j in range(i + 1, len(valid_sids)):
+                            if len(out_ties) >= 150:
                                 break
-                            s1, s2 = present[i], present[j]
+                            s1, s2 = valid_sids[i], valid_sids[j]
                             ties = extract_tie_planes(
                                 tile_subsets[s1], tile_subsets[s2], s1, s2,
-                                patch_radius=1.5, min_patch_pts=15,
-                                max_roughness=0.04, max_samples=40,
+                                patch_radius=1.2, min_patch_pts=15,
+                                max_roughness=0.03, max_samples=25,
                             )
                             if ties:
-                                out_ties.extend(ties)
+                                out_ties.extend(ties[:18])
                     return out_ties
 
                 n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
@@ -207,10 +225,10 @@ class _StripAdjustmentWorker(QThread):
                         except Exception as exc:
                             logger.debug("Tile tie extraction failed: %s", exc)
 
-            # Subsample across the whole dataset if total tie surfaces exceed 8,000
-            if len(all_tie_surfaces) > 8000:
-                step = len(all_tie_surfaces) // 8000
-                all_tie_surfaces = all_tie_surfaces[::step][:8000]
+            # Subsample across the whole dataset if total tie surfaces exceed 25,000
+            if len(all_tie_surfaces) > 25000:
+                step = len(all_tie_surfaces) // 25000
+                all_tie_surfaces = all_tie_surfaces[::step][:25000]
 
             # ── Mode B: In-memory fallback (used in standalone unit tests) ─
             elif self.strip_data_map is not None:
