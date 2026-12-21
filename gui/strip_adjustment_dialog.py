@@ -251,10 +251,11 @@ class _StripAdjustmentWorker(QThread):
                         except Exception as exc:
                             logger.debug("Tile tie extraction failed: %s", exc)
 
-            # Subsample across the whole dataset if total tie surfaces exceed 25,000
+            # Uniformly subsample across the whole dataset if total tie surfaces exceed 25,000
+            # (Never use integer-division stride `len // 25000`, which equals 1 for 25k..49k and truncates the tail!)
             if len(all_tie_surfaces) > 25000:
-                step = len(all_tie_surfaces) // 25000
-                all_tie_surfaces = all_tie_surfaces[::step][:25000]
+                keep_idx = np.linspace(0, len(all_tie_surfaces) - 1, 25000, dtype=np.int64)
+                all_tie_surfaces = [all_tie_surfaces[int(i)] for i in keep_idx]
 
             # ── Mode B: In-memory fallback (used in standalone unit tests) ─
             elif self.strip_data_map is not None:
