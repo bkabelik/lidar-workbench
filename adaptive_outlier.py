@@ -827,15 +827,19 @@ def classify_outliers_adaptive(
         tree = cKDTree(pts_surv)
         import multiprocessing as _mp
         kd_workers = 1 if _mp.current_process().name != "MainProcess" else -1
-        dists, nbrs = tree.query(pts_surv, k=k_large + 1, workers=kd_workers)
-        # Drop self (index 0)
-        d_large = dists[:, 1:]
-        n_large = nbrs[:, 1:]
-        d_small = d_large[:, :k_small]
-        n_small = n_large[:, :k_small]
-
-        mean_d_large = d_large.mean(axis=1)
-        mean_d_small = d_small.mean(axis=1)
+        # Chunked kNN query: computes 1D mean_d_large & mean_d_small in ~120 MB peak RAM
+        # instead of allocating multi-GB (N, k) dists/nbrs matrices on 10M+ point tiles.
+        n_surv = len(surv_idx)
+        mean_d_large = np.empty(n_surv, dtype=np.float32)
+        mean_d_small = np.empty(n_surv, dtype=np.float32)
+        _Q_CHUNK = 400_000
+        for q0 in range(0, n_surv, _Q_CHUNK):
+            q1 = min(n_surv, q0 + _Q_CHUNK)
+            d_blk, _ = tree.query(pts_surv[q0:q1], k=k_large + 1, workers=kd_workers)
+            d_l = d_blk[:, 1:]
+            mean_d_large[q0:q1] = d_l.mean(axis=1)
+            mean_d_small[q0:q1] = d_l[:, :k_small].mean(axis=1)
+            del d_blk, d_l
 
         # 4a. Return-aware radiometric weighting on k-NN distance
         rad_factor = np.ones(len(surv_idx), dtype=np.float64)
@@ -899,9 +903,19 @@ def classify_outliers_adaptive(
         norm_l_z = np.ones(len(surv_idx), dtype=np.float64)
         res_s_all = np.zeros(len(surv_idx), dtype=np.float64)
 
+        def _query_nbrs_chunked(indices: np.ndarray) -> np.ndarray:
+            m_idx = len(indices)
+            out_n = np.empty((m_idx, k_large), dtype=np.int64)
+            for q0 in range(0, m_idx, _Q_CHUNK):
+                q1 = min(m_idx, q0 + _Q_CHUNK)
+                _, nb_blk = tree.query(pts_surv[indices[q0:q1]], k=k_large + 1, workers=kd_workers)
+                out_n[q0:q1] = nb_blk[:, 1:]
+            return out_n
+
         if len(pca_cand_idx) > 0:
-            l1_s, l2_s, res_s, norm_s = _pca_stats(n_small[pca_cand_idx])
-            l1_l, l2_l, res_l, norm_l = _pca_stats(n_large[pca_cand_idx])
+            cand_n_large = _query_nbrs_chunked(pca_cand_idx)
+            l1_s, l2_s, res_s, norm_s = _pca_stats(cand_n_large[:, :k_small])
+            l1_l, l2_l, res_l, norm_l = _pca_stats(cand_n_large)
             linearity_s = (l1_s - l2_s) / np.maximum(l1_s, 1e-12)
             linearity_l = (l1_l - l2_l) / np.maximum(l1_l, 1e-12)
             is_linear[pca_cand_idx] = (linearity_s > 0.70) | (linearity_l > 0.70)
@@ -910,6 +924,7 @@ def classify_outliers_adaptive(
             unstable_normal[pca_cand_idx] = np.degrees(np.arccos(dot)) > params.max_normal_angle_deg
             norm_l_z[pca_cand_idx] = np.abs(norm_l[:, 2])
             res_s_all[pca_cand_idx] = res_s
+            del cand_n_large
 
         is_vertical_or_linear = (is_planar & (norm_l_z < 0.55)) | is_linear
         pca_reject = (~is_linear) & (~is_planar) & unstable_normal & (~surv_canopy) & sparse_for_pca & (res_s_all > params.max_plane_residual_m)
@@ -917,12 +932,15 @@ def classify_outliers_adaptive(
         deferred_high = deferred_high_cand & (~is_linear)
         final_reject = (sor_reject & (~surv_canopy) & (~is_vertical_or_linear)) | extreme_sor | pca_reject | deferred_high
 
-        rej_pts = surv_idx[final_reject]
+        rej_surv_pos = np.flatnonzero(final_reject)
+        rej_pts = surv_idx[rej_surv_pos]
         if len(rej_pts) > 0:
-            local_med_z = np.median(zs[surv_idx[n_large[final_reject]]], axis=1)
+            rej_n_large = _query_nbrs_chunked(rej_surv_pos)
+            local_med_z = np.median(zs[surv_idx[rej_n_large]], axis=1)
             below_local = zs[rej_pts] < (local_med_z - 0.5)
             class_7[rej_pts[below_local]] = True
             class_18[rej_pts[~below_local]] = True
+            del rej_n_large
 
         # Post-Step-4 3D Voxel Connected Components cleanup
         surv_post = np.flatnonzero(~(class_7 | class_18))
@@ -943,10 +961,12 @@ def classify_outliers_adaptive(
                 cc_spos = surv_pos[cc_small_global]
                 need_lin = cc_spos[(cc_spos >= 0) & (~pca_cand_mask[np.maximum(cc_spos, 0)])]
                 if len(need_lin) > 0:
-                    l1s, l2s, _, _ = _pca_stats(n_small[need_lin])
-                    l1l, l2l, _, _ = _pca_stats(n_large[need_lin])
+                    need_n_large = _query_nbrs_chunked(need_lin)
+                    l1s, l2s, _, _ = _pca_stats(need_n_large[:, :k_small])
+                    l1l, l2l, _, _ = _pca_stats(need_n_large)
                     lin_vals = ((l1s - l2s) / np.maximum(l1s, 1e-12) > 0.70) | ((l1l - l2l) / np.maximum(l1l, 1e-12) > 0.70)
                     lin_full[surv_idx[need_lin]] = lin_vals
+                    del need_n_large
             cc_reject = cc_tiny | (cc_small & (~lin_full[surv_post]))
             if np.any(cc_reject):
                 cc_pts = surv_post[cc_reject]
