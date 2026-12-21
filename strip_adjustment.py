@@ -494,8 +494,8 @@ class StripAdjustmentSolver:
             return {sid: (0.0, 0.0, 0.0) for sid in self.strip_ids}
 
         if n_ties > 25000:
-            step = n_ties // 25000
-            valid_ties = valid_ties[::step][:25000]
+            keep_idx = np.linspace(0, n_ties - 1, 25000, dtype=np.int64)
+            valid_ties = [valid_ties[int(i)] for i in keep_idx]
             n_ties = len(valid_ties)
 
         n_params = 3 * n_strips
@@ -627,8 +627,8 @@ class StripAdjustmentSolver:
 
         # Subsample if excessively large to keep solving instantaneous (max 10,000)
         if n_ties > 25000:
-            step = n_ties // 25000
-            valid_ties = valid_ties[::step][:25000]
+            keep_idx = np.linspace(0, n_ties - 1, 25000, dtype=np.int64)
+            valid_ties = [valid_ties[int(i)] for i in keep_idx]
             n_ties = len(valid_ties)
 
         # Vectorized batch-interpolation of sensor poses grouped by strip
