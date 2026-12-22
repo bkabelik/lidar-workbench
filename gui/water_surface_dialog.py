@@ -886,16 +886,32 @@ class _WSM2DMapView(QWidget):
         self._rebuild_channel_raster()
         self._fit_extent()
 
-    def set_centerline(self, centerline: Optional[RiverCenterline]) -> None:
+    def set_centerline(
+        self,
+        centerline: Optional[RiverCenterline],
+        extra_centerlines: Optional[List[RiverCenterline]] = None,
+    ) -> None:
         self._centerline = centerline
+        self._extra_centerlines = list(extra_centerlines) if extra_centerlines else []
+        all_cls = []
         if centerline is not None and len(centerline.vertices) >= 2:
-            total_len = centerline.total_length
-            num_pts = max(50, int(total_len / 5.0))
-            s_samples = np.linspace(0.0, total_len, num_pts)
-            pts = [centerline.evaluate(s)[0] for s in s_samples]
-            xs = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-            self._centerline_curve.setData(xs, ys)
+            all_cls.append(centerline)
+        for ecl in self._extra_centerlines:
+            if ecl is not None and len(ecl.vertices) >= 2:
+                all_cls.append(ecl)
+        if all_cls:
+            xs, ys = [], []
+            for idx_c, cl in enumerate(all_cls):
+                if idx_c > 0:
+                    xs.append(np.nan)
+                    ys.append(np.nan)
+                total_len = cl.total_length
+                num_pts = max(25, int(total_len / 5.0))
+                s_samples = np.linspace(0.0, total_len, num_pts)
+                pts = [cl.evaluate(s)[0] for s in s_samples]
+                xs.extend(p[0] for p in pts)
+                ys.extend(p[1] for p in pts)
+            self._centerline_curve.setData(np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64), connect="finite")
             self._fit_extent()
         else:
             self._centerline_curve.setData([], [])
@@ -906,6 +922,8 @@ class _WSM2DMapView(QWidget):
         stations: np.ndarray,
         locked_mask: np.ndarray,
         corridor_width: float,
+        centerlines: Optional[List[RiverCenterline]] = None,
+        section_way_idx: Optional[np.ndarray] = None,
     ) -> None:
         self._centerline = centerline
         self._stations = stations
@@ -913,7 +931,7 @@ class _WSM2DMapView(QWidget):
         self._corridor_width = corridor_width
         self._section_endpoints = []
 
-        if centerline is None or len(stations) == 0:
+        if (centerline is None and not centerlines) or len(stations) == 0:
             self._sections_curve_normal.setData([], [])
             self._sections_curve_locked.setData([], [])
             self._current_curve.setData([], [])
@@ -924,7 +942,14 @@ class _WSM2DMapView(QWidget):
         x_lock, y_lock = [], []
 
         for idx, s in enumerate(stations):
-            pos, tangent, normal = centerline.evaluate(float(s))
+            cl = centerline
+            if centerlines is not None and section_way_idx is not None and idx < len(section_way_idx):
+                w_i = int(section_way_idx[idx])
+                if 0 <= w_i < len(centerlines):
+                    cl = centerlines[w_i]
+            if cl is None:
+                continue
+            pos, tangent, normal = cl.evaluate(float(s))
             p_left = (pos[0] - normal[0] * half_w, pos[1] - normal[1] * half_w)
             p_right = (pos[0] + normal[0] * half_w, pos[1] + normal[1] * half_w)
             self._section_endpoints.append((p_left, p_right))
@@ -1096,6 +1121,8 @@ class WaterSurfaceDialog(QDialog):
         # Centerline and cross-section state
         self._full_centerline: Optional[RiverCenterline] = None
         self._centerline: Optional[RiverCenterline] = None
+        self._multi_centerlines: List[Tuple[str, RiverCenterline]] = []  # [(name, centerline), ...]
+        self._section_way_idx: np.ndarray = np.array([], dtype=np.int32)
         self._bathy_s_range: Optional[Tuple[float, float]] = None
         self._stations: np.ndarray = np.array([])
         self._water_levels: np.ndarray = np.array([])
@@ -1439,23 +1466,31 @@ class WaterSurfaceDialog(QDialog):
             self._osm_ways = ways
             self._river_combo.blockSignals(True)
             self._river_combo.clear()
-            for w in ways:
+            if len(ways) >= 2:
+                tot_in = sum(w.get("length_inside_m", 0.0) or w.get("length_m", 0.0) for w in ways)
+                self._river_combo.addItem(
+                    f"🌊 All Waterways ({len(ways)} found — {tot_in:.0f} m total)",
+                    -1,
+                )
+            for idx_w, w in enumerate(ways):
                 l_in = w.get("length_inside_m", 0.0)
                 l_tot = w.get("length_m", 0.0)
                 if l_in > 0:
                     label = f"{w['name']} ({w['waterway'].capitalize()} — {l_in:.0f} m in project, {l_tot:.0f} m total)"
                 else:
                     label = f"{w['name']} ({w['waterway'].capitalize()} — {l_tot:.0f} m total)"
-                self._river_combo.addItem(label)
+                self._river_combo.addItem(label, idx_w)
+            # Default to the top-ranked primary waterway (index 1 if "All Waterways" is at 0)
+            default_idx = 1 if len(ways) >= 2 else 0
+            self._river_combo.setCurrentIndex(default_idx)
             self._river_combo.blockSignals(False)
             self._river_combo.setVisible(True)
 
-            # Auto-select the top-ranked river (ranked by coverage inside project)
-            self._on_river_combo_selected(0)
+            self._on_river_combo_selected(default_idx)
             top_name = ways[0]["name"]
             top_len = ways[0].get("length_inside_m", ways[0]["length_m"])
             self._status_label.setText(
-                f"Found {len(ways)} waterway(s) in OpenStreetMap. Auto-selected '{top_name}' ({top_len:.0f} m in project)."
+                f"Found {len(ways)} waterway(s) in OpenStreetMap. Auto-selected '{top_name}' ({top_len:.0f} m) — or pick 'All Waterways' from the dropdown."
             )
         except Exception as exc:
             logger.exception("OSM fetch failed")
@@ -1465,12 +1500,12 @@ class WaterSurfaceDialog(QDialog):
             QApplication.restoreOverrideCursor()
 
     def _on_river_combo_selected(self, index: int):
-        if not hasattr(self, "_osm_ways") or not (0 <= index < len(self._osm_ways)):
+        if not hasattr(self, "_osm_ways") or index < 0:
             return
-        selected_way = self._osm_ways[index]
-        verts = selected_way["vertices"]
+        way_idx = self._river_combo.itemData(index)
+        if way_idx is None:
+            way_idx = index
 
-        # Clip centerline to survey/project bounding box if available
         bbox = self._project_bbox
         if bbox is None and self._all_xs is not None and len(self._all_xs) > 0:
             bbox = (
@@ -1479,6 +1514,55 @@ class WaterSurfaceDialog(QDialog):
                 float(np.max(self._all_xs)),
                 float(np.max(self._all_ys)),
             )
+
+        # Clear cached points & sections when switching waterway selection
+        self._all_xs = None
+        self._cached_sections = []
+        self._stations = np.array([])
+        self._water_levels = np.array([])
+        self._section_way_idx = np.array([], dtype=np.int32)
+        self._bathy_s_range = None
+
+        if int(way_idx) == -1:
+            # All Waterways mode: clip every OSM waterway to survey bbox
+            multi_cls: List[Tuple[str, RiverCenterline]] = []
+            for w in self._osm_ways:
+                verts = w["vertices"]
+                if bbox is not None and len(verts) >= 2:
+                    chains = clip_polyline_to_bbox(verts, bbox, buffer_m=30.0)
+                    for ci, ch in enumerate(chains):
+                        if len(ch) >= 2:
+                            cl = RiverCenterline(ch)
+                            if cl.total_length >= 5.0:
+                                w_label = w["name"] if len(chains) == 1 else f"{w['name']} #{ci + 1}"
+                                multi_cls.append((w_label, cl))
+                elif len(verts) >= 2:
+                    cl = RiverCenterline(verts)
+                    if cl.total_length >= 5.0:
+                        multi_cls.append((w["name"], cl))
+
+            if not multi_cls:
+                return
+            self._multi_centerlines = multi_cls
+            self._full_centerline = multi_cls[0][1]
+            self._centerline = multi_cls[0][1]
+            tot_len = sum(cl.total_length for _, cl in multi_cls)
+            self._centerline_path_edit.setText(
+                f"[OSM: All {len(multi_cls)} Waterways, {tot_len:.1f} m total in survey]"
+            )
+            self._status_label.setText(
+                f"Active: All {len(multi_cls)} waterways ({tot_len:.1f} m total). Click '▶ Generate Cross-Sections'."
+            )
+            self._limit_bathy_cb.setEnabled(False)
+            self._bathy_reach_label.setText(f"(All {len(multi_cls)} waterways active)")
+            if hasattr(self, "_map_2d") and self._map_2d is not None:
+                self._map_2d.set_centerline(multi_cls[0][1], extra_centerlines=[cl for _, cl in multi_cls[1:]])
+            return
+
+        if not (0 <= int(way_idx) < len(self._osm_ways)):
+            return
+        selected_way = self._osm_ways[int(way_idx)]
+        verts = selected_way["vertices"]
 
         if bbox is not None and len(verts) >= 2:
             chains = clip_polyline_to_bbox(verts, bbox, buffer_m=30.0)
@@ -1489,12 +1573,7 @@ class WaterSurfaceDialog(QDialog):
 
         self._full_centerline = RiverCenterline(verts)
         self._centerline = self._full_centerline
-        # Clear cached points so points for this new corridor will be loaded
-        self._all_xs = None
-        self._cached_sections = []
-        self._stations = np.array([])
-        self._water_levels = np.array([])
-        self._bathy_s_range = None
+        self._multi_centerlines = [(selected_way["name"], self._centerline)]
         self._centerline_path_edit.setText(
             f"[OSM: {selected_way['name']} ({selected_way['waterway']}), {self._centerline.total_length:.1f} m clipped to survey]"
         )
@@ -1581,8 +1660,11 @@ class WaterSurfaceDialog(QDialog):
             import inspect
             sig = inspect.signature(self._load_points_func)
             if "centerline_verts" in sig.parameters:
-                verts = (self._full_centerline.vertices if self._full_centerline is not None
-                         else (self._centerline.vertices if self._centerline else None))
+                if len(self._multi_centerlines) > 1:
+                    verts = np.vstack([cl.vertices for _, cl in self._multi_centerlines])
+                else:
+                    verts = (self._full_centerline.vertices if self._full_centerline is not None
+                             else (self._centerline.vertices if self._centerline else None))
                 data = self._load_points_func(centerline_verts=verts)
             else:
                 data = self._load_points_func()
@@ -1628,120 +1710,164 @@ class WaterSurfaceDialog(QDialog):
             )
         return True
 
+    def _refresh_map_sections(self) -> None:
+        if hasattr(self, "_map_2d") and self._map_2d is not None:
+            cls_list = [cl for _, cl in self._multi_centerlines] if len(self._multi_centerlines) > 1 else None
+            way_idx = self._section_way_idx if (cls_list is not None and len(self._section_way_idx) == len(self._stations)) else None
+            self._map_2d.set_sections(
+                self._centerline, self._stations, self._locked_mask, self._corridor_width,
+                centerlines=cls_list, section_way_idx=way_idx,
+            )
+
     def _on_generate_sections(self):
-        if self._centerline is None:
+        if self._centerline is None and not self._multi_centerlines:
             QMessageBox.warning(self, "Missing Centerline", "Please select or draw a river centerline first.")
             return
 
         if not self._ensure_points_loaded():
             return
 
-        # If limiting to bathymetry reach and reach is available, ensure centerline is trimmed
-        if self._limit_bathy_cb.isChecked() and self._bathy_s_range is not None and self._full_centerline is not None:
+        is_multi = len(self._multi_centerlines) > 1
+        # If single waterway and limiting to bathymetry reach, ensure centerline is trimmed
+        if not is_multi and self._limit_bathy_cb.isChecked() and self._bathy_s_range is not None and self._full_centerline is not None:
             s_min, s_max = self._bathy_s_range
             self._centerline = self._full_centerline.trim(s_min, s_max)
 
+        active_ways: List[Tuple[str, RiverCenterline]] = (
+            self._multi_centerlines if is_multi else [("Active River", self._centerline)]
+        )
+
         self._corridor_width = self._width_spin.value()
         self._section_spacing = self._spacing_spin.value()
-
-        self._stations = self._centerline.sample_stations(self._section_spacing)
-        n_sec = len(self._stations)
-        self._water_levels = np.full(n_sec, np.nan, dtype=np.float64)
-        self._locked_mask = np.zeros(n_sec, dtype=bool)
-        self._cached_sections = [None] * n_sec
-
-        self._status_label.setText(f"Slicing and detecting water level on {n_sec} cross-sections...")
-
-        # Detect water levels automatically
-        pos, tangent, normal = self._centerline.evaluate(self._stations)
-        sections_with_points = 0
+        bank_margin = self._embank_spin.value()
         sorted_x = getattr(self, "_points_sorted_x", False)
 
-        for i in range(n_sec):
-            sec = slice_cross_section_points(
-                self._all_xs, self._all_ys, self._all_zs,
-                center_pos=pos[i],
-                normal=normal[i],
-                tangent=tangent[i],
-                corridor_width=self._corridor_width,
-                slice_thickness=2.0,
-                sensor_types=self._all_st,
-                classes=self._all_cls,
-                sorted_x=sorted_x,
+        from ..centerline_wsm import detect_embankment_extents
+
+        all_stations = []
+        all_water_levels = []
+        all_z_left = []
+        all_z_right = []
+        all_l_off = []
+        all_r_off = []
+        all_locked = []
+        all_cached = []
+        all_way_idx = []
+        sections_with_points = 0
+
+        for w_i, (w_name, cl) in enumerate(active_ways):
+            sts = cl.sample_stations(self._section_spacing)
+            n_w = len(sts)
+            if n_w == 0:
+                continue
+            self._status_label.setText(
+                f"Slicing {n_w} cross-sections along '{w_name}' ({w_i + 1}/{len(active_ways)})..."
             )
-            self._cached_sections[i] = sec
-            n_pts = len(sec["offset"])
-            if n_pts > 0:
-                sections_with_points += 1
+            pos, tangent, normal = cl.evaluate(sts)
+            w_cached = [None] * n_w
+            for i in range(n_w):
+                sec = slice_cross_section_points(
+                    self._all_xs, self._all_ys, self._all_zs,
+                    center_pos=pos[i],
+                    normal=normal[i],
+                    tangent=tangent[i],
+                    corridor_width=self._corridor_width,
+                    slice_thickness=2.0,
+                    sensor_types=self._all_st,
+                    classes=self._all_cls,
+                    sorted_x=sorted_x,
+                )
+                w_cached[i] = sec
+                if len(sec["offset"]) > 0:
+                    sections_with_points += 1
+
+            w_levels = drape_centerline_water_surface(
+                centerline=cl,
+                stations=sts,
+                corridor_width=self._corridor_width,
+                cached_sections=w_cached,
+                center_strip_width=1.5,
+                max_water_depth=3.5,
+                outlier_threshold_m=0.60,
+                median_window=5,
+            )
+            w_l_off = np.zeros(n_w, dtype=np.float64)
+            w_r_off = np.zeros(n_w, dtype=np.float64)
+            for i in range(n_w):
+                sec = w_cached[i]
+                if sec is not None and len(sec["offset"]) > 0:
+                    l_off, r_off = detect_embankment_extents(
+                        sec["offset"], sec["z"], w_levels[i],
+                        corridor_width=self._corridor_width, margin=bank_margin,
+                    )
+                else:
+                    half_w = self._corridor_width * 0.5
+                    l_off, r_off = -half_w, half_w
+                w_l_off[i] = l_off
+                w_r_off[i] = r_off
+
+            w_locked = np.zeros(n_w, dtype=bool)
+            w_locked[0] = True
+            w_locked[-1] = True
+
+            all_stations.append(sts)
+            all_water_levels.append(w_levels)
+            all_z_left.append(w_levels.copy())
+            all_z_right.append(w_levels.copy())
+            all_l_off.append(w_l_off)
+            all_r_off.append(w_r_off)
+            all_locked.append(w_locked)
+            all_cached.extend(w_cached)
+            all_way_idx.append(np.full(n_w, w_i, dtype=np.int32))
+
+        if not all_stations:
+            return
+
+        self._stations = np.concatenate(all_stations)
+        self._water_levels = np.concatenate(all_water_levels)
+        self._water_z_left = np.concatenate(all_z_left)
+        self._water_z_right = np.concatenate(all_z_right)
+        self._left_offsets = np.concatenate(all_l_off)
+        self._right_offsets = np.concatenate(all_r_off)
+        self._locked_mask = np.concatenate(all_locked)
+        self._cached_sections = all_cached
+        self._section_way_idx = np.concatenate(all_way_idx)
+        n_sec = len(self._stations)
 
         if sections_with_points == 0:
             QMessageBox.warning(
                 self, "No Points Along Centerline",
                 "None of the cross-sections intersected point cloud points!\n\n"
                 f"Points extent: X[{self._all_xs.min():.0f}, {self._all_xs.max():.0f}], "
-                f"Y[{self._all_ys.min():.0f}, {self._all_ys.max():.0f}]\n"
-                f"Centerline extent: X[{pos[:,0].min():.0f}, {pos[:,0].max():.0f}], "
-                f"Y[{pos[:,1].min():.0f}, {pos[:,1].max():.0f}]\n\n"
+                f"Y[{self._all_ys.min():.0f}, {self._all_ys.max():.0f}]\n\n"
                 f"Please verify that project CRS (EPSG:{self._data_epsg}) matches your data coordinates."
             )
 
-        # Estimate clean water surface profile by draping the centerline over the river channel:
-        # Isolates central channel strip (+/- 1.5 m), eliminates high tree canopy / bridges
-        # using riverbed baseline (Z_bed + max_water_depth), applies running median filter
-        # to remove spikes, and enforces downstream monotonicity.
-        self._water_levels = drape_centerline_water_surface(
-            centerline=self._centerline,
-            stations=self._stations,
-            corridor_width=self._corridor_width,
-            cached_sections=self._cached_sections,
-            center_strip_width=1.5,
-            max_water_depth=3.5,
-            outlier_threshold_m=0.60,
-            median_window=5,
-        )
-
-        # Initialize tilted levels and embankment trimmed offsets
-        from ..centerline_wsm import detect_embankment_extents
-        bank_margin = self._embank_spin.value()
-        self._water_z_left = self._water_levels.copy()
-        self._water_z_right = self._water_levels.copy()
-        self._left_offsets = np.zeros(n_sec, dtype=np.float64)
-        self._right_offsets = np.zeros(n_sec, dtype=np.float64)
-
-        for i in range(n_sec):
-            sec = self._cached_sections[i]
-            if sec is not None and len(sec["offset"]) > 0:
-                l_off, r_off = detect_embankment_extents(
-                    sec["offset"], sec["z"], self._water_levels[i],
-                    corridor_width=self._corridor_width, margin=bank_margin,
-                )
-            else:
-                half_w = self._corridor_width * 0.5
-                l_off, r_off = -half_w, half_w
-            self._left_offsets[i] = l_off
-            self._right_offsets[i] = r_off
-
-        # Lock first and last sections as initial anchors
-        if n_sec > 0:
-            self._locked_mask[0] = True
-            self._locked_mask[-1] = True
-
         self._curr_idx = 0
         if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_centerline(self._centerline)
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+            if is_multi:
+                self._map_2d.set_centerline(active_ways[0][1], extra_centerlines=[cl for _, cl in active_ways[1:]])
+            else:
+                self._map_2d.set_centerline(self._centerline)
+            self._refresh_map_sections()
         self._update_current_view()
         self._save_btn.setEnabled(True)
         self._export_btn.setEnabled(True)
+        way_msg = f" across {len(active_ways)} waterways" if is_multi else ""
         self._status_label.setText(
-            f"Generated {n_sec} cross-sections ({sections_with_points} with LiDAR points). Review sections and adjust anchors."
+            f"Generated {n_sec} cross-sections{way_msg} ({sections_with_points} with LiDAR points). Review sections and adjust anchors."
         )
 
     def _get_section_data(self, idx: int) -> dict:
         if self._cached_sections[idx] is None:
             if not self._ensure_points_loaded():
                 return {"offset": np.array([]), "z": np.array([])}
-            pos, tangent, normal = self._centerline.evaluate(self._stations[idx])
+            cl = self._centerline
+            if len(self._multi_centerlines) > 1 and idx < len(self._section_way_idx):
+                w_i = int(self._section_way_idx[idx])
+                if 0 <= w_i < len(self._multi_centerlines):
+                    cl = self._multi_centerlines[w_i][1]
+            pos, tangent, normal = cl.evaluate(self._stations[idx])
             sec = slice_cross_section_points(
                 self._all_xs, self._all_ys, self._all_zs,
                 center_pos=pos,
@@ -1766,8 +1892,14 @@ class WaterSurfaceDialog(QDialog):
         is_locked = bool(self._locked_mask[idx])
         n_pts = len(sec["offset"]) if sec and "offset" in sec else 0
 
+        way_prefix = ""
+        if len(self._multi_centerlines) > 1 and idx < len(self._section_way_idx):
+            w_i = int(self._section_way_idx[idx])
+            if 0 <= w_i < len(self._multi_centerlines):
+                way_prefix = f"[{self._multi_centerlines[w_i][0]}]  "
+
         self._station_label.setText(
-            f"Station: {self._stations[idx]:.1f} m  (Section {idx + 1} of {len(self._stations)}) — {n_pts} pts"
+            f"{way_prefix}Station: {self._stations[idx]:.1f} m  (Section {idx + 1} of {len(self._stations)}) — {n_pts} pts"
         )
         self._z_spin.blockSignals(True)
         self._z_spin.setValue(w_z)
@@ -1846,8 +1978,7 @@ class WaterSurfaceDialog(QDialog):
         )
         self._lock_btn.setChecked(True)
         self._ribbon.set_data(len(self._stations), self._curr_idx, self._locked_mask)
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
         self._status_label.setText(f"Reset section at {self._stations[idx]:.1f} m to level horizontal ({w_z:.3f} m).")
 
     def _on_canvas_water_level_changed(self, new_z: float):
@@ -1864,8 +1995,7 @@ class WaterSurfaceDialog(QDialog):
         self._z_spin.blockSignals(False)
         self._lock_btn.setChecked(True)
         self._ribbon.set_data(len(self._stations), self._curr_idx, self._locked_mask)
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
 
     def _on_canvas_water_section_changed(
         self, z_center: float, z_left: float, z_right: float, left_off: float, right_off: float
@@ -1891,8 +2021,7 @@ class WaterSurfaceDialog(QDialog):
         self._lock_btn.blockSignals(False)
 
         self._ribbon.set_data(len(self._stations), self._curr_idx, self._locked_mask)
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
 
     def _on_spin_z_changed(self, val: float):
         if len(self._stations) == 0:
@@ -1913,8 +2042,7 @@ class WaterSurfaceDialog(QDialog):
         )
         self._lock_btn.setChecked(True)
         self._ribbon.set_data(len(self._stations), self._curr_idx, self._locked_mask)
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
 
     def _on_toggle_lock(self, checked: bool):
         if len(self._stations) == 0:
@@ -1935,17 +2063,30 @@ class WaterSurfaceDialog(QDialog):
             if checked else ""
         )
         self._ribbon.set_data(len(self._stations), self._curr_idx, self._locked_mask)
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
 
     def _apply_interpolation(self):
         if len(self._stations) < 2:
             return
         old_levels = self._water_levels.copy()
-        self._water_levels = interpolate_anchor_sections(
-            self._stations, self._water_levels, self._locked_mask,
-            cached_sections=self._cached_sections, z_search_window=1.5,
-        )
+        if len(self._multi_centerlines) > 1 and len(self._section_way_idx) == len(self._stations):
+            # Interpolate anchors independently per waterway so tributaries never mix with the main channel
+            new_levels = self._water_levels.copy()
+            for w_i in np.unique(self._section_way_idx):
+                idxs = np.flatnonzero(self._section_way_idx == w_i)
+                if len(idxs) < 2:
+                    continue
+                sub_cached = [self._cached_sections[int(j)] for j in idxs]
+                new_levels[idxs] = interpolate_anchor_sections(
+                    self._stations[idxs], self._water_levels[idxs], self._locked_mask[idxs],
+                    cached_sections=sub_cached, z_search_window=1.5,
+                )
+            self._water_levels = new_levels
+        else:
+            self._water_levels = interpolate_anchor_sections(
+                self._stations, self._water_levels, self._locked_mask,
+                cached_sections=self._cached_sections, z_search_window=1.5,
+            )
         from ..centerline_wsm import detect_embankment_extents
         bank_margin = self._embank_spin.value()
         for i in range(len(self._stations)):
@@ -2004,8 +2145,7 @@ class WaterSurfaceDialog(QDialog):
             self._left_offsets = np.insert(self._left_offsets, new_idx, l_off)
             self._right_offsets = np.insert(self._right_offsets, new_idx, r_off)
 
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
         return new_idx
 
     def _on_add_station_dialog(self):
@@ -2122,6 +2262,8 @@ class WaterSurfaceDialog(QDialog):
             self._water_z_right = np.delete(self._water_z_right, idx)
             self._left_offsets = np.delete(self._left_offsets, idx)
             self._right_offsets = np.delete(self._right_offsets, idx)
+        if idx < len(self._section_way_idx):
+            self._section_way_idx = np.delete(self._section_way_idx, idx)
 
         # If removing the first or last section, ensure the new boundary stays locked
         if len(self._stations) >= 2:
@@ -2134,8 +2276,7 @@ class WaterSurfaceDialog(QDialog):
         self._apply_interpolation()
 
         self._curr_idx = new_idx
-        if hasattr(self, "_map_2d") and self._map_2d is not None:
-            self._map_2d.set_sections(self._centerline, self._stations, self._locked_mask, self._corridor_width)
+        self._refresh_map_sections()
         self._update_current_view()
         self._status_label.setText(
             f"Removed section at station {s_val:.1f} m. {len(self._stations)} sections remaining."
@@ -2188,19 +2329,65 @@ class WaterSurfaceDialog(QDialog):
             # Make sure interpolation and all bank/tilt arrays are synchronized before rasterizing
             self._apply_interpolation()
 
-            surf, georef = rasterize_water_surface_model(
-                centerline=self._centerline,
-                stations=self._stations,
-                water_levels=self._water_levels,
-                corridor_width=self._corridor_width,
-                output_path=fn,
-                resolution=1.0,
-                data_epsg=self._data_epsg,
-                left_offsets=self._left_offsets if len(self._left_offsets) == len(self._stations) else None,
-                right_offsets=self._right_offsets if len(self._right_offsets) == len(self._stations) else None,
-                water_levels_left=self._water_z_left if len(self._water_z_left) == len(self._stations) else None,
-                water_levels_right=self._water_z_right if len(self._water_z_right) == len(self._stations) else None,
-            )
+            if len(self._multi_centerlines) > 1 and len(self._section_way_idx) == len(self._stations):
+                import tempfile
+                import rasterio
+                from rasterio.merge import merge as rio_merge
+
+                tmp_tifs = []
+                with tempfile.TemporaryDirectory(prefix="lw_wsm_multi_") as tmpd:
+                    for w_i, (w_name, cl) in enumerate(self._multi_centerlines):
+                        idxs = np.flatnonzero(self._section_way_idx == w_i)
+                        if len(idxs) < 2:
+                            continue
+                        sub_fn = str(Path(tmpd) / f"wsm_{w_i}.tif")
+                        rasterize_water_surface_model(
+                            centerline=cl,
+                            stations=self._stations[idxs],
+                            water_levels=self._water_levels[idxs],
+                            corridor_width=self._corridor_width,
+                            output_path=sub_fn,
+                            resolution=1.0,
+                            data_epsg=self._data_epsg,
+                            left_offsets=self._left_offsets[idxs] if len(self._left_offsets) == len(self._stations) else None,
+                            right_offsets=self._right_offsets[idxs] if len(self._right_offsets) == len(self._stations) else None,
+                            water_levels_left=self._water_z_left[idxs] if len(self._water_z_left) == len(self._stations) else None,
+                            water_levels_right=self._water_z_right[idxs] if len(self._water_z_right) == len(self._stations) else None,
+                        )
+                        if Path(sub_fn).is_file():
+                            tmp_tifs.append(sub_fn)
+                    if not tmp_tifs:
+                        raise RuntimeError("No valid waterways with >= 2 sections to rasterize.")
+                    srcs = [rasterio.open(p) for p in tmp_tifs]
+                    try:
+                        mosaic, out_transform = rio_merge(srcs, method="first")
+                        out_meta = srcs[0].meta.copy()
+                        out_meta.update({
+                            "height": mosaic.shape[1],
+                            "width": mosaic.shape[2],
+                            "transform": out_transform,
+                            "compress": "lzw",
+                        })
+                        with rasterio.open(fn, "w", **out_meta) as dst:
+                            dst.write(mosaic)
+                        georef = {"width": int(mosaic.shape[2]), "height": int(mosaic.shape[1])}
+                    finally:
+                        for s in srcs:
+                            s.close()
+            else:
+                surf, georef = rasterize_water_surface_model(
+                    centerline=self._centerline,
+                    stations=self._stations,
+                    water_levels=self._water_levels,
+                    corridor_width=self._corridor_width,
+                    output_path=fn,
+                    resolution=1.0,
+                    data_epsg=self._data_epsg,
+                    left_offsets=self._left_offsets if len(self._left_offsets) == len(self._stations) else None,
+                    right_offsets=self._right_offsets if len(self._right_offsets) == len(self._stations) else None,
+                    water_levels_left=self._water_z_left if len(self._water_z_left) == len(self._stations) else None,
+                    water_levels_right=self._water_z_right if len(self._water_z_right) == len(self._stations) else None,
+                )
             self._status_label.setText(f"WSM GeoTIFF saved successfully: {Path(fn).name}")
             self.wsm_generated.emit(fn)
             QMessageBox.information(
