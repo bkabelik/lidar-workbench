@@ -48,7 +48,13 @@ from ..manual_edit import ManualEditor
 from ..project_manager import ProjectManager
 from ..tile_manager import TileManager
 from .classification_dialog import ClassificationDialog
-from .export_dialog import ExportDialog, ExportLasDialog, ExportTileFootprintsDialog, _ExportLasWorker
+from .export_dialog import (
+    ExportDialog,
+    ExportLasDialog,
+    ExportSparseGroundDialog,
+    ExportTileFootprintsDialog,
+    _ExportLasWorker,
+)
 from .filter_dialog import FilterDialog
 from .ground_control_dialog import GroundControlDialog
 from .multi_view_widget import MultiViewWidget
@@ -357,6 +363,11 @@ class MainWindow(QMainWindow):
         export_las_action.setObjectName("export_las_tiles")
         export_las_action.triggered.connect(self._on_export_las)
         tools_menu.addAction(export_las_action)
+
+        export_sparse_ground_action = QAction("Export &Sparse Ground (Adaptive Terrain / RealityCapture)…", self)
+        export_sparse_ground_action.setObjectName("export_sparse_ground")
+        export_sparse_ground_action.triggered.connect(self._on_export_sparse_ground)
+        tools_menu.addAction(export_sparse_ground_action)
 
         export_footprints_action = QAction("&Export Tile Footprints (Shapefile / GeoPackage)…", self)
         export_footprints_action.setObjectName("export_tile_footprints")
@@ -2498,6 +2509,80 @@ class MainWindow(QMainWindow):
             self.set_status(f"Exported {dialog.exported_count} LAS tile(s)", timeout=8000)
         else:
             self.set_status("LAS export cancelled", timeout=3000)
+
+    def _on_export_sparse_ground(self) -> None:
+        """Export a terrain-adaptive sparse ground LAS/LAZ (sparse on flat, dense on hills/banks)."""
+        if not self._pm.is_open or self._db is None or self._pm.tiles_dir is None:
+            QMessageBox.information(self, "No Project", "Please open a project first.")
+            return
+
+        selected = [
+            tid for tid in self._tile_list_widget.get_selected_tile_ids()
+            if "_noise" not in tid.lower()
+        ]
+        all_tiles = [
+            t for t in self._db.get_all_tiles()
+            if "_noise" not in t["id"].lower() and t.get("status") != "NOISE"
+        ]
+        target_tids = selected if selected else [t["id"] for t in all_tiles]
+        if not target_tids:
+            QMessageBox.information(self, "No Tiles", "No project tiles found.")
+            return
+
+        tiles_dir = self._pm.tiles_dir
+        tile_map = {t["id"]: t for t in all_tiles}
+        jobs = []
+        bboxes = {}
+        for tid in target_tids:
+            t_info = tile_map.get(tid) or self._db.get_tile(tid)
+            if not t_info:
+                continue
+            las_path = tiles_dir / t_info["filename"]
+            if not las_path.is_file():
+                continue
+            bbox = self._tm.get_tile_bbox(tid)
+            if bbox is None:
+                bbox = self._tm.sync_tile_bbox_from_las(tid)
+            jobs.append({"tile_id": tid, "las_path": str(las_path), "bbox": bbox})
+            if bbox is not None:
+                bboxes[tid] = bbox
+
+        if not jobs:
+            QMessageBox.information(self, "No Tiles", "No readable LAS files found.")
+            return
+
+        overlap_m = float(self._pm.metadata.get("tile_overlap_m", 0.0) or 0.0)
+        tile_size_m = float(self._pm.metadata.get("tile_size_m", 200.0) or 200.0)
+        if bboxes and overlap_m > 0.0:
+            from ..export_manager import compute_core_bbox
+            global_bbox = (
+                min(b[0] for b in bboxes.values()),
+                min(b[1] for b in bboxes.values()),
+                max(b[2] for b in bboxes.values()),
+                max(b[3] for b in bboxes.values()),
+            )
+            for j in jobs:
+                if j["bbox"] is not None:
+                    j["core_bbox"] = compute_core_bbox(j["bbox"], global_bbox, overlap_m, tile_size_m=tile_size_m)
+
+        proj_name = self._pm.project_root.name if self._pm.project_root else "project"
+        out_dir = (self._pm.project_root / "exports") if self._pm.project_root else Path(".")
+        default_out = str(out_dir / f"{proj_name}_sparse_ground.las")
+        crs_epsg = self._pm.metadata.get("crs_epsg")
+        crs_wkt = self._pm.metadata.get("crs_wkt")
+
+        dialog = ExportSparseGroundDialog(
+            jobs,
+            default_output_path=default_out,
+            crs_epsg=crs_epsg,
+            crs_wkt=crs_wkt,
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted and dialog.export_result:
+            self.set_status(
+                f"Exported {dialog.export_result['point_count']:,} sparse ground points",
+                timeout=8000,
+            )
 
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self)

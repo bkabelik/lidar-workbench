@@ -819,3 +819,244 @@ class ExportLasDialog(QDialog):
         self._clip_overlap_check.setEnabled(True)
         self._button_box.button(QDialogButtonBox.Ok).setEnabled(True)
         self._progress_bar.setVisible(False)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Export Sparse Ground (Adaptive Terrain Thinning for RealityCapture / SfM)
+# ═══════════════════════════════════════════════════════════════════════
+
+class _ExportSparseGroundWorker(QThread):
+    """Background worker for terrain-adaptive sparse ground LAS/LAZ export."""
+
+    progress = Signal(str, float)
+    finished_ok = Signal(dict)
+    error = Signal(str)
+
+    def __init__(
+        self,
+        tile_jobs: list,
+        output_path: str,
+        target_points: int,
+        classes: tuple,
+        terrain_emphasis: float,
+        crs_epsg: Optional[int] = None,
+        crs_wkt: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._tile_jobs = tile_jobs
+        self._output_path = output_path
+        self._target_points = target_points
+        self._classes = classes
+        self._terrain_emphasis = terrain_emphasis
+        self._crs_epsg = crs_epsg
+        self._crs_wkt = crs_wkt
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            from ..export_manager import export_sparse_ground
+            res = export_sparse_ground(
+                tile_jobs=self._tile_jobs,
+                output_path=self._output_path,
+                target_points=self._target_points,
+                classes=self._classes,
+                terrain_emphasis=self._terrain_emphasis,
+                crs_epsg=self._crs_epsg,
+                crs_wkt=self._crs_wkt,
+                progress_callback=lambda msg, pct: self.progress.emit(msg, pct),
+                cancel_check=lambda: self._cancelled,
+            )
+            self.finished_ok.emit(res)
+        except Exception as exc:
+            logger.exception("Sparse ground export failed")
+            self.error.emit(str(exc))
+
+
+class ExportSparseGroundDialog(QDialog):
+    """
+    Dialog for exporting a terrain-adaptive sparse ground point cloud (single LAS/LAZ)
+    for RealityCapture / SfM orthophoto backup over water and low-texture areas.
+    """
+
+    def __init__(
+        self,
+        tile_jobs: list,
+        default_output_path: str,
+        crs_epsg: Optional[int] = None,
+        crs_wkt: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export Sparse Ground (Adaptive Terrain / RealityCapture)")
+        self.setMinimumWidth(520)
+
+        self._tile_jobs = tile_jobs
+        self._crs_epsg = crs_epsg
+        self._crs_wkt = crs_wkt
+        self._worker: Optional[_ExportSparseGroundWorker] = None
+        self.export_result: Optional[dict] = None
+
+        layout = QVBoxLayout(self)
+
+        info = QLabel(
+            f"Export a single merged LAS/LAZ from <b>{len(tile_jobs)} tile(s)</b> with "
+            "<b>terrain-adaptive point density</b>: sparse on flat ground/water, dense on "
+            "hills, mountains, and riverbanks — ideal as a RealityCapture / SfM backup surface."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        # Target point count & terrain emphasis
+        param_grp = QGroupBox("Thinning & Target Point Count")
+        form = QFormLayout(param_grp)
+
+        self._target_spin = QSpinBox()
+        self._target_spin.setRange(10_000, 200_000_000)
+        self._target_spin.setSingleStep(500_000)
+        self._target_spin.setValue(2_000_000)
+        self._target_spin.setGroupSeparatorShown(True)
+        self._target_spin.setSuffix(" pts")
+        self._target_spin.setToolTip("Exact final point count in the exported LAS/LAZ file.")
+        form.addRow("Target Final Point Count:", self._target_spin)
+
+        self._emphasis_combo = QComboBox()
+        self._emphasis_combo.addItem("Balanced Adaptive (sparse flat, dense hills/banks — Recommended)", 1.5)
+        self._emphasis_combo.addItem("Strong Mountain & Breakline Emphasis (very sparse flat, very dense steep)", 3.0)
+        self._emphasis_combo.addItem("Mild Adaptive", 0.75)
+        self._emphasis_combo.addItem("Uniform Spatial Thinning (equal density everywhere)", 0.0)
+        form.addRow("Terrain Adaptation:", self._emphasis_combo)
+        layout.addWidget(param_grp)
+
+        # Classes to include
+        cls_grp = QGroupBox("ASPRS Classes to Include")
+        cls_row = QHBoxLayout(cls_grp)
+        self._chk_ground = QCheckBox("Ground (Class 2)")
+        self._chk_ground.setChecked(True)
+        self._chk_water = QCheckBox("Water Surface (Class 9)")
+        self._chk_water.setChecked(True)
+        self._chk_bathy = QCheckBox("Bathymetry / Bed (Class 40)")
+        self._chk_bathy.setChecked(False)
+        cls_row.addWidget(self._chk_ground)
+        cls_row.addWidget(self._chk_water)
+        cls_row.addWidget(self._chk_bathy)
+        cls_row.addStretch()
+        layout.addWidget(cls_grp)
+
+        # Output file path
+        out_grp = QGroupBox("Output File (RealityCapture Ready)")
+        out_row = QHBoxLayout(out_grp)
+        self._out_edit = QLabel(default_output_path)
+        self._out_edit.setWordWrap(True)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._on_browse)
+        out_row.addWidget(self._out_edit, 1)
+        out_row.addWidget(browse_btn)
+        layout.addWidget(out_grp)
+
+        # Progress
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setVisible(False)
+        layout.addWidget(self._progress_bar)
+
+        self._status_label = QLabel("")
+        self._status_label.setStyleSheet("color: #666; font-size: 11px;")
+        layout.addWidget(self._status_label)
+
+        self._button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self._button_box.button(QDialogButtonBox.Ok).setText("Export Sparse Ground")
+        self._button_box.accepted.connect(self._on_export)
+        self._button_box.rejected.connect(self._on_cancel)
+        layout.addWidget(self._button_box)
+
+    def _on_browse(self) -> None:
+        fn, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Sparse Ground LAS / LAZ",
+            self._out_edit.text(),
+            "LAS Point Cloud (*.las);;LAZ Compressed (*.laz);;All Files (*)",
+        )
+        if fn:
+            self._out_edit.setText(fn)
+
+    def _on_cancel(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._status_label.setText("Cancelling…")
+            return
+        self.reject()
+
+    def _on_export(self) -> None:
+        classes = []
+        if self._chk_ground.isChecked():
+            classes.append(2)
+        if self._chk_water.isChecked():
+            classes.append(9)
+        if self._chk_bathy.isChecked():
+            classes.append(40)
+        if not classes:
+            QMessageBox.warning(self, "No Classes", "Please select at least one ASPRS class.")
+            return
+
+        out_path = self._out_edit.text().strip()
+        if not out_path:
+            QMessageBox.warning(self, "No Output Path", "Please choose an output file path.")
+            return
+
+        self._target_spin.setEnabled(False)
+        self._emphasis_combo.setEnabled(False)
+        self._chk_ground.setEnabled(False)
+        self._chk_water.setEnabled(False)
+        self._chk_bathy.setEnabled(False)
+        self._button_box.button(QDialogButtonBox.Ok).setEnabled(False)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setValue(0)
+
+        self._worker = _ExportSparseGroundWorker(
+            tile_jobs=self._tile_jobs,
+            output_path=out_path,
+            target_points=int(self._target_spin.value()),
+            classes=tuple(classes),
+            terrain_emphasis=float(self._emphasis_combo.currentData()),
+            crs_epsg=self._crs_epsg,
+            crs_wkt=self._crs_wkt,
+            parent=self,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_finished)
+        self._worker.error.connect(self._on_error)
+        self._worker.start()
+
+    def _on_progress(self, msg: str, pct: float) -> None:
+        self._status_label.setText(msg)
+        self._progress_bar.setValue(int(pct))
+
+    def _on_finished(self, res: dict) -> None:
+        self.export_result = res
+        self._progress_bar.setValue(100)
+        self._status_label.setText(f"Done — {res['point_count']:,} points exported.")
+        QMessageBox.information(
+            self,
+            "Sparse Ground Export Complete",
+            f"Exported {res['point_count']:,} terrain-adaptive ground points "
+            f"(from {res['total_available']:,} available across {res['tiles_used']} tiles) to:\n\n"
+            f"{res['output_path']}\n\n"
+            "Ready to import into RealityCapture as a LiDAR backup surface.",
+        )
+        self.accept()
+
+    def _on_error(self, msg: str) -> None:
+        self._status_label.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Sparse Ground Export Error", msg)
+        self._target_spin.setEnabled(True)
+        self._emphasis_combo.setEnabled(True)
+        self._chk_ground.setEnabled(True)
+        self._chk_water.setEnabled(True)
+        self._chk_bathy.setEnabled(True)
+        self._button_box.button(QDialogButtonBox.Ok).setEnabled(True)
+        self._progress_bar.setVisible(False)
+

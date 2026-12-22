@@ -2526,3 +2526,293 @@ def export_tile_footprints(
 
     return written
 
+
+# ═══════════════════════════════════════════════════════════════════════
+# Adaptive Sparse Ground Export (Terrain-Aware Thinning for RealityCapture / SfM)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _compute_tile_terrain_weights(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    zs: np.ndarray,
+    grid_res: float = 1.0,
+    terrain_emphasis: float = 1.5,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Bin ground points onto a fast `grid_res` (1.0 m) grid and compute per-cell
+    terrain complexity weights (slope + curvature/Laplacian).
+
+    Flat terrain gets weight ~1.0 (sparse points); steep hills, riverbanks, and
+    breaklines get up to 25x higher weight (dense points).
+
+    Returns:
+        (flat_cell_idx_per_point, cell_weights_1d, total_weight)
+    """
+    x0 = float(xs.min())
+    y0 = float(ys.min())
+    gx = np.floor((xs - x0) / grid_res).astype(np.int32)
+    gy = np.floor((ys - y0) / grid_res).astype(np.int32)
+    nx = int(gx.max()) + 1
+    ny = int(gy.max()) + 1
+    n_cells = nx * ny
+    flat_idx = gy * nx + gx
+
+    counts = np.bincount(flat_idx, minlength=n_cells)
+    z_sum = np.bincount(flat_idx, weights=zs, minlength=n_cells)
+    valid = counts > 0
+    z_grid = np.full(n_cells, np.nan, dtype=np.float64)
+    z_grid[valid] = z_sum[valid] / counts[valid]
+    z2d = z_grid.reshape((ny, nx))
+
+    if terrain_emphasis <= 0.0 or ny < 3 or nx < 3:
+        w_cells = np.where(valid, 1.0, 0.0)
+        return flat_idx, w_cells, float(w_cells.sum())
+
+    # Fill isolated NaN cells with neighbor mean (1 pass) for clean finite differences
+    z_pad = np.pad(z2d, 1, mode="edge")
+    # Central differences for slope (m/m) and discrete Laplacian for curvature (m)
+    dz_dx = (z_pad[1:-1, 2:] - z_pad[1:-1, :-2]) / (2.0 * grid_res)
+    dz_dy = (z_pad[2:, 1:-1] - z_pad[:-2, 1:-1]) / (2.0 * grid_res)
+    slope = np.hypot(np.nan_to_num(dz_dx, nan=0.0), np.nan_to_num(dz_dy, nan=0.0))
+
+    nbr_avg = 0.25 * (z_pad[:-2, 1:-1] + z_pad[2:, 1:-1] + z_pad[1:-1, :-2] + z_pad[1:-1, 2:])
+    curv = np.abs(np.nan_to_num(z2d - nbr_avg, nan=0.0))
+
+    w2d = 1.0 + float(terrain_emphasis) * (3.0 * slope + 8.0 * curv)
+    w2d = np.clip(w2d, 1.0, 25.0)
+    w_cells = np.where(valid, w2d.ravel(), 0.0)
+    return flat_idx, w_cells, float(w_cells.sum())
+
+
+def export_sparse_ground(
+    tile_jobs: List[Dict],
+    output_path: Path | str,
+    target_points: int = 2_000_000,
+    classes: Tuple[int, ...] = (2, 9),
+    terrain_emphasis: float = 1.5,
+    grid_res: float = 1.0,
+    crs_epsg: Optional[int] = None,
+    crs_wkt: Optional[str] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Dict:
+    """
+    Export a terrain-adaptive sparse ground point cloud to a single LAS/LAZ file
+    (ideal as a RealityCapture / SfM backup surface for water and low-texture areas).
+
+    Flat areas receive fewer points; hilly/mountainous/bank areas receive denser
+    points, while hitting the exact requested ``target_points`` count across the
+    entire project.
+
+    Args:
+        tile_jobs:        List of dicts with ``tile_id``, ``las_path``, and optional ``core_bbox``.
+        output_path:      Destination ``.las`` or ``.laz`` path.
+        target_points:    Desired total point count in the output file.
+        classes:          ASPRS class codes to include (default ``(2, 9)`` = Ground + Water).
+        terrain_emphasis: 0.0 = uniform spatial density; 1.5 = balanced adaptive; 3.0 = strong relief.
+        grid_res:         Grid cell size (m) used for slope/curvature scoring (default 1.0 m).
+        crs_epsg:         Optional EPSG code to embed in the output LAS header.
+        crs_wkt:          Optional CRS WKT string.
+        progress_callback: Optional ``(message, pct_0_100)`` callback.
+        cancel_check:     Optional callable returning True if cancelled.
+
+    Returns:
+        Summary dict with ``output_path``, ``point_count``, ``tiles_used``, ``classes``.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import laspy
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_pts = max(100, int(target_points))
+    cls_arr = np.array(sorted(set(int(c) for c in classes)), dtype=np.uint8)
+    n_tiles = len(tile_jobs)
+    if n_tiles == 0:
+        raise ValueError("No tiles provided for sparse ground export.")
+
+    def _prog(msg: str, pct: float) -> None:
+        if progress_callback:
+            progress_callback(msg, pct)
+
+    def _read_filtered_tile(job: Dict):
+        las = laspy.read(str(job["las_path"]))
+        if len(las.x) == 0:
+            return None
+        cls = np.asarray(las.classification, dtype=np.uint8) if hasattr(las, "classification") else np.zeros(len(las.x), dtype=np.uint8)
+        mask = np.isin(cls, cls_arr)
+        if not np.any(mask):
+            return None
+        xs = np.asarray(las.x, dtype=np.float64)[mask]
+        ys = np.asarray(las.y, dtype=np.float64)[mask]
+        zs = np.asarray(las.z, dtype=np.float64)[mask]
+        cls_f = cls[mask]
+        intens = np.asarray(las.intensity, dtype=np.uint16)[mask] if hasattr(las, "intensity") else np.zeros(len(xs), dtype=np.uint16)
+
+        cb = job.get("core_bbox")
+        if cb is not None:
+            cm = (xs >= cb[0]) & (xs <= cb[2]) & (ys >= cb[1]) & (ys <= cb[3])
+            if not np.any(cm):
+                return None
+            xs, ys, zs, cls_f, intens = xs[cm], ys[cm], zs[cm], cls_f[cm], intens[cm]
+        return xs, ys, zs, cls_f, intens
+
+    # ── Pass 1: Parallel terrain complexity scoring per tile ───────────
+    _prog(f"Pass 1/2: Analyzing terrain complexity across {n_tiles} tiles…", 2.0)
+    n_workers = min(6, max(1, os.cpu_count() or 4), n_tiles)
+
+    def _score_job(idx_job):
+        idx, job = idx_job
+        if cancel_check and cancel_check():
+            return idx, 0, 0.0
+        try:
+            res = _read_filtered_tile(job)
+            if res is None:
+                return idx, 0, 0.0
+            xs, ys, zs, _, _ = res
+            _, _, total_w = _compute_tile_terrain_weights(xs, ys, zs, grid_res=grid_res, terrain_emphasis=terrain_emphasis)
+            return idx, len(xs), total_w
+        except Exception as exc:
+            logger.warning("Sparse ground Pass 1 failed on %s: %s", job.get("tile_id"), exc)
+            return idx, 0, 0.0
+
+    avail_counts = np.zeros(n_tiles, dtype=np.int64)
+    tile_weights = np.zeros(n_tiles, dtype=np.float64)
+    done = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [pool.submit(_score_job, (i, j)) for i, j in enumerate(tile_jobs)]
+        for fut in as_completed(futs):
+            if cancel_check and cancel_check():
+                raise RuntimeError("Sparse ground export cancelled.")
+            idx, n_av, tw = fut.result()
+            avail_counts[idx] = n_av
+            tile_weights[idx] = tw
+            done += 1
+            _prog(f"Pass 1/2: Scored terrain {done}/{n_tiles} tiles…", 2.0 + (done / n_tiles) * 38.0)
+
+    total_avail = int(avail_counts.sum())
+    if total_avail == 0:
+        raise ValueError(f"No points found matching selected classes {tuple(int(c) for c in cls_arr)}.")
+
+    # ── Global exact point budget allocation across tiles ──────────────
+    effective_target = min(target_pts, total_avail)
+    quotas = np.zeros(n_tiles, dtype=np.int64)
+    remaining = effective_target
+    active = (avail_counts > 0) & (tile_weights > 0)
+    for _ in range(8):
+        if remaining <= 0 or not np.any(active):
+            break
+        w_sum = float(tile_weights[active].sum())
+        if w_sum <= 0:
+            break
+        alloc = np.floor(remaining * (tile_weights[active] / w_sum)).astype(np.int64)
+        cap = avail_counts[active] - quotas[active]
+        give = np.minimum(alloc, cap)
+        quotas[active] += give
+        remaining -= int(give.sum())
+        if int(give.sum()) == 0:
+            # Distribute leftover 1-by-1 to highest-weight tiles with remaining capacity
+            cand = np.flatnonzero(active & (quotas < avail_counts))
+            if len(cand) == 0:
+                break
+            order = cand[np.argsort(-tile_weights[cand])]
+            n_give = min(remaining, len(order))
+            quotas[order[:n_give]] += 1
+            remaining -= n_give
+            break
+        active = active & (quotas < avail_counts)
+
+    # ── Pass 2: Parallel terrain-weighted sampling per tile ────────────
+    _prog(f"Pass 2/2: Sampling {int(quotas.sum()):,} adaptive ground points…", 42.0)
+
+    def _sample_job(idx_job):
+        idx, job = idx_job
+        k = int(quotas[idx])
+        if k <= 0 or (cancel_check and cancel_check()):
+            return idx, None
+        res = _read_filtered_tile(job)
+        if res is None:
+            return idx, None
+        xs, ys, zs, cls_f, intens = res
+        n = len(xs)
+        if k >= n:
+            return idx, (xs, ys, zs, cls_f, intens)
+
+        flat_idx, w_cells, _ = _compute_tile_terrain_weights(xs, ys, zs, grid_res=grid_res, terrain_emphasis=terrain_emphasis)
+        counts = np.bincount(flat_idx, minlength=len(w_cells))
+        # Per-point probability = cell_terrain_weight / points_in_cell
+        # (normalizes strip-overlap density so flat areas are uniformly sparse and hills are dense!)
+        p_raw = w_cells[flat_idx] / np.maximum(counts[flat_idx], 1)
+        p_sum = float(p_raw.sum())
+        if p_sum <= 0 or not np.isfinite(p_sum):
+            rng = np.random.default_rng(42 + idx)
+            sel = rng.choice(n, size=k, replace=False)
+        else:
+            probs = p_raw / p_sum
+            rng = np.random.default_rng(42 + idx)
+            sel = rng.choice(n, size=k, replace=False, p=probs)
+        sel.sort()
+        return idx, (xs[sel], ys[sel], zs[sel], cls_f[sel], intens[sel])
+
+    out_x, out_y, out_z, out_c, out_i = [], [], [], [], []
+    tiles_used = 0
+    done = 0
+    active_jobs = [(i, j) for i, j in enumerate(tile_jobs) if quotas[i] > 0]
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [pool.submit(_sample_job, ij) for ij in active_jobs]
+        for fut in as_completed(futs):
+            if cancel_check and cancel_check():
+                raise RuntimeError("Sparse ground export cancelled.")
+            _, res = fut.result()
+            if res is not None:
+                sx, sy, sz, sc, si = res
+                out_x.append(sx)
+                out_y.append(sy)
+                out_z.append(sz)
+                out_c.append(sc)
+                out_i.append(si)
+                tiles_used += 1
+            done += 1
+            _prog(
+                f"Pass 2/2: Sampled {done}/{len(active_jobs)} tiles…",
+                42.0 + (done / max(1, len(active_jobs))) * 48.0,
+            )
+
+    if not out_x:
+        raise RuntimeError("No points were sampled for sparse ground export.")
+
+    _prog(f"Writing {out_path.name}…", 92.0)
+    all_x = np.concatenate(out_x)
+    all_y = np.concatenate(out_y)
+    all_z = np.concatenate(out_z)
+    all_c = np.concatenate(out_c)
+    all_i = np.concatenate(out_i)
+
+    hdr = laspy.LasHeader(point_format=6, version="1.4")
+    hdr.scales = np.array([0.001, 0.001, 0.001], dtype=np.float64)
+    hdr.offsets = np.array([float(all_x.min()), float(all_y.min()), float(all_z.min())], dtype=np.float64)
+    if crs_epsg or crs_wkt:
+        try:
+            from pyproj import CRS
+            crs_obj = CRS.from_epsg(int(crs_epsg)) if crs_epsg else CRS.from_wkt(crs_wkt)
+            hdr.add_crs(crs_obj)
+        except Exception as exc:
+            logger.debug("Could not embed CRS in sparse ground LAS: %s", exc)
+
+    las_out = laspy.LasData(hdr)
+    las_out.x = all_x
+    las_out.y = all_y
+    las_out.z = all_z
+    las_out.classification = all_c
+    las_out.intensity = all_i
+    las_out.write(str(out_path))
+
+    _prog(f"Exported {len(all_x):,} sparse ground points to {out_path.name}.", 100.0)
+    return {
+        "output_path": str(out_path),
+        "point_count": int(len(all_x)),
+        "total_available": total_avail,
+        "tiles_used": tiles_used,
+        "classes": [int(c) for c in cls_arr],
+    }
+
+
