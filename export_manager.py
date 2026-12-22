@@ -2528,7 +2528,7 @@ def export_tile_footprints(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Adaptive Sparse Ground Export (Terrain-Aware Thinning for RealityCapture / SfM)
+# Adaptive Sparse Ground Export (Terrain-Aware Thinning for Photogrammetry / SfM)
 # ═══════════════════════════════════════════════════════════════════════
 
 def _compute_tile_terrain_weights(
@@ -2598,7 +2598,7 @@ def export_sparse_ground(
 ) -> Dict:
     """
     Export a terrain-adaptive sparse ground point cloud to a single LAS/LAZ file
-    (ideal as a RealityCapture / SfM backup surface for water and low-texture areas).
+    (ideal as a photogrammetry / SfM backup surface for water and low-texture areas).
 
     Flat areas receive fewer points; hilly/mountainous/bank areas receive denser
     points, while hitting the exact requested ``target_points`` count across the

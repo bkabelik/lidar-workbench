@@ -364,7 +364,7 @@ class MainWindow(QMainWindow):
         export_las_action.triggered.connect(self._on_export_las)
         tools_menu.addAction(export_las_action)
 
-        export_sparse_ground_action = QAction("Export &Sparse Ground (Adaptive Terrain / RealityCapture)…", self)
+        export_sparse_ground_action = QAction("Export &Sparse Ground (Adaptive Terrain)…", self)
         export_sparse_ground_action.setObjectName("export_sparse_ground")
         export_sparse_ground_action.triggered.connect(self._on_export_sparse_ground)
         tools_menu.addAction(export_sparse_ground_action)

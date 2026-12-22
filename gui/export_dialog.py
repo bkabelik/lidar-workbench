@@ -822,7 +822,7 @@ class ExportLasDialog(QDialog):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Export Sparse Ground (Adaptive Terrain Thinning for RealityCapture / SfM)
+# Export Sparse Ground (Adaptive Terrain Thinning for Photogrammetry / SfM)
 # ═══════════════════════════════════════════════════════════════════════
 
 class _ExportSparseGroundWorker(QThread):
@@ -879,7 +879,7 @@ class _ExportSparseGroundWorker(QThread):
 class ExportSparseGroundDialog(QDialog):
     """
     Dialog for exporting a terrain-adaptive sparse ground point cloud (single LAS/LAZ)
-    for RealityCapture / SfM orthophoto backup over water and low-texture areas.
+    for photogrammetry / SfM orthophoto backup over water and low-texture areas.
     """
 
     def __init__(
@@ -891,7 +891,7 @@ class ExportSparseGroundDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Export Sparse Ground (Adaptive Terrain / RealityCapture)")
+        self.setWindowTitle("Export Sparse Ground (Adaptive Terrain)")
         self.setMinimumWidth(520)
 
         self._tile_jobs = tile_jobs
@@ -905,7 +905,7 @@ class ExportSparseGroundDialog(QDialog):
         info = QLabel(
             f"Export a single merged LAS/LAZ from <b>{len(tile_jobs)} tile(s)</b> with "
             "<b>terrain-adaptive point density</b>: sparse on flat ground/water, dense on "
-            "hills, mountains, and riverbanks — ideal as a RealityCapture / SfM backup surface."
+            "hills, mountains, and riverbanks — ideal as a photogrammetry / SfM backup surface."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -947,7 +947,7 @@ class ExportSparseGroundDialog(QDialog):
         layout.addWidget(cls_grp)
 
         # Output file path
-        out_grp = QGroupBox("Output File (RealityCapture Ready)")
+        out_grp = QGroupBox("Output File")
         out_row = QHBoxLayout(out_grp)
         self._out_edit = QLabel(default_output_path)
         self._out_edit.setWordWrap(True)
@@ -1045,7 +1045,7 @@ class ExportSparseGroundDialog(QDialog):
             f"Exported {res['point_count']:,} terrain-adaptive ground points "
             f"(from {res['total_available']:,} available across {res['tiles_used']} tiles) to:\n\n"
             f"{res['output_path']}\n\n"
-            "Ready to import into RealityCapture as a LiDAR backup surface.",
+            "Ready to import into photogrammetry / SfM software as a terrain backup surface.",
         )
         self.accept()
 
