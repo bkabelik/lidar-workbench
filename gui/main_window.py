@@ -1320,25 +1320,102 @@ class MainWindow(QMainWindow):
             return [t["id"] for t in base_tiles[:20]]
 
         def _loader(centerline_verts=None):
+            import laspy
+
             tids = _get_target_tile_ids(centerline_verts)
-            combined = {}
+            if not tids:
+                return {}
+
+            # Hard memory budget (~6M points ≈ 200 MB RAM total instead of 30+ GB on dense 1,500 pts/m² surveys)
+            MAX_TOTAL_PTS = 6_000_000
+            per_tile_cap = max(25_000, MAX_TOTAL_PTS // max(1, len(tids)))
+            keep_keys = ("x", "y", "z", "sensor_type", "classification", "intensity")
+            combined = {k: [] for k in keep_keys}
+
+            c_verts = None
+            if centerline_verts is not None and len(centerline_verts) >= 2:
+                c_verts = np.asarray(centerline_verts, dtype=np.float64)
+
+            tile_meta_map = {t["id"]: t for t in base_tiles}
+            tiles_dir = self._pm.tiles_dir
+
             for tid in tids:
-                data = self._tm.load_tile_points_full(tid)
-                if data is not None and "x" in data and len(data["x"]) > 0:
-                    n_pts = len(data["x"])
-                    # If dense tile (> 1.5M points), downsample with stride 2 for fast slicing
-                    step = 2 if n_pts > 1_500_000 else 1
-                    if not combined:
-                        combined = {
-                            k: [v[::step] if isinstance(v, np.ndarray) and len(v) == n_pts else v]
-                            for k, v in data.items() if isinstance(v, np.ndarray)
-                        }
-                    else:
-                        for k in combined:
-                            if k in data and isinstance(data[k], np.ndarray):
-                                v = data[k]
-                                combined[k].append(v[::step] if len(v) == n_pts else v)
-            if not combined:
+                # Stream directly from LAS without bloating TileManager._point_cache
+                t_info = tile_meta_map.get(tid) or {}
+                las_path = (tiles_dir / t_info["filename"]) if (tiles_dir and t_info.get("filename")) else None
+                if las_path is None or not las_path.is_file():
+                    data = self._tm.load_tile_points_full(tid)
+                    if not data or "x" not in data or len(data["x"]) == 0:
+                        continue
+                    xs = np.asarray(data["x"], dtype=np.float64)
+                    ys = np.asarray(data["y"], dtype=np.float64)
+                    zs = np.asarray(data["z"], dtype=np.float64)
+                    cls = np.asarray(data.get("classification", np.zeros(len(xs), dtype=np.uint8)), dtype=np.uint8)
+                    intens = np.asarray(data.get("intensity", np.zeros(len(xs), dtype=np.uint16)), dtype=np.uint16)
+                    st = np.asarray(data.get("sensor_type", np.ones(len(xs), dtype=np.uint8)), dtype=np.uint8)
+                else:
+                    try:
+                        las = laspy.read(str(las_path))
+                    except Exception:
+                        continue
+                    n_raw = len(las.x)
+                    if n_raw == 0:
+                        continue
+                    # Pre-stride ultra-dense tiles (> 2M pts) before float64 conversion to keep peak RAM tiny
+                    pre_step = max(1, n_raw // max(per_tile_cap * 3, 400_000))
+                    xs = np.asarray(las.x[::pre_step], dtype=np.float64)
+                    ys = np.asarray(las.y[::pre_step], dtype=np.float64)
+                    zs = np.asarray(las.z[::pre_step], dtype=np.float64)
+                    cls = (
+                        np.asarray(las.classification[::pre_step], dtype=np.uint8)
+                        if hasattr(las, "classification") else np.zeros(len(xs), dtype=np.uint8)
+                    )
+                    intens = (
+                        np.asarray(las.intensity[::pre_step], dtype=np.uint16)
+                        if hasattr(las, "intensity") else np.zeros(len(xs), dtype=np.uint16)
+                    )
+                    # Derive sensor_type (1=topo, 2=bathy) from DB flightline_sensor_types or tile sensor_type
+                    st = np.ones(len(xs), dtype=np.uint8)
+                    fl_raw = t_info.get("flightline_sensor_types")
+                    if fl_raw and hasattr(las, "point_source_id"):
+                        try:
+                            import json as _json
+                            fl_map = _json.loads(fl_raw) if isinstance(fl_raw, str) else fl_raw
+                            bathy_sids = [int(k) for k, v in (fl_map or {}).items() if "bathy" in str(v).lower()]
+                            if bathy_sids:
+                                ps = np.asarray(las.point_source_id[::pre_step], dtype=np.uint16)
+                                st[np.isin(ps, np.array(bathy_sids, dtype=np.uint16))] = 2
+                        except Exception:
+                            pass
+                    elif str(t_info.get("sensor_type", "")).lower() == "bathy":
+                        st[:] = 2
+                    del las
+
+                # Exclude noise classes (7, 18) and clip spatially to 65 m corridor around centerline
+                keep = (cls != 7) & (cls != 18)
+                if c_verts is not None and np.any(keep):
+                    # Coarse bbox clip around centerline vertices (+65 m)
+                    c_min_x, c_max_x = float(c_verts[:, 0].min()) - 65.0, float(c_verts[:, 0].max()) + 65.0
+                    c_min_y, c_max_y = float(c_verts[:, 1].min()) - 65.0, float(c_verts[:, 1].max()) + 65.0
+                    keep &= (xs >= c_min_x) & (xs <= c_max_x) & (ys >= c_min_y) & (ys <= c_max_y)
+                if not np.any(keep):
+                    continue
+
+                xs, ys, zs, cls, intens, st = xs[keep], ys[keep], zs[keep], cls[keep], intens[keep], st[keep]
+                n_kept = len(xs)
+                if n_kept > per_tile_cap:
+                    step = max(1, n_kept // per_tile_cap)
+                    xs, ys, zs = xs[::step], ys[::step], zs[::step]
+                    cls, intens, st = cls[::step], intens[::step], st[::step]
+
+                combined["x"].append(xs)
+                combined["y"].append(ys)
+                combined["z"].append(zs)
+                combined["sensor_type"].append(st)
+                combined["classification"].append(cls)
+                combined["intensity"].append(intens)
+
+            if not combined["x"]:
                 return {}
             return {k: np.concatenate(v) for k, v in combined.items()}
 
