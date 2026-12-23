@@ -1361,8 +1361,8 @@ def fetch_osm_waterways(
     west = float(np.min(lons))
     east = float(np.max(lons))
 
-    # Overpass QL query
-    ep_timeout = min(timeout, 8)
+    # Overpass QL query (use >= 18s timeout; 8s caused premature timeouts on busy mirrors)
+    ep_timeout = max(int(timeout), 18)
     query = f"""[out:json][timeout:{ep_timeout}];
 (
   way["waterway"~"river|stream|canal"]({south:.6f},{west:.6f},{north:.6f},{east:.6f});
@@ -1370,14 +1370,14 @@ def fetch_osm_waterways(
 out body geom;
 """
     endpoints = [
-        "https://overpass.openstreetmap.fr/api/interpreter",
-        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
         "https://overpass-api.de/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+        "https://overpass.openstreetmap.fr/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
     ]
 
     import hashlib
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from pathlib import Path
     cache_dir = Path.home() / ".cache" / "lidar_workbench" / "osm"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1385,22 +1385,63 @@ out body geom;
     cache_key = hashlib.md5(f"{data_epsg}_{box_round}".encode("utf-8")).hexdigest()
     cache_file = cache_dir / f"osm_{data_epsg}_{cache_key}.json"
 
-    last_err = None
-    res = None
     post_data = urllib.parse.urlencode({"data": query}).encode("utf-8")
 
-    for url in endpoints:
-        try:
-            req = urllib.request.Request(
-                url, data=post_data,
-                headers={"User-Agent": "LiDARWorkbench/1.0 (RiverWSM)"}
-            )
-            with urllib.request.urlopen(req, timeout=ep_timeout) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-                break
-        except Exception as e:
-            last_err = e
-            continue
+    def _query_overpass(url: str):
+        req = urllib.request.Request(
+            url, data=post_data,
+            headers={"User-Agent": "LiDARWorkbench/1.0 (RiverWSM)"},
+        )
+        with urllib.request.urlopen(req, timeout=ep_timeout + 2) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, dict) or "elements" not in payload:
+            raise ValueError("Invalid Overpass JSON response")
+        return payload
+
+    def _query_osm_core_api():
+        # Official OSM REST API v0.6 (independent of Overpass outages; supports bboxes <= 0.25 deg²)
+        url = f"https://api.openstreetmap.org/api/0.6/map.json?bbox={west:.6f},{south:.6f},{east:.6f},{north:.6f}"
+        req = urllib.request.Request(url, headers={"User-Agent": "LiDARWorkbench/1.0 (RiverWSM)"})
+        with urllib.request.urlopen(req, timeout=ep_timeout + 2) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        elems = payload.get("elements", [])
+        node_coords = {
+            e["id"]: {"lat": e["lat"], "lon": e["lon"]}
+            for e in elems
+            if e.get("type") == "node" and "lat" in e and "lon" in e
+        }
+        out_elems = []
+        for e in elems:
+            if e.get("type") != "way":
+                continue
+            ww = (e.get("tags") or {}).get("waterway", "")
+            if ww not in ("river", "stream", "canal"):
+                continue
+            geom = [node_coords[nid] for nid in e.get("nodes", []) if nid in node_coords]
+            if len(geom) >= 2:
+                out_elems.append({"type": "way", "id": e.get("id"), "tags": e.get("tags", {}), "geometry": geom})
+        return {"elements": out_elems}
+
+    # Race Overpass mirrors + OSM core API in parallel so the fastest healthy endpoint wins!
+    last_err = None
+    res = None
+    tasks = [lambda u=u: _query_overpass(u) for u in endpoints]
+    if abs(east - west) * abs(north - south) <= 0.08:
+        tasks.append(_query_osm_core_api)
+
+    pool = ThreadPoolExecutor(max_workers=len(tasks))
+    try:
+        futs = [pool.submit(fn) for fn in tasks]
+        for fut in as_completed(futs):
+            try:
+                cand = fut.result()
+                if cand is not None:
+                    res = cand
+                    break
+            except Exception as e:
+                last_err = e
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if res is None:
         # Check local disk cache as fallback
