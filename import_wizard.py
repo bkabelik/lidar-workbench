@@ -468,16 +468,15 @@ class _CrsParamsPage(QWizardPage):
         self._detect_result.setVisible(False)
         layout.addWidget(self._detect_result)
 
-        # EPSG input + full registry search button + custom WKT/.prj button
+        # Read-only selected CRS display + full registry Search + Custom WKT/.prj
         epsg_layout = QHBoxLayout()
         epsg_layout.setContentsMargins(20, 0, 0, 0)
-        self._epsg_combo = QComboBox()
-        self._epsg_combo.setEditable(True)
-        self._epsg_combo.setEnabled(False)
-        self._epsg_combo.setMinimumWidth(300)
-        if self._epsg_combo.lineEdit():
-            self._epsg_combo.lineEdit().setPlaceholderText("Type EPSG code (e.g. 4326, 25832) or use Search…")
-        epsg_layout.addWidget(self._epsg_combo)
+        self._crs_display = QLineEdit()
+        self._crs_display.setReadOnly(True)
+        self._crs_display.setEnabled(False)
+        self._crs_display.setMinimumWidth(300)
+        self._crs_display.setPlaceholderText("No CRS selected — use Search… or Custom WKT / .prj…")
+        epsg_layout.addWidget(self._crs_display, 1)
         self._search_btn = QPushButton("Search…")
         self._search_btn.setEnabled(False)
         self._search_btn.setToolTip("Search all 7,000+ official EPSG codes by number, name, or country")
@@ -488,13 +487,10 @@ class _CrsParamsPage(QWizardPage):
         self._custom_crs_btn.setToolTip("Load a .prj file or paste a custom WKT / PROJ string")
         self._custom_crs_btn.clicked.connect(self._on_custom_crs)
         epsg_layout.addWidget(self._custom_crs_btn)
-        epsg_layout.addStretch()
         layout.addLayout(epsg_layout)
 
         self._auto_crs.toggled.connect(self._on_auto_toggled)
         self._manual_crs.toggled.connect(lambda c: self.completeChanged.emit())
-        self._epsg_combo.currentIndexChanged.connect(lambda _: self.completeChanged.emit())
-        self._epsg_combo.editTextChanged.connect(lambda _: self.completeChanged.emit())
 
         # Vertical CRS (Height System) selection
         vcrs_group = QGroupBox("Vertical CRS / Height System")
@@ -542,6 +538,7 @@ class _CrsParamsPage(QWizardPage):
 
         self._detected_epsg: Optional[int] = None
         self._detected_wkt: Optional[str] = None
+        self._manual_epsg: Optional[int] = None
         self._custom_wkt: Optional[str] = None
 
     # ── Page lifecycle ──────────────────────────────────────────
@@ -630,10 +627,9 @@ class _CrsParamsPage(QWizardPage):
         self.completeChanged.emit()
 
     def _on_auto_toggled(self, checked: bool) -> None:
-        self._epsg_combo.setEnabled(not checked)
+        self._crs_display.setEnabled(not checked)
         self._search_btn.setEnabled(not checked)
-        if hasattr(self, "_custom_crs_btn"):
-            self._custom_crs_btn.setEnabled(not checked)
+        self._custom_crs_btn.setEnabled(not checked)
         if checked and self._detected_wkt is None:
             # No CRS found — force manual
             self._detect_result.setText(
@@ -698,13 +694,10 @@ class _CrsParamsPage(QWizardPage):
             QMessageBox.warning(self, "Invalid CRS", f"Could not parse CRS definition:\n{exc}")
             return
 
+        self._manual_epsg = int(epsg_code) if epsg_code else None
         self._custom_wkt = wkt_str
         label = f"EPSG:{epsg_code} — {cname}" if epsg_code else f"Custom WKT — {cname}"
-        idx = self._epsg_combo.findData(epsg_code) if epsg_code else -1
-        if idx < 0:
-            self._epsg_combo.addItem(label, epsg_code if epsg_code else -2)
-            idx = self._epsg_combo.count() - 1
-        self._epsg_combo.setCurrentIndex(idx)
+        self._crs_display.setText(label)
         self._manual_crs.setChecked(True)
         self.completeChanged.emit()
 
@@ -763,11 +756,11 @@ class _CrsParamsPage(QWizardPage):
                 return
             epsg = item.data(Qt.UserRole)
             if epsg:
-                idx = self._epsg_combo.findData(epsg)
-                if idx < 0:
-                    self._epsg_combo.addItem(item.text(), epsg)
-                    idx = self._epsg_combo.count() - 1
-                self._epsg_combo.setCurrentIndex(idx)
+                self._manual_epsg = int(epsg)
+                self._custom_wkt = None
+                self._crs_display.setText(item.text())
+                self._manual_crs.setChecked(True)
+                self.completeChanged.emit()
             dlg.accept()
 
         results_list.itemDoubleClicked.connect(on_pick)
@@ -838,26 +831,14 @@ class _CrsParamsPage(QWizardPage):
         return None
 
     def _epsg_from_combo(self) -> Optional[int]:
-        """Get the EPSG code from the combo, handling typed-in '3765' or 'EPSG:3765' values."""
-        text = self._epsg_combo.currentText().strip()
-        # Check typed text first (e.g. '3765' or 'EPSG:3765' or 'EPSG:3765 — HTRS96')
-        if text:
-            t_clean = text.upper()
-            if t_clean.startswith("EPSG:"):
-                t_clean = t_clean[5:].strip()
-            tok = t_clean.split()[0].rstrip("—-:,") if t_clean.split() else ""
-            if tok.isdigit() and int(tok) > 0:
-                return int(tok)
-        code = self._epsg_combo.currentData()
-        if code and int(code) > 0:
-            return int(code)
-        return None
+        """Return the manually selected EPSG code (chosen via Search or Custom CRS)."""
+        return self._manual_epsg
 
     def isComplete(self) -> bool:
-        """Page is complete if auto-detect found a CRS, manual EPSG selected, or custom WKT loaded."""
+        """Page is complete if auto-detect found a CRS, or user picked via Search / Custom WKT."""
         if self._auto_crs.isChecked():
             return self._detected_wkt is not None or self._detected_epsg is not None
-        return self._epsg_from_combo() is not None or bool(self._custom_wkt)
+        return self._manual_epsg is not None or bool(self._custom_wkt)
 
     # ── Properties ──────────────────────────────────────────────
 
