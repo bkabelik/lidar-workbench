@@ -797,7 +797,8 @@ class _CrsParamsPage(QWizardPage):
                 results = []
             results_list.clear()
             for r in results:
-                item = QListWidgetItem(f"EPSG:{r['epsg']} — {r['name']}")
+                label = r['name'] if r['epsg'] == 0 else f"EPSG:{r['epsg']} — {r['name']}"
+                item = QListWidgetItem(label)
                 item.setData(Qt.UserRole, r['epsg'])
                 results_list.addItem(item)
 
@@ -806,10 +807,10 @@ class _CrsParamsPage(QWizardPage):
 
         def on_pick(item: QListWidgetItem) -> None:
             vepsg = item.data(Qt.UserRole)
-            if vepsg:
-                idx = self._vcrs_combo.findData(vepsg)
+            if vepsg is not None:
+                idx = self._vcrs_combo.findData(int(vepsg))
                 if idx < 0:
-                    self._vcrs_combo.addItem(item.text(), vepsg)
+                    self._vcrs_combo.addItem(item.text(), int(vepsg))
                     idx = self._vcrs_combo.count() - 1
                 self._vcrs_combo.setCurrentIndex(idx)
             dlg.accept()

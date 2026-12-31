@@ -452,13 +452,27 @@ def extract_crs_components(wkt_or_crs: str | int) -> Tuple[Optional[int], Option
 
 
 def get_vertical_epsg_suggestions(search: str, limit: int = 25) -> list[dict]:
-    """Search pyproj's EPSG database for vertical CRS codes matching *search*."""
+    """Search pyproj's EPSG database for vertical CRS codes & ellipsoidal height options."""
     results: list[dict] = []
     search_lower = search.lower().strip()
+    search_compact = search_lower.replace(" ", "").replace("-", "").replace("_", "")
     seen: set[int] = set()
 
+    # Match Ellipsoidal option (code=0) when user searches ellipsoid/datum names (e.g. "Bessel", "ETRS 89", "WGS 84", "GRS80")
+    ellip_keywords = ("ellipsoid", "bessel", "etrs89", "etrs", "wgs84", "wgs", "grs80", "mgi", "nogeoid", "datum")
+    if not search_lower or any(k in search_compact or search_compact in k for k in ellip_keywords) or search_lower == "0":
+        results.append({
+            "epsg": 0,
+            "name": "Ellipsoidal (same ellipsoid as Horizontal CRS: WGS84 / ETRS89 / Bessel 1841 — no geoid)",
+            "type": "Ellipsoidal",
+        })
+        seen.add(0)
+
     for code, desc in VERTICAL_CRS_PRESETS:
-        if code > 0 and (not search_lower or search_lower in desc.lower() or search_lower in str(code)):
+        if code <= 0:
+            continue
+        desc_cmp = desc.lower().replace(" ", "").replace("-", "")
+        if not search_lower or search_lower in desc.lower() or search_compact in desc_cmp or search_lower in str(code):
             results.append({"epsg": code, "name": desc, "type": "Vertical"})
             seen.add(code)
 
@@ -473,7 +487,14 @@ def get_vertical_epsg_suggestions(search: str, limit: int = 25) -> list[dict]:
                 if code in seen:
                     continue
                 area_txt = str(getattr(info, "area_of_use", None).name if getattr(info, "area_of_use", None) else "").lower()
-                if search_lower in info.name.lower() or search_lower in str(code) or search_lower in area_txt:
+                name_low = info.name.lower()
+                name_cmp = name_low.replace(" ", "").replace("-", "")
+                if (
+                    search_lower in name_low
+                    or search_compact in name_cmp
+                    or search_lower in str(code)
+                    or search_lower in area_txt
+                ):
                     results.append({"epsg": code, "name": info.name, "type": "Vertical"})
                     seen.add(code)
         except Exception:
