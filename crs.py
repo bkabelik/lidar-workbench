@@ -64,8 +64,10 @@ def read_crs_from_las(path: str | Path) -> Optional[str]:
     """
     Extract the CRS WKT string from a LAS/LAZ file header.
 
-    Reads VLR record_id=2112 (OGC WKT Coordinate System) per the
-    LAS 1.4 specification.
+    Supports all standard LAS CRS encodings:
+      1. ``laspy`` native ``header.parse_crs()`` (handles OGC WKT VLR 2112,
+         GeoTIFF GeoKeys VLRs 34735/34736/34737, and LAS 1.4 EVLRs).
+      2. Raw VLR / EVLR scan for record_id=2112 (OGC WKT Coordinate System).
 
     Args:
         path: Path to a LAS or LAZ file.
@@ -83,20 +85,33 @@ def read_crs_from_las(path: str | Path) -> Optional[str]:
 
     try:
         with laspy.open(str(path)) as reader:
-            for vlr in reader.header.vlrs:
+            # 1. Preferred: laspy native CRS parser (decodes GeoTIFF 34735 + WKT 2112 + EVLRs)
+            if hasattr(reader.header, "parse_crs"):
+                try:
+                    parsed = reader.header.parse_crs()
+                    if parsed is not None:
+                        wkt_str = parsed.to_wkt(WktVersion.WKT2_2019) if WktVersion else parsed.to_wkt()
+                        if wkt_str and wkt_str.strip():
+                            return wkt_str.strip()
+                except Exception:
+                    pass
+
+            # 2. Fallback: raw VLR & EVLR scan for OGC WKT (record_id 2112)
+            all_vlrs = list(getattr(reader.header, "vlrs", []) or [])
+            try:
+                all_vlrs.extend(list(getattr(reader.header, "evlrs", []) or []))
+            except Exception:
+                pass
+            for vlr in all_vlrs:
                 if hasattr(vlr, 'record_id') and vlr.record_id == 2112:
-                    # VLR body contains the WKT string as ASCII
-                    if hasattr(vlr, 'record_data'):
-                        data = vlr.record_data
-                        if isinstance(data, bytes):
-                            return data.decode('ascii', errors='replace')
-                        return str(data)
-                    # Fallback: some laspy versions expose as VLR body
-                    body = getattr(vlr, 'body', None) or getattr(vlr, 'record_data', None)
-                    if body is not None:
-                        if isinstance(body, bytes):
-                            return body.decode('ascii', errors='replace')
-                        return str(body)
+                    raw = getattr(vlr, 'record_data', None)
+                    if raw is None:
+                        raw = getattr(vlr, 'body', None)
+                    if raw is not None:
+                        txt = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
+                        txt = txt.rstrip('\x00').strip()
+                        if txt:
+                            return txt
     except Exception:
         logger.debug("Could not read CRS from LAS VLR", exc_info=True)
     return None
@@ -193,108 +208,139 @@ def get_crs_info(wkt_or_epsg: str | int) -> dict:
     return info
 
 
-def get_epsg_suggestions(search: str, limit: int = 20) -> list[dict]:
+_EPSG_DB_CACHE: Optional[list[dict]] = None
+
+
+def _get_epsg_db_cache() -> list[dict]:
+    """Lazily load and cache all official EPSG horizontal/compound CRSs from pyproj."""
+    global _EPSG_DB_CACHE
+    if _EPSG_DB_CACHE is not None:
+        return _EPSG_DB_CACHE
+    items: list[dict] = []
+    if HAS_PYPROJ:
+        try:
+            from pyproj.database import query_crs_info
+            for info in query_crs_info(auth_name="EPSG", allow_deprecated=False):
+                t_name = str(getattr(info.type, "name", info.type)).upper()
+                if "VERTICAL" in t_name:
+                    continue
+                if "PROJECTED" in t_name:
+                    kind = "Projected"
+                elif "GEOGRAPHIC" in t_name:
+                    kind = "Geographic"
+                elif "COMPOUND" in t_name:
+                    kind = "Compound"
+                else:
+                    kind = "Other"
+                code_int = int(info.code)
+                area_txt = str(getattr(info, "area_of_use", None).name if getattr(info, "area_of_use", None) else "")
+                items.append({
+                    "epsg": code_int,
+                    "code_str": str(code_int),
+                    "name": info.name,
+                    "name_lower": info.name.lower(),
+                    "area_lower": area_txt.lower(),
+                    "type": kind,
+                })
+        except Exception as exc:
+            logger.debug("Failed to build pyproj EPSG cache: %s", exc)
+    _EPSG_DB_CACHE = items
+    return items
+
+
+def get_epsg_suggestions(search: str, limit: int = 30) -> list[dict]:
     """
-    Search pyproj's database for EPSG codes matching *search*.
+    Search pyproj's full EPSG database (~7,000+ codes) by EPSG number, CRS name,
+    or country/area of use (e.g. "3765", "Croatia", "HTRS96", "UTM 33").
 
     Args:
-        search: Substring to match against CRS name (e.g. "UTM zone 33").
+        search: Substring or EPSG number to match.
         limit:  Max results.
 
     Returns:
         List of ``{"epsg": int, "name": str, "type": str}`` dicts.
     """
     results: list[dict] = []
-    search_lower = search.lower()
+    seen: set[int] = set()
+    q = search.strip().lower()
+    if q.startswith("epsg:"):
+        q = q[5:].strip()
 
-    if HAS_PYPROJ:
+    # 1. Exact numeric EPSG lookup first (even for deprecated/compound codes)
+    if HAS_PYPROJ and q.isdigit():
         try:
-            # Broad search via pyproj's database
-            from pyproj.database import query_crs_info
-            for crs in query_crs_info(search_lower, allow_deprecated=False):
-                if len(results) >= limit:
-                    break
-                if search_lower in crs.name.lower():
-                    results.append({
-                        "epsg": int(crs.code),
-                        "name": crs.name,
-                        "type": "Projected" if crs.is_projected else "Geographic" if crs.is_geographic else "Other",
-                    })
+            code_num = int(q)
+            c_obj = CRS.from_epsg(code_num)
+            kind = "Projected" if c_obj.is_projected else "Geographic" if c_obj.is_geographic else "Other"
+            results.append({"epsg": code_num, "name": c_obj.name or f"EPSG:{code_num}", "type": kind})
+            seen.add(code_num)
         except Exception:
             pass
 
-        # Also query UTM codes specifically
+    # 2. Full pyproj EPSG registry search (code prefix, name match, area/country match)
+    db_items = _get_epsg_db_cache()
+    if db_items and q:
+        tokens = [tok for tok in q.split() if tok]
+        # Pass A: code starts with query or all tokens in CRS name
+        for it in db_items:
+            if len(results) >= limit:
+                break
+            code = it["epsg"]
+            if code in seen:
+                continue
+            if it["code_str"].startswith(q) or all(tok in it["name_lower"] for tok in tokens):
+                results.append({"epsg": code, "name": it["name"], "type": it["type"]})
+                seen.add(code)
+        # Pass B: match against country / area_of_use (e.g. "croatia", "austria", "slovenia")
         if len(results) < limit:
-            try:
-                for datum in ["WGS 84", "ETRS89", "NAD83"]:
-                    for crs in CRS.query_utm_crs_info(datum_name=datum):
-                        if len(results) >= limit:
-                            break
-                        if search_lower in crs.name.lower():
-                            results.append({
-                                "epsg": int(crs.code),
-                                "name": crs.name,
-                                "type": "Projected",
-                            })
-                    if len(results) >= limit:
-                        break
-            except Exception:
-                pass
+            for it in db_items:
+                if len(results) >= limit:
+                    break
+                code = it["epsg"]
+                if code in seen:
+                    continue
+                hay = f"{it['code_str']} {it['name_lower']} {it['area_lower']}"
+                if all(tok in hay for tok in tokens):
+                    results.append({"epsg": code, "name": it["name"], "type": it["type"]})
+                    seen.add(code)
+        if results:
+            return results[:limit]
 
-    # Extended fallback: common EPSG codes
+    # 3. Quick presets fallback (used when search is empty or pyproj unavailable)
     _COMMON_EPSG = {
         4326: "WGS 84",
         4269: "NAD83",
-        4277: "OSGB36",
-        4612: "JGD2000",
         3035: "ETRS89-extended / LAEA Europe",
-        32601: "WGS 84 / UTM zone 1N", 32602: "WGS 84 / UTM zone 2N",
-        32610: "WGS 84 / UTM zone 10N", 32611: "WGS 84 / UTM zone 11N",
-        32612: "WGS 84 / UTM zone 12N", 32613: "WGS 84 / UTM zone 13N",
-        32614: "WGS 84 / UTM zone 14N", 32615: "WGS 84 / UTM zone 15N",
-        32616: "WGS 84 / UTM zone 16N", 32617: "WGS 84 / UTM zone 17N",
-        32618: "WGS 84 / UTM zone 18N", 32619: "WGS 84 / UTM zone 19N",
-        32620: "WGS 84 / UTM zone 20N", 32621: "WGS 84 / UTM zone 21N",
-        32622: "WGS 84 / UTM zone 22N", 32623: "WGS 84 / UTM zone 23N",
-        32624: "WGS 84 / UTM zone 24N", 32625: "WGS 84 / UTM zone 25N",
-        32626: "WGS 84 / UTM zone 26N", 32627: "WGS 84 / UTM zone 27N",
-        32628: "WGS 84 / UTM zone 28N", 32629: "WGS 84 / UTM zone 29N",
-        32630: "WGS 84 / UTM zone 30N", 32631: "WGS 84 / UTM zone 31N",
-        32632: "WGS 84 / UTM zone 32N", 32633: "WGS 84 / UTM zone 33N",
-        32634: "WGS 84 / UTM zone 34N", 32635: "WGS 84 / UTM zone 35N",
-        32636: "WGS 84 / UTM zone 36N", 32637: "WGS 84 / UTM zone 37N",
-        32638: "WGS 84 / UTM zone 38N", 32639: "WGS 84 / UTM zone 39N",
-        32701: "WGS 84 / UTM zone 1S", 32733: "WGS 84 / UTM zone 33S",
-        25828: "ETRS89 / UTM zone 28N", 25829: "ETRS89 / UTM zone 29N",
-        25830: "ETRS89 / UTM zone 30N", 25831: "ETRS89 / UTM zone 31N",
-        25832: "ETRS89 / UTM zone 32N", 25833: "ETRS89 / UTM zone 33N",
-        25834: "ETRS89 / UTM zone 34N", 25835: "ETRS89 / UTM zone 35N",
-        25836: "ETRS89 / UTM zone 36N", 25837: "ETRS89 / UTM zone 37N",
-        26910: "NAD83 / UTM zone 10N", 26911: "NAD83 / UTM zone 11N",
-        26912: "NAD83 / UTM zone 12N", 26913: "NAD83 / UTM zone 13N",
-        26914: "NAD83 / UTM zone 14N", 26915: "NAD83 / UTM zone 15N",
-        26916: "NAD83 / UTM zone 16N", 26917: "NAD83 / UTM zone 17N",
-        26918: "NAD83 / UTM zone 18N", 26919: "NAD83 / UTM zone 19N",
-        # Europe regional
-        31254: "MGI / Austria GK East", 31255: "MGI / Austria GK Central",
-        31256: "MGI / Austria GK West", 31257: "MGI / Austria GK M28",
-        31258: "MGI / Austria GK M31", 31259: "MGI / Austria GK M34",
-        5514: "S-JTSK / Krovak East North", 5513: "S-JTSK / Krovak",
-        5221: "S-JTSK / Krovak East North (Greenwich)",
-        21781: "CH1903 / LV03", 2056: "CH1903+ / LV95",
-        3034: "ETRS89-extended / LCC Europe",
-        3044: "ETRS89 / UTM zone 32N (N-zE)",
-        3857: "WGS 84 / Pseudo-Mercator",
+        32632: "WGS 84 / UTM zone 32N",
+        32633: "WGS 84 / UTM zone 33N",
+        32634: "WGS 84 / UTM zone 34N",
+        25832: "ETRS89 / UTM zone 32N",
+        25833: "ETRS89 / UTM zone 33N",
+        25834: "ETRS89 / UTM zone 34N",
+        31254: "MGI / Austria GK East",
+        31255: "MGI / Austria GK Central",
+        31256: "MGI / Austria GK West",
+        3765: "HTRS96 / Croatia TM",
+        3794: "Slovenia 1996 / Slovene National Grid",
+        5514: "S-JTSK / Krovak East North",
+        23700: "HD72 / EOV (Hungary)",
+        2056: "CH1903+ / LV95",
+        21781: "CH1903 / LV03",
+        2154: "RGF93 v1 / Lambert-93",
         27700: "OSGB36 / British National Grid",
         28992: "Amersfoort / RD New",
-        2154: "RGF93 v1 / Lambert-93",
-        3003: "Monte Mario / Italy zone 1", 3004: "Monte Mario / Italy zone 2",
+        3003: "Monte Mario / Italy zone 1",
+        3004: "Monte Mario / Italy zone 2",
+        3857: "WGS 84 / Pseudo-Mercator",
     }
     for code, name in _COMMON_EPSG.items():
         if len(results) >= limit:
             break
-        if search_lower in name.lower() or search_lower in str(code):
+        if code in seen:
+            continue
+        if not q or q in name.lower() or q in str(code):
             results.append({"epsg": code, "name": name, "type": "Projected"})
+            seen.add(code)
     return results
 
 

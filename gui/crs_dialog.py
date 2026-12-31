@@ -42,18 +42,23 @@ logger = logging.getLogger("lidar_workbench.gui.crs_dialog")
 # Common EPSG codes with descriptions
 _COMMON_EPSG = [
     (4326, "WGS 84 (geographic, lat/lon)"),
-    (32601, "WGS 84 / UTM zone 1N"),
     (32632, "WGS 84 / UTM zone 32N"),
     (32633, "WGS 84 / UTM zone 33N"),
     (32634, "WGS 84 / UTM zone 34N"),
     (25832, "ETRS89 / UTM zone 32N"),
     (25833, "ETRS89 / UTM zone 33N"),
+    (25834, "ETRS89 / UTM zone 34N"),
     (31254, "MGI / Austria GK East"),
     (31255, "MGI / Austria GK Central"),
     (31256, "MGI / Austria GK West"),
+    (3765, "HTRS96 / Croatia TM"),
+    (3794, "Slovenia 1996 / Slovene National Grid"),
     (5514, "S-JTSK / Krovak East North"),
-    (21781, "CH1903 / LV03"),
+    (23700, "HD72 / EOV (Hungary)"),
     (2056, "CH1903+ / LV95"),
+    (21781, "CH1903 / LV03"),
+    (2154, "RGF93 v1 / Lambert-93"),
+    (27700, "OSGB36 / British National Grid"),
 ]
 
 

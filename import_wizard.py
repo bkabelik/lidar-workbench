@@ -478,26 +478,37 @@ class _CrsParamsPage(QWizardPage):
         self._epsg_combo.addItem("— Select EPSG code —", -1)
         _COMMON_EPSG_CODES = [
             (4326, "WGS 84 (geographic)"),
-            (32601, "WGS 84 / UTM zone 1N"),
             (32632, "WGS 84 / UTM zone 32N"),
             (32633, "WGS 84 / UTM zone 33N"),
             (32634, "WGS 84 / UTM zone 34N"),
             (25832, "ETRS89 / UTM zone 32N"),
             (25833, "ETRS89 / UTM zone 33N"),
+            (25834, "ETRS89 / UTM zone 34N"),
             (31254, "MGI / Austria GK East"),
             (31255, "MGI / Austria GK Central"),
             (31256, "MGI / Austria GK West"),
+            (3765, "HTRS96 / Croatia TM"),
+            (3794, "Slovenia 1996 / Slovene National Grid"),
             (5514, "S-JTSK / Krovak East North"),
-            (21781, "CH1903 / LV03"),
+            (23700, "HD72 / EOV (Hungary)"),
             (2056, "CH1903+ / LV95"),
+            (21781, "CH1903 / LV03"),
+            (2154, "RGF93 v1 / Lambert-93"),
+            (27700, "OSGB36 / British National Grid"),
         ]
         for code, desc in _COMMON_EPSG_CODES:
             self._epsg_combo.addItem(f"EPSG:{code} — {desc}", code)
         epsg_layout.addWidget(self._epsg_combo)
         self._search_btn = QPushButton("Search…")
         self._search_btn.setEnabled(False)
+        self._search_btn.setToolTip("Search all 7,000+ official EPSG codes by number, name, or country")
         self._search_btn.clicked.connect(self._on_search_crs)
         epsg_layout.addWidget(self._search_btn)
+        self._custom_crs_btn = QPushButton("Custom WKT / .prj…")
+        self._custom_crs_btn.setEnabled(False)
+        self._custom_crs_btn.setToolTip("Load a .prj file or paste a custom WKT / PROJ string")
+        self._custom_crs_btn.clicked.connect(self._on_custom_crs)
+        epsg_layout.addWidget(self._custom_crs_btn)
         epsg_layout.addStretch()
         layout.addLayout(epsg_layout)
 
@@ -552,6 +563,7 @@ class _CrsParamsPage(QWizardPage):
 
         self._detected_epsg: Optional[int] = None
         self._detected_wkt: Optional[str] = None
+        self._custom_wkt: Optional[str] = None
 
     # ── Page lifecycle ──────────────────────────────────────────
 
@@ -591,7 +603,7 @@ class _CrsParamsPage(QWizardPage):
                 epsg = wkt_to_epsg(wkt)
                 break
 
-        if epsg and wkt:
+        if wkt:
             self._detected_epsg = epsg
             self._detected_wkt = wkt
             try:
@@ -599,6 +611,7 @@ class _CrsParamsPage(QWizardPage):
                 h_ep, v_ep = extract_crs_components(wkt)
                 if h_ep:
                     self._detected_epsg = h_ep
+                    epsg = h_ep
                 if v_ep:
                     vidx = self._vcrs_combo.findData(v_ep)
                     if vidx < 0:
@@ -608,8 +621,9 @@ class _CrsParamsPage(QWizardPage):
             except Exception:
                 pass
             info = get_crs_info(wkt)
+            epsg_tag = f"<b>EPSG:{epsg}</b> — " if epsg else "<b>Custom WKT</b> — "
             self._detect_result.setText(
-                f"✅ Found: <b>EPSG:{epsg}</b> — {info.get('name', 'Unknown')} "
+                f"✅ Found: {epsg_tag}{info.get('name', 'Unknown')} "
                 f"({info.get('type', '')}, {info.get('unit', '')})"
             )
             self._detect_result.setStyleSheet(
@@ -639,7 +653,9 @@ class _CrsParamsPage(QWizardPage):
     def _on_auto_toggled(self, checked: bool) -> None:
         self._epsg_combo.setEnabled(not checked)
         self._search_btn.setEnabled(not checked)
-        if checked and self._detected_epsg is None:
+        if hasattr(self, "_custom_crs_btn"):
+            self._custom_crs_btn.setEnabled(not checked)
+        if checked and self._detected_wkt is None:
             # No CRS found — force manual
             self._detect_result.setText(
                 "⚠ <b>No CRS found</b> in LAS files. Please select one manually."
@@ -648,6 +664,69 @@ class _CrsParamsPage(QWizardPage):
                 "QLabel { background: #fff3e0; color: #e65100; "
                 "padding: 6px; border-radius: 4px; }"
             )
+        self.completeChanged.emit()
+
+    def _on_custom_crs(self) -> None:
+        """Allow the user to load a .prj file or paste a custom WKT / PROJ / EPSG definition."""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPlainTextEdit, QFileDialog, QDialogButtonBox, QMessageBox
+        from .crs import get_crs_info
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Custom CRS (WKT / PROJ / .prj)")
+        dlg.setMinimumSize(480, 280)
+        lay = QVBoxLayout(dlg)
+
+        hint = QLabel("Load a <b>.prj</b> file or paste any <b>WKT</b>, <b>PROJ</b> string (e.g. <code>+proj=tmerc ...</code>), or <b>EPSG:xxxx</b> code:")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText("Paste WKT / PROJ string / EPSG:3765 here, or click 'Load .prj File…'")
+        if self._custom_wkt:
+            editor.setPlainText(self._custom_wkt)
+        lay.addWidget(editor, 1)
+
+        row = QHBoxLayout()
+        load_btn = QPushButton("Load .prj File…")
+        def _browse_prj():
+            fn, _ = QFileDialog.getOpenFileName(dlg, "Select .prj / WKT File", "", "CRS Files (*.prj *.wkt *.txt);;All Files (*)")
+            if fn:
+                try:
+                    editor.setPlainText(Path(fn).read_text(encoding="utf-8", errors="replace").strip())
+                except Exception as exc:
+                    QMessageBox.warning(dlg, "Read Error", str(exc))
+        load_btn.clicked.connect(_browse_prj)
+        row.addWidget(load_btn)
+        row.addStretch()
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        row.addWidget(btns)
+        lay.addLayout(row)
+
+        if dlg.exec() != QDialog.Accepted:
+            return
+        raw = editor.toPlainText().strip()
+        if not raw:
+            return
+        try:
+            from pyproj import CRS, WktVersion
+            crs_obj = CRS.from_user_input(raw)
+            wkt_str = crs_obj.to_wkt(WktVersion.WKT2_2019)
+            epsg_code = crs_obj.to_epsg()
+            cname = crs_obj.name or "Custom CRS"
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid CRS", f"Could not parse CRS definition:\n{exc}")
+            return
+
+        self._custom_wkt = wkt_str
+        label = f"EPSG:{epsg_code} — {cname}" if epsg_code else f"Custom WKT — {cname}"
+        idx = self._epsg_combo.findData(epsg_code) if epsg_code else -1
+        if idx < 0:
+            self._epsg_combo.addItem(label, epsg_code if epsg_code else -2)
+            idx = self._epsg_combo.count() - 1
+        self._epsg_combo.setCurrentIndex(idx)
+        self._manual_crs.setChecked(True)
         self.completeChanged.emit()
 
     def _on_search_crs(self) -> None:
@@ -762,25 +841,26 @@ class _CrsParamsPage(QWizardPage):
         return None
 
     def _epsg_from_combo(self) -> Optional[int]:
-        """Get the EPSG code from the combo, handling typed-in values."""
-        code = self._epsg_combo.currentData()
-        if code and code > 0:
-            return int(code)
-        # User may have typed an EPSG code directly
+        """Get the EPSG code from the combo, handling typed-in '3765' or 'EPSG:3765' values."""
         text = self._epsg_combo.currentText().strip()
-        try:
-            val = int(text)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
+        # Check typed text first (e.g. '3765' or 'EPSG:3765' or 'EPSG:3765 — HTRS96')
+        if text:
+            t_clean = text.upper()
+            if t_clean.startswith("EPSG:"):
+                t_clean = t_clean[5:].strip()
+            tok = t_clean.split()[0].rstrip("—-:,") if t_clean.split() else ""
+            if tok.isdigit() and int(tok) > 0:
+                return int(tok)
+        code = self._epsg_combo.currentData()
+        if code and int(code) > 0:
+            return int(code)
         return None
 
     def isComplete(self) -> bool:
-        """Page is complete if auto-detect found a CRS or manual EPSG selected."""
+        """Page is complete if auto-detect found a CRS, manual EPSG selected, or custom WKT loaded."""
         if self._auto_crs.isChecked():
-            return self._detected_epsg is not None
-        return self._epsg_from_combo() is not None
+            return self._detected_wkt is not None or self._detected_epsg is not None
+        return self._epsg_from_combo() is not None or bool(self._custom_wkt)
 
     # ── Properties ──────────────────────────────────────────────
 
@@ -792,9 +872,20 @@ class _CrsParamsPage(QWizardPage):
 
     @property
     def crs_wkt(self) -> Optional[str]:
+        if self._auto_crs.isChecked() and self._detected_wkt:
+            vepsg = self.vertical_crs_epsg
+            if vepsg and self._detected_epsg:
+                try:
+                    from .crs import make_compound_wkt
+                    cw = make_compound_wkt(self._detected_epsg, vepsg)
+                    if cw:
+                        return cw
+                except Exception:
+                    pass
+            return self._detected_wkt
         epsg = self.crs_epsg
         if epsg is None:
-            return None
+            return self._custom_wkt
         vepsg = self.vertical_crs_epsg
         if vepsg:
             try:
@@ -804,13 +895,11 @@ class _CrsParamsPage(QWizardPage):
                     return wkt
             except Exception:
                 pass
-        if self._auto_crs.isChecked() and self._detected_wkt:
-            return self._detected_wkt
         try:
             from .crs import epsg_to_wkt
             return epsg_to_wkt(epsg)
         except ImportError:
-            return None
+            return self._custom_wkt
 
 
 # ── Page 5: progress ───────────────────────────────────────────────────
