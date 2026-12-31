@@ -136,6 +136,7 @@ class CrsDialog(QDialog):
             if idx >= 0:
                 self._epsg_combo.setCurrentIndex(idx)
         self._epsg_combo.currentIndexChanged.connect(self._on_epsg_selected)
+        self._epsg_combo.editTextChanged.connect(self._on_epsg_selected)
         layout.addRow("Assign Horizontal CRS:", self._epsg_combo)
 
         self._vcrs_combo = QComboBox()
@@ -170,7 +171,7 @@ class CrsDialog(QDialog):
         return w
 
     def _on_epsg_selected(self):
-        epsg = self._epsg_combo.currentData()
+        epsg = self._parse_combo_epsg(self._epsg_combo)
         if epsg and epsg > 0:
             info = crs_module.get_crs_info(epsg)
             self._crs_detail.setText(
@@ -477,20 +478,23 @@ class CrsDialog(QDialog):
 
     @staticmethod
     def _parse_combo_epsg(combo: QComboBox, allow_zero: bool = False) -> Optional[int]:
+        # Always check typed text FIRST — in an editable QComboBox, currentData()
+        # still holds the previously selected item's data when the user edits the text!
+        text = combo.currentText().strip()
+        if text:
+            t_clean = text.upper()
+            if t_clean.startswith("EPSG:"):
+                t_clean = t_clean[5:].strip()
+            tok = t_clean.split()[0].rstrip("—-:,") if t_clean.split() else ""
+            if tok.isdigit():
+                val = int(tok)
+                if val > 0 or (allow_zero and val == 0):
+                    return val
         data = combo.currentData()
         if data is not None:
             val = int(data)
             if val > 0 or (allow_zero and val == 0):
                 return val
-        text = combo.currentText().strip()
-        if text.upper().startswith("EPSG:"):
-            text = text.split(":", 1)[1].split()[0]
-        try:
-            val = int(text)
-            if val > 0 or (allow_zero and val == 0):
-                return val
-        except ValueError:
-            pass
         return 0 if allow_zero else None
 
     def _update_retile_state(self) -> None:
