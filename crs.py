@@ -36,16 +36,42 @@ except ImportError:
 # Curated Vertical CRS (Height System) presets: (epsg_code, description)
 # epsg_code == 0 means Ellipsoidal height (on the horizontal datum's ellipsoid).
 VERTICAL_CRS_PRESETS: List[Tuple[int, str]] = [
-    (0, "Ellipsoidal (WGS84 / ETRS89 — no geoid)"),
+    (0, "Ellipsoidal (same datum as Horizontal CRS — no geoid)"),
     (5773, "EGM96 height (Global)"),
     (3855, "EGM2008 height (Global)"),
     (7837, "DHHN2016 height (Germany — GCG2016)"),
     (5778, "GHA height (Austria — BEV Höhengrid + Geoid)"),
     (9274, "EVRF2000 Austria height (Austria — BEV Geoid)"),
+    (5610, "HVRS71 height (Croatia)"),
+    (8690, "SVS2010 height (Slovenia)"),
+    (5728, "LN02 height (Switzerland)"),
+    (5705, "Baltic 1977 height (Central / Eastern Europe)"),
     (5621, "EVRF2007 height (Europe)"),
     (5703, "NAVD88 height (North America)"),
     (6647, "CGVD2013 height (Canada)"),
 ]
+
+# Standard regional Vertical CRS associated with national horizontal projections
+_HORIZONTAL_TO_DEFAULT_VERTICAL: dict[int, int] = {
+    # Austria MGI -> GHA height (BEV)
+    31254: 5778, 31255: 5778, 31256: 5778, 31257: 5778, 31258: 5778, 31259: 5778,
+    31284: 5778, 31285: 5778, 31286: 5778, 31287: 5778,
+    # Croatia HTRS96 -> HVRS71 height
+    3765: 5610,
+    # Slovenia D96/TM -> SVS2010 height
+    3794: 8690,
+    # Switzerland LV95 / LV03 -> LN02 height
+    2056: 5728, 21781: 5728,
+    # Czechia / Slovakia S-JTSK -> Baltic 1977 height
+    5514: 5705, 5513: 5705,
+}
+
+
+def suggest_vertical_epsg(horizontal_epsg: Optional[int]) -> int:
+    """Return the standard regional vertical EPSG for a horizontal CRS (0 = Ellipsoidal)."""
+    if horizontal_epsg is None:
+        return 0
+    return _HORIZONTAL_TO_DEFAULT_VERTICAL.get(int(horizontal_epsg), 0)
 
 try:
     import laspy
@@ -440,13 +466,14 @@ def get_vertical_epsg_suggestions(search: str, limit: int = 25) -> list[dict]:
         try:
             from pyproj.database import query_crs_info
             from pyproj.enums import PJType
-            for info in query_crs_info(pj_types=[PJType.VERTICAL_CRS], allow_deprecated=False):
+            for info in query_crs_info(auth_name="EPSG", pj_types=[PJType.VERTICAL_CRS], allow_deprecated=False):
                 if len(results) >= limit:
                     break
                 code = int(info.code)
                 if code in seen:
                     continue
-                if search_lower in info.name.lower() or search_lower in str(code):
+                area_txt = str(getattr(info, "area_of_use", None).name if getattr(info, "area_of_use", None) else "").lower()
+                if search_lower in info.name.lower() or search_lower in str(code) or search_lower in area_txt:
                     results.append({"epsg": code, "name": info.name, "type": "Vertical"})
                     seen.add(code)
         except Exception:

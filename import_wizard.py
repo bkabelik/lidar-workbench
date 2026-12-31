@@ -531,6 +531,7 @@ class _CrsParamsPage(QWizardPage):
             "<b>Manual:</b> use when the LAS files lack CRS metadata "
             "or when you need to override it."
         )
+        self._crs_info_label.setTextFormat(Qt.RichText)
         self._crs_info_label.setWordWrap(True)
         layout.addWidget(self._crs_info_label)
 
@@ -699,6 +700,7 @@ class _CrsParamsPage(QWizardPage):
         label = f"EPSG:{epsg_code} — {cname}" if epsg_code else f"Custom WKT — {cname}"
         self._crs_display.setText(label)
         self._manual_crs.setChecked(True)
+        self._sync_vertical_crs_for_horizontal(self._manual_epsg)
         self.completeChanged.emit()
 
     def _on_search_crs(self) -> None:
@@ -760,6 +762,7 @@ class _CrsParamsPage(QWizardPage):
                 self._custom_wkt = None
                 self._crs_display.setText(item.text())
                 self._manual_crs.setChecked(True)
+                self._sync_vertical_crs_for_horizontal(self._manual_epsg)
                 self.completeChanged.emit()
             dlg.accept()
 
@@ -813,6 +816,17 @@ class _CrsParamsPage(QWizardPage):
 
         results_list.itemDoubleClicked.connect(on_pick)
         dlg.exec()
+
+    def _sync_vertical_crs_for_horizontal(self, horizontal_epsg: Optional[int]) -> None:
+        """Select the matching default Vertical CRS for the chosen Horizontal CRS."""
+        try:
+            from .crs import suggest_vertical_epsg
+            v_epsg = suggest_vertical_epsg(horizontal_epsg)
+        except Exception:
+            v_epsg = 0
+        vidx = self._vcrs_combo.findData(v_epsg)
+        if vidx >= 0:
+            self._vcrs_combo.setCurrentIndex(vidx)
 
     @property
     def vertical_crs_epsg(self) -> Optional[int]:
