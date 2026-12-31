@@ -468,36 +468,15 @@ class _CrsParamsPage(QWizardPage):
         self._detect_result.setVisible(False)
         layout.addWidget(self._detect_result)
 
-        # EPSG combo + search button
+        # EPSG input + full registry search button + custom WKT/.prj button
         epsg_layout = QHBoxLayout()
         epsg_layout.setContentsMargins(20, 0, 0, 0)
         self._epsg_combo = QComboBox()
         self._epsg_combo.setEditable(True)
         self._epsg_combo.setEnabled(False)
         self._epsg_combo.setMinimumWidth(300)
-        self._epsg_combo.addItem("— Select EPSG code —", -1)
-        _COMMON_EPSG_CODES = [
-            (4326, "WGS 84 (geographic)"),
-            (32632, "WGS 84 / UTM zone 32N"),
-            (32633, "WGS 84 / UTM zone 33N"),
-            (32634, "WGS 84 / UTM zone 34N"),
-            (25832, "ETRS89 / UTM zone 32N"),
-            (25833, "ETRS89 / UTM zone 33N"),
-            (25834, "ETRS89 / UTM zone 34N"),
-            (31254, "MGI / Austria GK East"),
-            (31255, "MGI / Austria GK Central"),
-            (31256, "MGI / Austria GK West"),
-            (3765, "HTRS96 / Croatia TM"),
-            (3794, "Slovenia 1996 / Slovene National Grid"),
-            (5514, "S-JTSK / Krovak East North"),
-            (23700, "HD72 / EOV (Hungary)"),
-            (2056, "CH1903+ / LV95"),
-            (21781, "CH1903 / LV03"),
-            (2154, "RGF93 v1 / Lambert-93"),
-            (27700, "OSGB36 / British National Grid"),
-        ]
-        for code, desc in _COMMON_EPSG_CODES:
-            self._epsg_combo.addItem(f"EPSG:{code} — {desc}", code)
+        if self._epsg_combo.lineEdit():
+            self._epsg_combo.lineEdit().setPlaceholderText("Type EPSG code (e.g. 3765) or use Search…")
         epsg_layout.addWidget(self._epsg_combo)
         self._search_btn = QPushButton("Search…")
         self._search_btn.setEnabled(False)
@@ -730,29 +709,35 @@ class _CrsParamsPage(QWizardPage):
         self.completeChanged.emit()
 
     def _on_search_crs(self) -> None:
-        """Open a small search dialog to find an EPSG code."""
-        from PySide6.QtWidgets import QDialog, QVBoxLayout, QLineEdit, QListWidget, QListWidgetItem
+        """Open the EPSG registry search dialog (auto-opened when no CRS is detected)."""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QDialogButtonBox
         from PySide6.QtCore import Qt
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Search EPSG Code")
-        dlg.setMinimumWidth(420)
+        dlg.setWindowTitle("Search EPSG Coordinate System")
+        dlg.setMinimumSize(460, 340)
         layout = QVBoxLayout(dlg)
 
         search_edit = QLineEdit()
-        search_edit.setPlaceholderText("Type to search (e.g. 'UTM 33', 'austria', 'MGI')…")
+        search_edit.setPlaceholderText("Search EPSG code, CRS name, or country (e.g. '3765', 'Croatia', 'UTM 33')…")
         layout.addWidget(search_edit)
 
         results_list = QListWidget()
         layout.addWidget(results_list)
 
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("Select")
+        btns.button(QDialogButtonBox.Ok).setEnabled(False)
+        layout.addWidget(btns)
+
         def do_search(text: str) -> None:
-            if len(text) < 1:
+            if len(text.strip()) < 1:
                 results_list.clear()
+                btns.button(QDialogButtonBox.Ok).setEnabled(False)
                 return
             try:
                 from .crs import get_epsg_suggestions
-                results = get_epsg_suggestions(text, limit=25)
+                results = get_epsg_suggestions(text, limit=30)
             except ImportError:
                 results = []
             results_list.clear()
@@ -760,12 +745,22 @@ class _CrsParamsPage(QWizardPage):
                 item = QListWidgetItem(f"EPSG:{r['epsg']} — {r['name']}  [{r['type']}]")
                 item.setData(Qt.UserRole, r['epsg'])
                 results_list.addItem(item)
+            if results_list.count() > 0:
+                results_list.setCurrentRow(0)
+                btns.button(QDialogButtonBox.Ok).setEnabled(True)
+            else:
+                btns.button(QDialogButtonBox.Ok).setEnabled(False)
 
         search_edit.textChanged.connect(do_search)
-        # Pre-populate with common codes
-        do_search("")
+        results_list.currentItemChanged.connect(
+            lambda cur, _prev: btns.button(QDialogButtonBox.Ok).setEnabled(cur is not None)
+        )
 
-        def on_pick(item: QListWidgetItem) -> None:
+        def on_pick(item: Optional[QListWidgetItem] = None) -> None:
+            if item is None:
+                item = results_list.currentItem()
+            if item is None:
+                return
             epsg = item.data(Qt.UserRole)
             if epsg:
                 idx = self._epsg_combo.findData(epsg)
@@ -776,7 +771,9 @@ class _CrsParamsPage(QWizardPage):
             dlg.accept()
 
         results_list.itemDoubleClicked.connect(on_pick)
-
+        btns.accepted.connect(lambda: on_pick(results_list.currentItem()))
+        btns.rejected.connect(dlg.reject)
+        search_edit.setFocus()
         dlg.exec()
 
     def _on_search_vcrs(self) -> None:
