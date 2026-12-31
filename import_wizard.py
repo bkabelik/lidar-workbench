@@ -476,7 +476,7 @@ class _CrsParamsPage(QWizardPage):
         self._epsg_combo.setEnabled(False)
         self._epsg_combo.setMinimumWidth(300)
         if self._epsg_combo.lineEdit():
-            self._epsg_combo.lineEdit().setPlaceholderText("Type EPSG code (e.g. 3765) or use Search…")
+            self._epsg_combo.lineEdit().setPlaceholderText("Type EPSG code (e.g. 4326, 25832) or use Search…")
         epsg_layout.addWidget(self._epsg_combo)
         self._search_btn = QPushButton("Search…")
         self._search_btn.setEnabled(False)
@@ -660,7 +660,7 @@ class _CrsParamsPage(QWizardPage):
         lay.addWidget(hint)
 
         editor = QPlainTextEdit()
-        editor.setPlaceholderText("Paste WKT / PROJ string / EPSG:3765 here, or click 'Load .prj File…'")
+        editor.setPlaceholderText("Paste WKT / PROJ string / EPSG:4326 here, or click 'Load .prj File…'")
         if self._custom_wkt:
             editor.setPlainText(self._custom_wkt)
         lay.addWidget(editor, 1)
@@ -719,7 +719,7 @@ class _CrsParamsPage(QWizardPage):
         layout = QVBoxLayout(dlg)
 
         search_edit = QLineEdit()
-        search_edit.setPlaceholderText("Search EPSG code, CRS name, or country (e.g. '3765', 'Croatia', 'UTM 33')…")
+        search_edit.setPlaceholderText("Search EPSG code, CRS name, or country (e.g. '4326', 'UTM 33', 'ETRS89')…")
         layout.addWidget(search_edit)
 
         results_list = QListWidget()
